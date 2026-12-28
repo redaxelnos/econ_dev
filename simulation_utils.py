@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 import requests
 from shapely import wkt
+from shapely.errors import GEOSException
 from shapely.geometry import Point
 
 OSM_TAGS = {
@@ -429,6 +430,7 @@ def compute_spillover_halo(
         "halo_radius_miles": 0.0,
         "zone_type": "Unknown",
         "spillover_geoids": [],
+        "error": None,
     }
     if not anchors or gdf_mapped is None or gdf_mapped.empty:
         return result
@@ -484,9 +486,14 @@ def compute_spillover_halo(
                 "halo_radius_miles": halo_radius_miles,
                 "zone_type": zone_type,
                 "spillover_geoids": spillover_geoids,
+                "error": None,
             }
         )
-    except (ValueError, RuntimeError, AttributeError):
+    except (GEOSException, ValueError, RuntimeError, AttributeError, TypeError) as exc:
+        result["error"] = (
+            "Unable to compute the spatial spillover halo for the selected tract geometry "
+            f"({exc.__class__.__name__}). Neighboring spillover tracts are temporarily unavailable."
+        )
         return result
 
     return result
@@ -548,6 +555,12 @@ def compute_tract_io_projection(
         if "baseline_jobs" in row_data and pd.notna(row_data["baseline_jobs"])
         else row_data["C000_21"]
     )
+    raw_home_val = (
+        row_data["median_home_value"]
+        if "median_home_value" in row_data
+        else row_data.get("baseline_home_value", 0.0)
+    )
+    base_val = float(raw_home_val) if pd.notna(raw_home_val) and float(raw_home_val) > 0 else 0.0
     base_val = float(row_data["baseline_home_value"])
     job_growth = int(row_data["job_growth"])
     high_wage_growth = int(row_data["high_wage_growth"])
