@@ -1,0 +1,476 @@
+"""In-session scenario snapshot management, multi-tract portfolio aggregation,
+side-by-side comparison deltas, and CSV/JSON serialization for PA Economic Gap Analysis.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+import geopandas as gpd
+import pandas as pd
+
+from simulation_utils import (
+    IO_MATRIX,
+    compute_spillover_halo,
+    compute_tract_io_projection,
+)
+
+SCENARIO_SCHEMA_VERSION = "1.0"
+
+# Ordered core I-O metrics for side-by-side comparison and delta computation.
+COMPARISON_METRIC_SPECS: List[Tuple[str, str]] = [
+    ("capex_millions", "CapEx ($M)"),
+    ("construction_jobs", "Construction Jobs"),
+    ("direct_jobs", "Direct Jobs"),
+    ("indirect_jobs", "Indirect Jobs"),
+    ("induced_jobs", "Induced Jobs"),
+    ("retail_jobs", "Retail Jobs"),
+    ("local_jobs_created", "Local Jobs Created"),
+    ("halo_jobs", "Halo Jobs"),
+    ("total_stabilized_jobs", "Total Stabilized Jobs"),
+    ("host_tax_lift", "Host Municipal Tax Lift ($)"),
+    ("halo_tax_lift", "Halo Municipal Tax Lift ($)"),
+    ("total_tax_lift", "Total Municipal Tax Lift ($)"),
+    ("housing_lift_pct", "Avg Host Housing Lift (%)"),
+    ("max_build_years", "Max Build Duration (Yrs)"),
+]
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def normalize_tract_modifications(
+    tract_modifications: Optional[Dict[str, Iterable[str]]],
+) -> Dict[str, List[str]]:
+    """Return a deep-copied dict of {geoid_str: [anchor, ...]} omitting empty lists."""
+    if not isinstance(tract_modifications, dict):
+        return {}
+    normalized: Dict[str, List[str]] = {}
+    for geoid, anchors in tract_modifications.items():
+        if not anchors:
+            continue
+        cleaned = [str(a) for a in anchors if str(a).strip()]
+        if cleaned:
+            normalized[str(geoid)] = list(cleaned)
+    return copy.deepcopy(normalized)
+
+
+def save_scenario_snapshot(
+    snapshots: Dict[str, Dict[str, Any]],
+    name: str,
+    tract_modifications: Optional[Dict[str, Iterable[str]]],
+    created_at: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Save a deep-copied named scenario snapshot into ``snapshots`` without overwriting.
+
+    Returns ``(ok, message)``. Rejects empty/whitespace-only or duplicate names
+    (case-insensitive after trimming).
+    """
+    cleaned_name = (name or "").strip()
+    if not cleaned_name:
+        return False, "Please enter a non-empty scenario name before saving."
+
+    existing_lower = {k.strip().lower(): k for k in snapshots.keys()}
+    if cleaned_name.lower() in existing_lower:
+        existing_name = existing_lower[cleaned_name.lower()]
+        return (
+            False,
+            f"A scenario named '{existing_name}' already exists. Choose a unique name or delete the existing snapshot first.",
+        )
+
+    snapshots[cleaned_name] = {
+        "name": cleaned_name,
+        "created_at": created_at or _utc_now_iso(),
+        "tract_modifications": normalize_tract_modifications(tract_modifications),
+    }
+    return True, f"Saved scenario snapshot '{cleaned_name}'."
+
+
+def load_scenario_snapshot(
+    snapshots: Dict[str, Dict[str, Any]],
+    name: str,
+) -> Optional[Dict[str, List[str]]]:
+    """Return a deep copy of a saved scenario's ``tract_modifications``, or None if missing."""
+    snapshot = snapshots.get(name)
+    if not snapshot:
+        return None
+    return normalize_tract_modifications(snapshot.get("tract_modifications", {}))
+
+
+def delete_scenario_snapshot(
+    snapshots: Dict[str, Dict[str, Any]],
+    name: str,
+) -> Tuple[bool, str]:
+    """Delete a saved scenario snapshot by exact name."""
+    if name not in snapshots:
+        return False, f"Scenario '{name}' was not found."
+    del snapshots[name]
+    return True, f"Deleted scenario snapshot '{name}'."
+
+
+def _format_anchors_summary(tract_modifications: Dict[str, List[str]]) -> str:
+    """Format tract anchor assignments into a concise readable string for tables/CSV."""
+    if not tract_modifications:
+        return "None (No Anchors)"
+    parts = []
+    for geoid in sorted(tract_modifications.keys()):
+        anchors = tract_modifications[geoid]
+        if anchors:
+            parts.append(f"{geoid}: {', '.join(anchors)}")
+    return " | ".join(parts) if parts else "None (No Anchors)"
+
+
+def compute_scenario_portfolio(
+    gdf_mapped: gpd.GeoDataFrame,
+    tract_modifications: Optional[Dict[str, Iterable[str]]],
+) -> Dict[str, Any]:
+    """Aggregate tract-level and multi-tract portfolio I-O totals for a scenario.
+
+    Uses ``compute_tract_io_projection`` and ``compute_spillover_halo`` for every
+    modified tract so formulas match single-tract simulation exactly.
+    """
+    mods = normalize_tract_modifications(tract_modifications)
+
+    totals: Dict[str, Any] = {
+        "modified_tract_count": 0,
+        "anchor_count": 0,
+        "anchors_summary": _format_anchors_summary(mods),
+        "capex_millions": 0.0,
+        "construction_jobs": 0,
+        "direct_jobs": 0,
+        "indirect_jobs": 0,
+        "induced_jobs": 0,
+        "retail_jobs": 0,
+        "local_jobs_created": 0.0,
+        "halo_jobs": 0.0,
+        "total_stabilized_jobs": 0.0,
+        "host_tax_lift": 0,
+        "halo_tax_lift": 0.0,
+        "total_tax_lift": 0.0,
+        "housing_lift_pct": 0.0,
+        "max_build_years": 0,
+        "missing_geoids": [],
+        "tract_breakdowns": [],
+    }
+
+    if not mods or gdf_mapped is None or gdf_mapped.empty:
+        totals["missing_geoids"] = sorted(mods.keys()) if mods else []
+        return totals
+
+    geoid_col = gdf_mapped["GEOID"].astype(str)
+    housing_pcts: List[float] = []
+
+    for geoid in sorted(mods.keys()):
+        anchors = mods[geoid]
+        row_df = gdf_mapped[geoid_col == geoid]
+        if row_df.empty:
+            totals["missing_geoids"].append(geoid)
+            continue
+
+        row_data = row_df.iloc[0]
+        halo_info = compute_spillover_halo(gdf_mapped, geoid, anchors)
+        proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
+
+        tract_total_stabilized = round(
+            float(proj["primary_jobs_created"]) + float(proj["halo_total_jobs"]), 2
+        )
+        tract_total_tax = round(float(proj["tot_tax"]) + float(proj["halo_tax"]), 2)
+        tract_housing_pct = round(float(proj["tot_housing_pct"]) * 100.0, 2)
+
+        totals["modified_tract_count"] += 1
+        totals["anchor_count"] += len(anchors)
+        totals["capex_millions"] += float(proj["tot_capex"])
+        totals["construction_jobs"] += int(proj["tot_const"])
+        totals["direct_jobs"] += int(proj["tot_direct"])
+        totals["indirect_jobs"] += int(proj["tot_indirect"])
+        totals["induced_jobs"] += int(proj["tot_induced"])
+        totals["retail_jobs"] += int(proj["tot_retail"])
+        totals["local_jobs_created"] += float(proj["primary_jobs_created"])
+        totals["halo_jobs"] += float(proj["halo_total_jobs"])
+        totals["total_stabilized_jobs"] += float(proj["primary_jobs_created"]) + float(
+            proj["halo_total_jobs"]
+        )
+        totals["host_tax_lift"] += int(proj["tot_tax"])
+        totals["halo_tax_lift"] += float(proj["halo_tax"])
+        totals["total_tax_lift"] += float(proj["tot_tax"]) + float(proj["halo_tax"])
+        totals["max_build_years"] = max(totals["max_build_years"], int(proj["max_build_years"]))
+        housing_pcts.append(tract_housing_pct)
+
+        totals["tract_breakdowns"].append(
+            {
+                "geoid": geoid,
+                "anchors": "; ".join(anchors),
+                "anchor_count": len(anchors),
+                "tod_synergy_active": bool(proj["synergy_active"]),
+                "capex_millions": round(float(proj["tot_capex"]), 2),
+                "construction_jobs": int(proj["tot_const"]),
+                "direct_jobs": int(proj["tot_direct"]),
+                "indirect_jobs": int(proj["tot_indirect"]),
+                "induced_jobs": int(proj["tot_induced"]),
+                "retail_jobs": int(proj["tot_retail"]),
+                "local_jobs_created": round(float(proj["primary_jobs_created"]), 2),
+                "halo_jobs": round(float(proj["halo_total_jobs"]), 2),
+                "total_stabilized_jobs": tract_total_stabilized,
+                "host_tax_lift": int(proj["tot_tax"]),
+                "halo_tax_lift": round(float(proj["halo_tax"]), 2),
+                "total_tax_lift": tract_total_tax,
+                "housing_lift_pct": tract_housing_pct,
+                "max_build_years": int(proj["max_build_years"]),
+            }
+        )
+
+    totals["capex_millions"] = round(totals["capex_millions"], 2)
+    totals["local_jobs_created"] = round(totals["local_jobs_created"], 2)
+    totals["halo_jobs"] = round(totals["halo_jobs"], 2)
+    totals["total_stabilized_jobs"] = round(totals["total_stabilized_jobs"], 2)
+    totals["halo_tax_lift"] = round(totals["halo_tax_lift"], 2)
+    totals["total_tax_lift"] = round(totals["total_tax_lift"], 2)
+    totals["housing_lift_pct"] = (
+        round(sum(housing_pcts) / len(housing_pcts), 2) if housing_pcts else 0.0
+    )
+
+    return totals
+
+
+def build_scenario_comparison(
+    gdf_mapped: gpd.GeoDataFrame,
+    snapshots: Dict[str, Dict[str, Any]],
+    baseline_name: str,
+    comparison_names: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Build side-by-side comparison records, display DataFrame, and per-tract breakdowns."""
+    if baseline_name not in snapshots:
+        raise KeyError(f"Baseline scenario '{baseline_name}' does not exist.")
+
+    ordered_names: List[str] = [baseline_name]
+    for name in comparison_names or []:
+        if name in snapshots and name != baseline_name and name not in ordered_names:
+            ordered_names.append(name)
+
+    portfolios: Dict[str, Dict[str, Any]] = {}
+    for name in ordered_names:
+        snap = snapshots[name]
+        portfolios[name] = compute_scenario_portfolio(
+            gdf_mapped, snap.get("tract_modifications", {})
+        )
+
+    base_port = portfolios[baseline_name]
+    comparison_records: List[Dict[str, Any]] = []
+    tract_breakdowns_by_scenario: Dict[str, pd.DataFrame] = {}
+
+    for name in ordered_names:
+        snap = snapshots[name]
+        port = portfolios[name]
+        is_baseline = name == baseline_name
+
+        record: Dict[str, Any] = {
+            "scenario_name": name,
+            "role": "Baseline" if is_baseline else "Comparison",
+            "baseline_scenario": baseline_name,
+            "created_at": snap.get("created_at", ""),
+            "modified_tract_count": port["modified_tract_count"],
+            "anchor_count": port["anchor_count"],
+            "anchors": port["anchors_summary"],
+        }
+
+        for metric_key, _ in COMPARISON_METRIC_SPECS:
+            val = port[metric_key]
+            base_val = base_port[metric_key]
+            delta = 0 if is_baseline else round(val - base_val, 2)
+            if isinstance(val, int) and isinstance(base_val, int):
+                delta = int(delta)
+            record[metric_key] = val
+            record[f"delta_{metric_key}"] = delta
+
+        comparison_records.append(record)
+        tract_breakdowns_by_scenario[name] = pd.DataFrame(port["tract_breakdowns"])
+
+    # Build a clean side-by-side display DataFrame (rows = metrics, columns = scenarios + deltas)
+    metric_rows: List[Dict[str, Any]] = [
+        {
+            "Metric": "Modified Tracts",
+            baseline_name: base_port["modified_tract_count"],
+            **{
+                col_key: col_val
+                for name in ordered_names[1:]
+                for col_key, col_val in [
+                    (name, portfolios[name]["modified_tract_count"]),
+                    (
+                        f"Δ {name} vs Baseline",
+                        portfolios[name]["modified_tract_count"]
+                        - base_port["modified_tract_count"],
+                    ),
+                ]
+            },
+        },
+        {
+            "Metric": "Deployed Anchors",
+            baseline_name: base_port["anchor_count"],
+            **{
+                col_key: col_val
+                for name in ordered_names[1:]
+                for col_key, col_val in [
+                    (name, portfolios[name]["anchor_count"]),
+                    (
+                        f"Δ {name} vs Baseline",
+                        portfolios[name]["anchor_count"] - base_port["anchor_count"],
+                    ),
+                ]
+            },
+        },
+    ]
+
+    for metric_key, metric_label in COMPARISON_METRIC_SPECS:
+        row: Dict[str, Any] = {
+            "Metric": metric_label,
+            baseline_name: base_port[metric_key],
+        }
+        for name in ordered_names[1:]:
+            comp_val = portfolios[name][metric_key]
+            delta_val = round(comp_val - base_port[metric_key], 2)
+            if isinstance(comp_val, int) and isinstance(base_port[metric_key], int):
+                delta_val = int(delta_val)
+            row[name] = comp_val
+            row[f"Δ {name} vs Baseline"] = delta_val
+        metric_rows.append(row)
+
+    comparison_df = pd.DataFrame(metric_rows)
+
+    return {
+        "baseline_name": baseline_name,
+        "scenario_names": ordered_names,
+        "comparison_records": comparison_records,
+        "comparison_df": comparison_df,
+        "portfolios": portfolios,
+        "tract_breakdowns_by_scenario": tract_breakdowns_by_scenario,
+    }
+
+
+def export_comparison_csv(comparison_records: List[Dict[str, Any]]) -> str:
+    """Serialize scenario comparison records (totals + deltas) to a UTF-8 CSV string."""
+    if not comparison_records:
+        return ""
+    df = pd.DataFrame(comparison_records)
+    return df.to_csv(index=False)
+
+
+def export_scenarios_json(
+    gdf_mapped: gpd.GeoDataFrame,
+    snapshots: Dict[str, Dict[str, Any]],
+    selected_names: Optional[List[str]] = None,
+) -> str:
+    """Serialize scenario definitions and computed portfolio metrics to a JSON bundle."""
+    names_to_export = (
+        [n for n in selected_names if n in snapshots]
+        if selected_names is not None
+        else list(snapshots.keys())
+    )
+
+    exported_scenarios = []
+    for name in names_to_export:
+        snap = snapshots[name]
+        mods = normalize_tract_modifications(snap.get("tract_modifications", {}))
+        portfolio = compute_scenario_portfolio(gdf_mapped, mods)
+        portfolio_summary = {
+            k: v for k, v in portfolio.items() if k != "tract_breakdowns"
+        }
+        exported_scenarios.append(
+            {
+                "name": name,
+                "created_at": snap.get("created_at", _utc_now_iso()),
+                "tract_modifications": mods,
+                "portfolio_totals": portfolio_summary,
+                "tract_breakdowns": portfolio["tract_breakdowns"],
+            }
+        )
+
+    payload = {
+        "schema_version": SCENARIO_SCHEMA_VERSION,
+        "exported_at": _utc_now_iso(),
+        "scenario_count": len(exported_scenarios),
+        "scenarios": exported_scenarios,
+    }
+    return json.dumps(payload, indent=2)
+
+
+def import_scenarios_json(
+    raw_json_text: str,
+    existing_snapshots: Dict[str, Dict[str, Any]],
+) -> Tuple[Dict[str, Dict[str, Any]], List[str], List[str]]:
+    """Parse and restore scenario snapshots from an exported JSON bundle.
+
+    Does not mutate ``existing_snapshots`` in place; returns
+    ``(updated_snapshots, imported_names, warnings)``.
+    Raises ``ValueError`` if the JSON is malformed or missing required structure.
+    """
+    try:
+        payload = json.loads(raw_json_text)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ValueError(f"Invalid JSON file: {exc}") from exc
+
+    if not isinstance(payload, dict) or "scenarios" not in payload:
+        raise ValueError("Invalid scenario bundle: expected a JSON object with a 'scenarios' list.")
+
+    raw_scenarios = payload.get("scenarios")
+    if not isinstance(raw_scenarios, list):
+        raise ValueError("Invalid scenario bundle: 'scenarios' must be a list.")
+
+    updated = copy.deepcopy(existing_snapshots)
+    imported_names: List[str] = []
+    warnings: List[str] = []
+
+    for idx, item in enumerate(raw_scenarios):
+        if not isinstance(item, dict):
+            warnings.append(f"Skipped entry #{idx + 1}: expected a scenario object.")
+            continue
+
+        name = str(item.get("name", "")).strip()
+        if not name:
+            warnings.append(f"Skipped entry #{idx + 1}: missing scenario name.")
+            continue
+
+        raw_mods = item.get("tract_modifications")
+        if raw_mods is None:
+            raw_mods = {}
+        if not isinstance(raw_mods, dict):
+            warnings.append(f"Skipped '{name}': 'tract_modifications' must be an object.")
+            continue
+
+        cleaned_mods: Dict[str, List[str]] = {}
+        unknown_anchors: List[str] = []
+        for geoid, anchors in raw_mods.items():
+            if not isinstance(anchors, list):
+                continue
+            valid_list = []
+            for anchor in anchors:
+                anchor_str = str(anchor)
+                if anchor_str not in IO_MATRIX:
+                    unknown_anchors.append(anchor_str)
+                valid_list.append(anchor_str)
+            if valid_list:
+                cleaned_mods[str(geoid)] = valid_list
+
+        if unknown_anchors:
+            warnings.append(
+                f"Scenario '{name}' contains unrecognized anchor(s): {', '.join(sorted(set(unknown_anchors)))}."
+            )
+
+        created_at = item.get("created_at")
+        created_at_str = str(created_at) if created_at else _utc_now_iso()
+
+        ok, msg = save_scenario_snapshot(
+            updated,
+            name=name,
+            tract_modifications=cleaned_mods,
+            created_at=created_at_str,
+        )
+        if ok:
+            imported_names.append(name)
+        else:
+            warnings.append(msg)
+
+    return updated, imported_names, warnings
