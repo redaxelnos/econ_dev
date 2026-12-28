@@ -170,3 +170,4 @@ numpy==2.4.6
 branca==0.8.2
 shapely==2.2.0
 streamlit-folium==0.29.0
+pyarrow==26.0.1
