@@ -17,6 +17,11 @@ from a11y_controls import (
     render_map_navigation_controls,
     render_synced_selectbox,
 )
+from a11y_helpers import (
+    render_accessible_table,
+    render_heading,
+    render_viz_summary,
+)
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 MANIFEST_PATH = DATA_DIR / "data_manifest.json"
@@ -307,7 +312,14 @@ try:
             tract_geom = gdf_mapped[gdf_mapped['GEOID'].astype(str) == geoid]
             if not tract_geom.empty:
                 centroid = tract_geom.geometry.centroid.iloc[0]
-                folium.Marker(location=[centroid.y, centroid.x], popup=f"Tract {geoid}: {', '.join(mods)}", icon=folium.Icon(color='green', icon='industry', prefix='fa')).add_to(sim_group)
+                marker_desc = f"Simulated intervention marker for Census Tract {geoid}: {', '.join(mods)}"
+                folium.Marker(
+                    location=[centroid.y, centroid.x],
+                    popup=f"Tract {geoid}: {', '.join(mods)}",
+                    tooltip=marker_desc,
+                    alt=marker_desc,
+                    icon=folium.Icon(color='green', icon='industry', prefix='fa'),
+                ).add_to(sim_group)
     sim_group.add_to(m)
 
     # User-Friendly Layer Name 3
@@ -346,10 +358,96 @@ except Exception as e:
     st.error(f"Map Rendering Error: {str(e)}")
 
 # ==========================================
+# --- ACCESSIBLE MAP SUMMARY & TABLE ---
+# ==========================================
+active_overlays = []
+if show_permits and not gdf_permits.empty:
+    active_overlays.append(f"Capital Investment Permits ({len(gdf_permits):,})")
+if show_high_opp and not gdf_high_opp.empty:
+    active_overlays.append(f"High Opportunity Hubs ({len(gdf_high_opp):,})")
+if show_high_risk and not gdf_high_risk.empty:
+    active_overlays.append(f"High-Risk Zones ({len(gdf_high_risk):,})")
+if show_qct and not gdf_qct.empty:
+    active_overlays.append(f"HUD QCTs ({len(gdf_qct):,})")
+if show_oz and not gdf_oz.empty:
+    active_overlays.append(f"Opportunity Zones ({len(gdf_oz):,})")
+
+deployed_tract_count = sum(1 for mods in st.session_state.tract_modifications.values() if mods)
+if not filtered_tracts.empty:
+    avg_job_growth = filtered_tracts['job_growth'].mean()
+    avg_hw_growth = filtered_tracts['high_wage_growth'].mean()
+    valid_home_vals = filtered_tracts['median_home_value'].dropna()
+    avg_home_str = f"${int(round(valid_home_vals.mean())):,}" if not valid_home_vals.empty else ACS_UNAVAILABLE_LABEL
+    tract_stats_str = (
+        f"Average net job growth ({lodes_vintage}): {avg_job_growth:+.1f}; "
+        f"average high-wage growth: {avg_hw_growth:+.1f}; "
+        f"average ACS B25077 median home value (non-suppressed tracts): {avg_home_str}."
+    )
+else:
+    tract_stats_str = "No census tracts match the active filters."
+
+overlays_str = ", ".join(active_overlays) if active_overlays else "None"
+econ_summary_text = (
+    f"Region: {selected_region}. Objective: {analysis_mode}. Base metric: {base_metric}. "
+    f"Displaying {len(filtered_tracts):,} of {len(gdf_mapped):,} Pennsylvania census tracts. "
+    f"{tract_stats_str} Active overlays: {overlays_str}. "
+    f"Simulated interventions deployed on {deployed_tract_count} tract(s). "
+    f"Currently selected tract: {st.session_state.selected_geoid}."
+)
+render_viz_summary(
+    "Pennsylvania Economic & Infrastructure Map Summary",
+    econ_summary_text,
+    region_label="Pennsylvania Economic and Infrastructure Map Summary",
+)
+
+tract_search = st.text_input(
+    "Filter Companion Tract Table by GEOID or Rating",
+    value="",
+    key="econ_tract_table_search",
+    help="Type a Census Tract GEOID or rating keyword to narrow the companion data table.",
+)
+table_tracts = (
+    filtered_tracts[['GEOID', 'baseline_jobs', 'job_growth', 'high_wage_growth', 'median_home_value', 'Investment_Rating']].copy()
+    if not filtered_tracts.empty
+    else pd.DataFrame()
+)
+if not table_tracts.empty and tract_search.strip():
+    q = tract_search.strip().lower()
+    table_tracts = table_tracts[
+        table_tracts['GEOID'].astype(str).str.lower().str.contains(q, na=False)
+        | table_tracts['Investment_Rating'].astype(str).str.lower().str.contains(q, na=False)
+    ]
+if not table_tracts.empty:
+    table_tracts = table_tracts.sort_values(by=metric_col, ascending=False)
+
+render_accessible_table(
+    table_tracts,
+    caption="Filtered Pennsylvania Census Tracts (Economic & Infrastructure Metrics)",
+    columns=['GEOID', 'baseline_jobs', 'job_growth', 'high_wage_growth', 'median_home_value', 'Investment_Rating'],
+    column_labels={
+        'GEOID': 'Tract GEOID',
+        'baseline_jobs': f'Baseline Jobs ({lodes_end_year})',
+        'job_growth': f'Total Job Growth ({lodes_vintage})',
+        'high_wage_growth': f'High-Wage Growth ({lodes_vintage})',
+        'median_home_value': 'Median Home Value (ACS B25077)',
+        'Investment_Rating': 'Investment Rating',
+    },
+    formatters={
+        'baseline_jobs': lambda v: f"{int(v):,}" if pd.notna(v) else "0",
+        'job_growth': lambda v: f"{int(v):+d}" if pd.notna(v) else "0",
+        'high_wage_growth': lambda v: f"{int(v):+d}" if pd.notna(v) else "0",
+        'median_home_value': format_home_value,
+    },
+    page_size=15,
+    key_prefix="econ_tracts_table",
+    empty_message="No census tracts match the current filters.",
+)
+
+# ==========================================
 # --- TRACT INSPECTOR & I-O DASHBOARD ---
 # ==========================================
 st.markdown("---")
-st.markdown(f"### 📍 Interactive Tract Inspector (Selected Tract: `{st.session_state.selected_geoid}`)")
+render_heading(f"Interactive Tract Inspector (Selected Tract: {st.session_state.selected_geoid})", level=3, emoji="📍")
 
 tract_options = []
 tract_labels = {}
@@ -378,6 +476,21 @@ if tract_options:
         focus_min_zoom=12.0,
         external_state_key="selected_geoid",
     )
+    if not table_tracts.empty:
+        table_geoids = table_tracts['GEOID'].astype(str).tolist()
+        if str(st.session_state.selected_geoid) not in table_geoids:
+            table_geoids.insert(0, str(st.session_state.selected_geoid))
+        chosen_table_geoid = st.selectbox(
+            "Select Census Tract from Filtered Companion Table (Keyboard & Screen Reader Selector)",
+            options=table_geoids,
+            index=table_geoids.index(str(st.session_state.selected_geoid)),
+            format_func=lambda g: tract_labels.get(g, f"Tract {g}"),
+            key="econ_keyboard_tract_selector",
+            help="Use keyboard arrows and Enter to jump to any tract shown in the companion table.",
+        )
+        if chosen_table_geoid != st.session_state.selected_geoid:
+            st.session_state.selected_geoid = chosen_table_geoid
+            st.rerun()
 else:
     st.info("No census tracts match the current filter. Adjust sidebar filters to populate the keyboard tract selector.")
 
