@@ -1,0 +1,596 @@
+#!/usr/bin/env python3
+"""Scheduled data refresh pipeline for PA Economic Gap Analysis.
+
+Fetches the latest available federal datasets for Pennsylvania:
+  - Census LODES8 WAC employment files (latest year & 5-year prior baseline)
+  - Census TIGER/Line Pennsylvania tract boundaries (simplified to tolerance=0.001)
+  - Census ACS 5-Year B25077_001E median home values (API with CENSUS_API_KEY or
+    public ACS Table-Based Summary File fallback)
+  - HUD Qualified Census Tracts (QCT) boundaries
+  - HUD Federal Opportunity Zones (OZ) boundaries
+
+Validates schemas, non-empty row counts, and Pennsylvania GEOID prefixes ('42')
+in a staging directory before atomically updating versioned GeoParquet snapshots
+and data/data_manifest.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+import requests
+
+PA_STATE_FIPS = "42"
+SIMPLIFY_TOLERANCE = 0.001
+USER_AGENT = "PA-Econ-Gap-Refresh-Pipeline/1.0"
+REQUEST_TIMEOUT = 30
+
+LODES_BASE_URL = "https://lehd.ces.census.gov/data/lodes/LODES8/pa"
+TIGER_BASE_URL = "https://www2.census.gov/geo/tiger"
+ACS_API_BASE_URL = "https://api.census.gov/data"
+ACS_SF_BASE_URL = "https://www2.census.gov/programs-surveys/acs/summary_file"
+HUD_QCT_SERVICE_URL = (
+    "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/"
+    "Qualified_Census_Tracts/FeatureServer"
+)
+HUD_OZ_SERVICE_URL = (
+    "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/"
+    "Opportunity_Zones/FeatureServer"
+)
+
+
+class ValidationError(RuntimeError):
+    """Raised when fetched dataset fails schema, row-count, or GEOID validation."""
+
+
+def _http_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
+    return session
+
+
+def _head_exists(session: requests.Session, url: str, timeout: int = 15) -> bool:
+    try:
+        resp = session.head(url, timeout=timeout, allow_redirects=True)
+        return resp.status_code == 200
+    except requests.RequestException:
+        return False
+
+
+def discover_latest_lodes_years(
+    session: requests.Session,
+    max_year: int | None = None,
+    min_year: int = 2018,
+    lookback: int = 5,
+) -> tuple[int, int]:
+    """Discover the latest available PA LODES8 WAC year and its 5-year prior baseline."""
+    start_probe = max_year or dt.datetime.now(dt.timezone.utc).year
+    for year in range(start_probe, min_year - 1, -1):
+        end_url = f"{LODES_BASE_URL}/wac/pa_wac_S000_JT00_{year}.csv.gz"
+        if _head_exists(session, end_url):
+            base_year = year - lookback
+            base_url = f"{LODES_BASE_URL}/wac/pa_wac_S000_JT00_{base_year}.csv.gz"
+            if _head_exists(session, base_url):
+                return base_year, year
+    raise RuntimeError(
+        f"Unable to discover valid PA LODES8 WAC pair between {min_year} and {start_probe}."
+    )
+
+
+def discover_latest_tiger_year(
+    session: requests.Session,
+    max_year: int | None = None,
+    min_year: int = 2020,
+) -> int:
+    """Discover the latest available TIGER/Line Pennsylvania tract shapefile year."""
+    start_probe = max_year or dt.datetime.now(dt.timezone.utc).year
+    for year in range(start_probe, min_year - 1, -1):
+        url = f"{TIGER_BASE_URL}/TIGER{year}/TRACT/tl_{year}_42_tract.zip"
+        if _head_exists(session, url):
+            return year
+    raise RuntimeError(
+        f"Unable to discover TIGER PA tract shapefile between {min_year} and {start_probe}."
+    )
+
+
+def discover_latest_acs_year(
+    session: requests.Session,
+    api_key: str | None = None,
+    max_year: int | None = None,
+    min_year: int = 2020,
+) -> tuple[int, str]:
+    """Discover the latest available ACS 5-Year vintage and transport mode ('api' or 'summary_file')."""
+    start_probe = max_year or dt.datetime.now(dt.timezone.utc).year
+    if api_key:
+        for year in range(start_probe, min_year - 1, -1):
+            url = (
+                f"{ACS_API_BASE_URL}/{year}/acs/acs5"
+                f"?get=B25077_001E&for=tract:*&in=state:{PA_STATE_FIPS}&in=county:003&key={api_key}"
+            )
+            try:
+                resp = session.get(url, timeout=15)
+                if resp.status_code == 200 and resp.headers.get("content-type", "").startswith(
+                    "application/json"
+                ):
+                    payload = resp.json()
+                    if isinstance(payload, list) and len(payload) > 1:
+                        return year, "api"
+            except (requests.RequestException, ValueError):
+                continue
+
+    for year in range(start_probe, min_year - 1, -1):
+        url = (
+            f"{ACS_SF_BASE_URL}/{year}/table-based-SF/data/5YRData/"
+            f"acsdt5y{year}-b25077.dat"
+        )
+        if _head_exists(session, url):
+            return year, "summary_file"
+
+    raise RuntimeError(
+        f"Unable to discover ACS 5-Year B25077 dataset between {min_year} and {start_probe}."
+    )
+
+
+def clean_acs_home_values(values: pd.Series) -> pd.Series:
+    """Parse ACS B25077_001E median home values, turning suppression codes into NaN.
+
+    Census ACS uses negative sentinel codes (e.g. -666666666, -999999999) and
+    non-numeric symbols ('-', '**', '***') when a tract estimate is suppressed
+    or unavailable.
+    """
+    numeric = pd.to_numeric(values, errors="coerce")
+    return numeric.where(numeric > 0, np.nan).astype("float64")
+
+
+def fetch_lodes8(start_year: int, end_year: int) -> tuple[pd.DataFrame, str]:
+    """Fetch PA LODES8 crosswalk and WAC files and aggregate to tract GEOIDs."""
+    xwalk_url = f"{LODES_BASE_URL}/pa_xwalk.csv.gz"
+    end_url = f"{LODES_BASE_URL}/wac/pa_wac_S000_JT00_{end_year}.csv.gz"
+    start_url = f"{LODES_BASE_URL}/wac/pa_wac_S000_JT00_{start_year}.csv.gz"
+
+    xwalk = pd.read_csv(xwalk_url, usecols=["tabblk2020", "trct"], dtype=str)
+
+    def _aggregate_wac(url: str) -> pd.DataFrame:
+        parts = []
+        for chunk in pd.read_csv(
+            url,
+            usecols=["w_geocode", "C000", "CE03"],
+            dtype={"w_geocode": str},
+            chunksize=50_000,
+        ):
+            merged = chunk.merge(
+                xwalk, left_on="w_geocode", right_on="tabblk2020", how="inner"
+            )
+            grouped = merged.groupby("trct", as_index=False)[["C000", "CE03"]].sum()
+            parts.append(grouped)
+        if not parts:
+            return pd.DataFrame(columns=["trct", "C000", "CE03"])
+        return pd.concat(parts, ignore_index=True).groupby("trct", as_index=False).sum()
+
+    tract_end = _aggregate_wac(end_url)
+    tract_start = _aggregate_wac(start_url)
+
+    df_jobs = pd.merge(
+        tract_end,
+        tract_start,
+        on="trct",
+        suffixes=("_end", "_start"),
+        how="outer",
+    ).fillna(0)
+
+    df_jobs = df_jobs.rename(
+        columns={
+            "trct": "GEOID",
+            "C000_end": "baseline_jobs",
+            "C000_start": "start_jobs",
+            "CE03_end": "baseline_high_wage_jobs",
+            "CE03_start": "start_high_wage_jobs",
+        }
+    )
+    df_jobs["GEOID"] = df_jobs["GEOID"].astype(str).str.strip()
+    df_jobs["job_growth"] = df_jobs["baseline_jobs"] - df_jobs["start_jobs"]
+    df_jobs["high_wage_growth"] = (
+        df_jobs["baseline_high_wage_jobs"] - df_jobs["start_high_wage_jobs"]
+    )
+    endpoint_id = f"{end_url} (vs {start_year})"
+    return df_jobs, endpoint_id
+
+
+def fetch_tiger_tracts(year: int) -> tuple[gpd.GeoDataFrame, str]:
+    """Fetch and simplify Pennsylvania Census tract geometries from TIGER/Line."""
+    tiger_url = f"{TIGER_BASE_URL}/TIGER{year}/TRACT/tl_{year}_42_tract.zip"
+    gdf = gpd.read_file(tiger_url)
+    if gdf.crs is None:
+        gdf = gdf.set_crs("EPSG:4269")
+    gdf = gdf.to_crs("EPSG:4326")
+    keep_cols = [c for c in ["GEOID", "NAME", "NAMELSAD", "geometry"] if c in gdf.columns]
+    gdf = gdf[keep_cols].copy()
+    gdf["GEOID"] = gdf["GEOID"].astype(str).str.strip()
+    gdf["geometry"] = gdf["geometry"].simplify(
+        tolerance=SIMPLIFY_TOLERANCE, preserve_topology=True
+    )
+    return gdf, tiger_url
+
+
+def fetch_acs_b25077(
+    session: requests.Session,
+    year: int,
+    mode: str,
+    api_key: str | None = None,
+) -> tuple[pd.DataFrame, str]:
+    """Fetch ACS 5-Year B25077_001E (Median Home Value) for all PA Census tracts."""
+    if mode == "api":
+        endpoint = (
+            f"{ACS_API_BASE_URL}/{year}/acs/acs5"
+            f"?get=B25077_001E&for=tract:*&in=state:{PA_STATE_FIPS}&in=county:*"
+        )
+        url = f"{endpoint}&key={api_key}" if api_key else endpoint
+        resp = session.get(url, timeout=60)
+        resp.raise_for_status()
+        rows = resp.json()
+        if not isinstance(rows, list) or len(rows) < 2:
+            raise ValidationError(f"ACS API returned unexpected payload for {year}.")
+        df = pd.DataFrame(rows[1:], columns=rows[0])
+        df["GEOID"] = (
+            df["state"].astype(str).str.zfill(2)
+            + df["county"].astype(str).str.zfill(3)
+            + df["tract"].astype(str).str.zfill(6)
+        )
+        df["median_home_value"] = clean_acs_home_values(df["B25077_001E"])
+        return df[["GEOID", "median_home_value"]].copy(), endpoint
+
+    endpoint = (
+        f"{ACS_SF_BASE_URL}/{year}/table-based-SF/data/5YRData/"
+        f"acsdt5y{year}-b25077.dat"
+    )
+    resp = session.get(endpoint, timeout=120)
+    resp.raise_for_status()
+    df_raw = pd.read_csv(
+        io.StringIO(resp.text),
+        sep="|",
+        usecols=["GEO_ID", "B25077_E001"],
+        dtype=str,
+    )
+    pa_tracts = df_raw[df_raw["GEO_ID"].str.startswith(f"1400000US{PA_STATE_FIPS}", na=False)].copy()
+    pa_tracts["GEOID"] = pa_tracts["GEO_ID"].str.slice(-11)
+    pa_tracts["median_home_value"] = clean_acs_home_values(pa_tracts["B25077_E001"])
+    return pa_tracts[["GEOID", "median_home_value"]].copy(), endpoint
+
+
+def discover_arcgis_layer(session: requests.Session, service_url: str) -> tuple[int, str]:
+    """Discover the primary feature layer ID and name from an ArcGIS FeatureServer."""
+    resp = session.get(f"{service_url}?f=json", timeout=REQUEST_TIMEOUT)
+    resp.raise_for_status()
+    meta = resp.json()
+    if "error" in meta:
+        raise RuntimeError(f"ArcGIS service error for {service_url}: {meta['error']}")
+    layers = meta.get("layers", [])
+    if not layers:
+        raise RuntimeError(f"No layers found in ArcGIS service {service_url}")
+    return int(layers[0]["id"]), str(layers[0]["name"])
+
+
+def fetch_arcgis_pa_layer(
+    session: requests.Session,
+    service_url: str,
+    layer_type: str,
+) -> tuple[gpd.GeoDataFrame, str, str]:
+    """Fetch paginated PA features from a HUD ArcGIS FeatureServer."""
+    layer_id, layer_name = discover_arcgis_layer(session, service_url)
+    query_url = f"{service_url}/{layer_id}/query"
+
+    if layer_type == "QCT":
+        out_fields = "GEOID,TRACT,NAME"
+        where_clause = f"GEOID LIKE '{PA_STATE_FIPS}%'"
+        designation = "HUD Distressed Area (QCT)"
+        vintage_match = re.search(r"(20\d{2})", layer_name)
+        vintage = vintage_match.group(1) if vintage_match else layer_name
+    elif layer_type == "OZ":
+        out_fields = "GEOID10,TRACT,STATE_NAME"
+        where_clause = f"STATE='{PA_STATE_FIPS}'"
+        designation = "Federal Opportunity Zone"
+        vintage = "2018 Designation (2010 Census Tracts)"
+    else:
+        raise ValueError(f"Unsupported ArcGIS layer_type: {layer_type}")
+
+    all_features: list[dict[str, Any]] = []
+    offset = 0
+    page_size = 1000
+    while offset < 10_000:
+        params = {
+            "where": where_clause,
+            "outFields": out_fields,
+            "resultRecordCount": page_size,
+            "resultOffset": offset,
+            "f": "geojson",
+        }
+        resp = session.get(query_url, params=params, timeout=REQUEST_TIMEOUT)
+        resp.raise_for_status()
+        payload = resp.json()
+        if "error" in payload:
+            raise RuntimeError(f"ArcGIS query error on {query_url}: {payload['error']}")
+        features = payload.get("features", [])
+        if not features:
+            break
+        all_features.extend(features)
+        if len(features) < page_size:
+            break
+        offset += page_size
+
+    if not all_features:
+        raise ValidationError(f"No PA features returned from {query_url} ({layer_type}).")
+
+    gdf = gpd.GeoDataFrame.from_features(
+        {"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326"
+    )
+    if layer_type == "OZ" and "GEOID10" in gdf.columns:
+        gdf = gdf.rename(columns={"GEOID10": "GEOID"})
+    gdf["GEOID"] = gdf["GEOID"].astype(str).str.strip()
+    if "TRACT" in gdf.columns:
+        gdf["TRACT"] = gdf["TRACT"].astype(str).str.strip()
+    gdf["geometry"] = gdf["geometry"].simplify(
+        tolerance=SIMPLIFY_TOLERANCE, preserve_topology=True
+    )
+    gdf["Designation"] = designation
+    return gdf, query_url, vintage
+
+
+def validate_geodataframe(
+    gdf: gpd.GeoDataFrame,
+    dataset_name: str,
+    required_columns: list[str],
+    require_pa_geoid: bool = True,
+) -> None:
+    """Validate schema, non-empty row count, geometries, and PA GEOID prefixes."""
+    if not isinstance(gdf, gpd.GeoDataFrame):
+        raise ValidationError(f"{dataset_name}: expected GeoDataFrame, got {type(gdf).__name__}")
+    if gdf.empty:
+        raise ValidationError(f"{dataset_name}: dataset is empty (0 rows).")
+
+    missing = [col for col in required_columns if col not in gdf.columns]
+    if missing:
+        raise ValidationError(f"{dataset_name}: missing required columns {missing}.")
+
+    if gdf.geometry.isna().any() or gdf.geometry.is_empty.any():
+        raise ValidationError(f"{dataset_name}: contains null or empty geometries.")
+
+    if require_pa_geoid:
+        geoids = gdf["GEOID"].astype(str).str.strip()
+        if geoids.isna().any() or (geoids == "").any():
+            raise ValidationError(f"{dataset_name}: contains blank or null GEOID values.")
+        non_pa = geoids[~geoids.str.startswith(PA_STATE_FIPS)]
+        if not non_pa.empty:
+            sample = non_pa.head(5).tolist()
+            raise ValidationError(
+                f"{dataset_name}: found {len(non_pa)} GEOIDs without PA prefix '{PA_STATE_FIPS}' "
+                f"(examples: {sample})."
+            )
+
+
+def validate_tracts_snapshot(gdf_tracts: gpd.GeoDataFrame) -> None:
+    """Validate combined TIGER + LODES8 + ACS tracts GeoDataFrame."""
+    required = [
+        "GEOID",
+        "baseline_jobs",
+        "start_jobs",
+        "baseline_high_wage_jobs",
+        "job_growth",
+        "high_wage_growth",
+        "median_home_value",
+        "geometry",
+    ]
+    validate_geodataframe(gdf_tracts, "pa_tracts_lodes8_acs", required, require_pa_geoid=True)
+
+    valid_home_vals = gdf_tracts["median_home_value"].dropna()
+    if valid_home_vals.empty:
+        raise ValidationError("pa_tracts_lodes8_acs: no valid ACS B25077_001E home values found.")
+    if (valid_home_vals <= 0).any():
+        raise ValidationError(
+            "pa_tracts_lodes8_acs: found non-positive ACS B25077_001E values; "
+            "suppression codes must be converted to NaN."
+        )
+
+
+def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> dict[str, Any]:
+    """Fetch, validate, stage, and atomically publish all versioned snapshots and manifest."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    session = _http_session()
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    refreshed_at_utc = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    snapshot_id = now_utc.strftime("%Y%m%dT%H%M%SZ")
+
+    print("Discovering latest upstream federal dataset vintages...")
+    lodes_start, lodes_end = discover_latest_lodes_years(session)
+    tiger_year = discover_latest_tiger_year(session)
+    acs_year, acs_mode = discover_latest_acs_year(session, api_key=api_key)
+    print(
+        f"  LODES8: {lodes_start}-{lodes_end} | TIGER: {tiger_year} | "
+        f"ACS 5-Year: {acs_year} ({acs_mode})"
+    )
+
+    print("Fetching Census LODES8 WAC data...")
+    df_jobs, lodes_endpoint = fetch_lodes8(lodes_start, lodes_end)
+
+    print("Fetching Census TIGER/Line PA tracts...")
+    gdf_tiger, tiger_endpoint = fetch_tiger_tracts(tiger_year)
+
+    print("Fetching Census ACS 5-Year B25077_001E median home values...")
+    df_acs, acs_endpoint = fetch_acs_b25077(session, acs_year, acs_mode, api_key=api_key)
+
+    print("Fetching HUD Qualified Census Tracts (QCT)...")
+    gdf_qct, qct_endpoint, qct_vintage = fetch_arcgis_pa_layer(
+        session, HUD_QCT_SERVICE_URL, "QCT"
+    )
+
+    print("Fetching HUD Opportunity Zones (OZ)...")
+    gdf_oz, oz_endpoint, oz_vintage = fetch_arcgis_pa_layer(
+        session, HUD_OZ_SERVICE_URL, "OZ"
+    )
+
+    # Merge TIGER + LODES8 + ACS on 11-digit PA GEOID
+    gdf_tracts = gdf_tiger.merge(df_jobs, on="GEOID", how="left")
+    for col in [
+        "baseline_jobs",
+        "start_jobs",
+        "baseline_high_wage_jobs",
+        "start_high_wage_jobs",
+        "job_growth",
+        "high_wage_growth",
+    ]:
+        gdf_tracts[col] = gdf_tracts[col].fillna(0).astype("int64")
+
+    gdf_tracts = gdf_tracts.merge(df_acs, on="GEOID", how="left")
+
+    # Validate everything BEFORE writing or touching existing snapshots
+    print("Validating datasets...")
+    validate_tracts_snapshot(gdf_tracts)
+    validate_geodataframe(
+        gdf_qct, "hud_qct", ["GEOID", "TRACT", "NAME", "Designation", "geometry"]
+    )
+    validate_geodataframe(
+        gdf_oz, "opportunity_zones", ["GEOID", "TRACT", "STATE_NAME", "Designation", "geometry"]
+    )
+
+    tracts_filename = f"pa_tracts_lodes8_acs_{snapshot_id}.parquet"
+    qct_filename = f"pa_qct_{snapshot_id}.parquet"
+    oz_filename = f"pa_oz_{snapshot_id}.parquet"
+
+    acs_valid_count = int(gdf_tracts["median_home_value"].notna().sum())
+    acs_suppressed_count = int(gdf_tracts["median_home_value"].isna().sum())
+
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "snapshot_id": snapshot_id,
+        "refreshed_at_utc": refreshed_at_utc,
+        "geometry_simplify_tolerance": SIMPLIFY_TOLERANCE,
+        "datasets": {
+            "lodes8": {
+                "name": "Census LODES8 WAC (Workplace Area Characteristics)",
+                "vintage": f"{lodes_start}-{lodes_end}",
+                "start_year": lodes_start,
+                "end_year": lodes_end,
+                "source_agency": "U.S. Census Bureau (LEHD)",
+                "upstream_endpoint": lodes_endpoint,
+                "record_count": int(len(df_jobs)),
+                "refreshed_at_utc": refreshed_at_utc,
+                "file": tracts_filename,
+            },
+            "tiger_tracts": {
+                "name": "Census TIGER/Line Pennsylvania Tracts",
+                "vintage": str(tiger_year),
+                "source_agency": "U.S. Census Bureau (Geography Division)",
+                "upstream_endpoint": tiger_endpoint,
+                "record_count": int(len(gdf_tracts)),
+                "refreshed_at_utc": refreshed_at_utc,
+                "file": tracts_filename,
+            },
+            "acs_b25077": {
+                "name": "ACS 5-Year Median Value of Owner-Occupied Housing (B25077_001E)",
+                "vintage": f"{acs_year - 4}-{acs_year} ({acs_year} ACS 5-Year)",
+                "year": acs_year,
+                "source_agency": "U.S. Census Bureau (American Community Survey)",
+                "upstream_endpoint": acs_endpoint,
+                "record_count": int(len(df_acs)),
+                "valid_value_count": acs_valid_count,
+                "suppressed_count": acs_suppressed_count,
+                "refreshed_at_utc": refreshed_at_utc,
+                "file": tracts_filename,
+            },
+            "hud_qct": {
+                "name": "HUD Qualified Census Tracts (QCT)",
+                "vintage": qct_vintage,
+                "source_agency": "U.S. Department of Housing and Urban Development (HUD)",
+                "upstream_endpoint": qct_endpoint,
+                "record_count": int(len(gdf_qct)),
+                "refreshed_at_utc": refreshed_at_utc,
+                "file": qct_filename,
+            },
+            "opportunity_zones": {
+                "name": "Federal Qualified Opportunity Zones (OZ)",
+                "vintage": oz_vintage,
+                "source_agency": "U.S. Department of Housing and Urban Development (HUD) / U.S. Treasury",
+                "upstream_endpoint": oz_endpoint,
+                "record_count": int(len(gdf_oz)),
+                "refreshed_at_utc": refreshed_at_utc,
+                "file": oz_filename,
+            },
+        },
+    }
+
+    # Stage writes in a temporary directory inside output_dir and verify read-back
+    staging_dir = Path(tempfile.mkdtemp(prefix=".staging_", dir=str(output_dir)))
+    try:
+        staged_tracts = staging_dir / tracts_filename
+        staged_qct = staging_dir / qct_filename
+        staged_oz = staging_dir / oz_filename
+        staged_manifest = staging_dir / "data_manifest.json"
+
+        gdf_tracts.to_parquet(staged_tracts, index=False, compression="snappy")
+        gdf_qct.to_parquet(staged_qct, index=False, compression="snappy")
+        gdf_oz.to_parquet(staged_oz, index=False, compression="snappy")
+        staged_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+        # Verify read-back of staged Parquet files
+        validate_tracts_snapshot(gpd.read_parquet(staged_tracts))
+        validate_geodataframe(
+            gpd.read_parquet(staged_qct),
+            "hud_qct_readback",
+            ["GEOID", "TRACT", "NAME", "Designation", "geometry"],
+        )
+        validate_geodataframe(
+            gpd.read_parquet(staged_oz),
+            "opportunity_zones_readback",
+            ["GEOID", "TRACT", "STATE_NAME", "Designation", "geometry"],
+        )
+
+        # Promote new Parquet files, then atomically replace data_manifest.json
+        new_files = {tracts_filename, qct_filename, oz_filename}
+        for fname in new_files:
+            os.replace(staging_dir / fname, output_dir / fname)
+        os.replace(staged_manifest, output_dir / "data_manifest.json")
+
+        # Clean up superseded versioned Parquet snapshots
+        for old_file in output_dir.glob("pa_*.parquet"):
+            if old_file.name not in new_files:
+                old_file.unlink()
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    print(f"Successfully wrote validated snapshots to {output_dir} (snapshot_id={snapshot_id}).")
+    return manifest
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Refresh PA Economic Gap Parquet snapshots.")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent / "data",
+        help="Directory to write versioned Parquet snapshots and data_manifest.json.",
+    )
+    args = parser.parse_args(argv)
+    api_key = os.environ.get("CENSUS_API_KEY") or None
+    try:
+        build_and_write_snapshots(args.output_dir, api_key=api_key)
+    except Exception as exc:
+        print(f"ERROR: Data refresh failed; existing snapshots were preserved. Details: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
