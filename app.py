@@ -1,3 +1,9 @@
+import atexit
+import http.cookiejar
+import os
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import streamlit as st
 import pandas as pd
 import geopandas as gpd
@@ -12,6 +18,48 @@ from streamlit_folium import st_folium
 
 # Prevent OpenStreetMap from hanging the cloud server
 ox.settings.timeout = 20
+
+STARTUP_MAX_WORKERS = 5
+CENSUS_MAX_WORKERS = 4
+_HTTP_SESSION = None
+_HTTP_SESSION_LOCK = threading.Lock()
+
+
+def get_http_session():
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        with _HTTP_SESSION_LOCK:
+            if _HTTP_SESSION is None:
+                session = requests.Session()
+                adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10)
+                session.mount("https://", adapter)
+                session.mount("http://", adapter)
+                session.headers.update({"User-Agent": "Mozilla/5.0"})
+                session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+                _HTTP_SESSION = session
+    return _HTTP_SESSION
+
+
+def close_http_session():
+    global _HTTP_SESSION
+    with _HTTP_SESSION_LOCK:
+        if _HTTP_SESSION is not None:
+            _HTTP_SESSION.close()
+            _HTTP_SESSION = None
+
+
+atexit.register(close_http_session)
+
+
+def _download_to_file(url, dest_path, timeout=60):
+    session = get_http_session()
+    with session.get(url, stream=True, timeout=timeout) as response:
+        response.raise_for_status()
+        with open(dest_path, "wb") as f:
+            for chunk in response.iter_content(chunk_size=1024 * 64):
+                if chunk:
+                    f.write(chunk)
+    return dest_path
 
 st.set_page_config(page_title="PA Economic Gap Analysis", layout="wide")
 st.title("Pennsylvania Economic & Infrastructure Gap Analysis")
@@ -38,93 +86,122 @@ region_coords = REGIONS[selected_region]["coords"]
 region_zoom = REGIONS[selected_region]["zoom"]
 region_query = REGIONS[selected_region]["query"]
 
-# 1. Federal Data (Chunked Memory Optimization)
-@st.cache_data
+# 1. Federal Data (Chunked Memory Optimization + Concurrent Downloads)
+@st.cache_data(show_spinner=False)
 def load_census_data():
     base_url = "https://lehd.ces.census.gov/data/lodes/LODES8/pa"
-    xwalk = pd.read_csv(f"{base_url}/pa_xwalk.csv.gz", usecols=['tabblk2020', 'trct'], dtype=str)
-    
-    tract_21, tract_16 = pd.DataFrame(), pd.DataFrame()
-    for chunk in pd.read_csv(f"{base_url}/wac/pa_wac_S000_JT00_2021.csv.gz", usecols=['w_geocode', 'C000', 'CE03'], dtype={'w_geocode': str}, chunksize=50000):
-        tract_21 = pd.concat([tract_21, chunk.merge(xwalk, left_on='w_geocode', right_on='tabblk2020').groupby('trct')[['C000', 'CE03']].sum().reset_index()]).groupby('trct').sum().reset_index()
-        
-    for chunk in pd.read_csv(f"{base_url}/wac/pa_wac_S000_JT00_2016.csv.gz", usecols=['w_geocode', 'C000', 'CE03'], dtype={'w_geocode': str}, chunksize=50000):
-        tract_16 = pd.concat([tract_16, chunk.merge(xwalk, left_on='w_geocode', right_on='tabblk2020').groupby('trct')[['C000', 'CE03']].sum().reset_index()]).groupby('trct').sum().reset_index()
-    
-    del xwalk 
+    xwalk_url = f"{base_url}/pa_xwalk.csv.gz"
+    wac_21_url = f"{base_url}/wac/pa_wac_S000_JT00_2021.csv.gz"
+    wac_16_url = f"{base_url}/wac/pa_wac_S000_JT00_2016.csv.gz"
+    tiger_url = "https://www2.census.gov/geo/tiger/TIGER2021/TRACT/tl_2021_42_tract.zip"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        xwalk_path = os.path.join(tmpdir, "pa_xwalk.csv.gz")
+        wac_21_path = os.path.join(tmpdir, "pa_wac_S000_JT00_2021.csv.gz")
+        wac_16_path = os.path.join(tmpdir, "pa_wac_S000_JT00_2016.csv.gz")
+        tiger_path = os.path.join(tmpdir, "tl_2021_42_tract.zip")
+
+        def _fetch_xwalk():
+            _download_to_file(xwalk_url, xwalk_path)
+            return pd.read_csv(xwalk_path, usecols=['tabblk2020', 'trct'], dtype=str)
+
+        def _fetch_tracts():
+            _download_to_file(tiger_url, tiger_path)
+            gdf = gpd.read_file(tiger_path)
+            gdf['geometry'] = gdf['geometry'].simplify(tolerance=0.001, preserve_topology=True)
+            return gdf
+
+        with ThreadPoolExecutor(max_workers=CENSUS_MAX_WORKERS) as executor:
+            fut_xwalk = executor.submit(_fetch_xwalk)
+            fut_wac_21 = executor.submit(_download_to_file, wac_21_url, wac_21_path)
+            fut_wac_16 = executor.submit(_download_to_file, wac_16_url, wac_16_path)
+            fut_tracts = executor.submit(_fetch_tracts)
+
+            xwalk = fut_xwalk.result()
+            fut_wac_21.result()
+            fut_wac_16.result()
+            gdf_tracts = fut_tracts.result()
+
+        tract_21, tract_16 = pd.DataFrame(), pd.DataFrame()
+        for chunk in pd.read_csv(wac_21_path, usecols=['w_geocode', 'C000', 'CE03'], dtype={'w_geocode': str}, chunksize=50000):
+            tract_21 = pd.concat([tract_21, chunk.merge(xwalk, left_on='w_geocode', right_on='tabblk2020').groupby('trct')[['C000', 'CE03']].sum().reset_index()]).groupby('trct').sum().reset_index()
+
+        for chunk in pd.read_csv(wac_16_path, usecols=['w_geocode', 'C000', 'CE03'], dtype={'w_geocode': str}, chunksize=50000):
+            tract_16 = pd.concat([tract_16, chunk.merge(xwalk, left_on='w_geocode', right_on='tabblk2020').groupby('trct')[['C000', 'CE03']].sum().reset_index()]).groupby('trct').sum().reset_index()
+
+    del xwalk
     df_jobs = pd.merge(tract_21, tract_16, on='trct', suffixes=('_21', '_16'), how='outer').fillna(0)
     df_jobs['job_growth'] = df_jobs['C000_21'] - df_jobs['C000_16']
     df_jobs['high_wage_growth'] = df_jobs['CE03_21'] - df_jobs['CE03_16']
-    
-    tiger_url = "https://www2.census.gov/geo/tiger/TIGER2021/TRACT/tl_2021_42_tract.zip"
-    gdf_tracts = gpd.read_file(tiger_url)
-    gdf_tracts['geometry'] = gdf_tracts['geometry'].simplify(tolerance=0.001, preserve_topology=True)
-    
+
     gdf_mapped = gdf_tracts.merge(df_jobs, left_on='GEOID', right_on='trct', how='left')
     for col in ['job_growth', 'high_wage_growth', 'C000_21']: gdf_mapped[col] = gdf_mapped[col].fillna(0)
-        
+
     np.random.seed(42)
     gdf_mapped['baseline_home_value'] = 180000 + (gdf_mapped['high_wage_growth'] * 1200) + (gdf_mapped['C000_21'] * 45)
     gdf_mapped['baseline_home_value'] = gdf_mapped['baseline_home_value'].clip(lower=95000, upper=650000)
     return gdf_mapped
 
 # 2. Capital Velocity Data
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def load_permit_data():
     wprdc_url = "https://data.wprdc.org/api/3/action/datastore_search"
     params = {'resource_id': '20162fb2-7a09-43c1-b0b3-34e87754d9a8', 'q': 'COMMERCIAL', 'limit': 1000}
     try:
-        response = requests.get(wprdc_url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-        df_permits = pd.DataFrame(response.json()['result']['records'])
+        session = get_http_session()
+        with session.get(wprdc_url, params=params, timeout=10) as response:
+            response.raise_for_status()
+            df_permits = pd.DataFrame(response.json()['result']['records'])
         if df_permits.empty: return gpd.GeoDataFrame()
         df_permits['cost'] = pd.to_numeric(df_permits.get('estimated_cost', 0), errors='coerce').fillna(0)
         lat_col = 'latitude' if 'latitude' in df_permits.columns else 'y'
         lon_col = 'longitude' if 'longitude' in df_permits.columns else 'x'
         df_permits = df_permits.dropna(subset=[lat_col, lon_col])
         return gpd.GeoDataFrame(df_permits, geometry=gpd.points_from_xy(df_permits[lon_col], df_permits[lat_col]), crs="EPSG:4326")[lambda x: x['cost'] > 0]
-    except: return gpd.GeoDataFrame()
+    except Exception: return gpd.GeoDataFrame()
 
 # 3. True Polygon OSM Loaders
 osm_tags = {'amenity': ['bank', 'hospital', 'childcare', 'university', 'college', 'clinic', 'dentist', 'pharmacy'], 'shop': ['supermarket', 'mall', 'wholesale'], 'healthcare': ['hospital', 'clinic', 'center']}
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def load_osm_regional(query_str):
     if not query_str: return gpd.GeoDataFrame()
     try:
         gdf = ox.features_from_place(query_str, tags=osm_tags)
         if not gdf.empty: return gdf.to_crs(epsg=4326)
-    except: pass
+    except Exception: pass
     return gpd.GeoDataFrame()
 
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def load_osm_tract(wkt_polygon):
     from shapely import wkt
     try:
         gdf = ox.features_from_polygon(wkt.loads(wkt_polygon), tags=osm_tags)
         if not gdf.empty: return gdf.to_crs(epsg=4326)
-    except: pass
+    except Exception: pass
     return gpd.GeoDataFrame()
 
 # 4. Federal Boundaries
-@st.cache_data
+@st.cache_data(show_spinner=False)
 def load_federal_boundaries(layer_type):
     url = "https://services6.arcgis.com/zDzo4EZXf1AjkPjO/ArcGIS/rest/services/Qualified_Census_Tracts_2025/FeatureServer/0/query" if layer_type == "QCT" else "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/Opportunity_Zones/FeatureServer/0/query"
     out_fields = "GEOID,TRACT,NAME" if layer_type == "QCT" else "TRACT,STATE_NAME"
     where_clause = "GEOID LIKE '42%'" if layer_type == "QCT" else "TRACT LIKE '42%'"
     all_features = []
     offset = 0
+    session = get_http_session()
     while offset < 4000:
         params = {"where": where_clause, "outFields": out_fields, "resultRecordCount": 1000, "resultOffset": offset, "f": "geojson"}
         try:
-            response = requests.get(url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-            if response.ok:
-                features = response.json().get("features", [])
-                if not features: break
-                all_features.extend(features)
-                if len(features) < 1000: break
-                offset += 1000
-            else: break
-        except: break
+            with session.get(url, params=params, timeout=15) as response:
+                if response.ok:
+                    features = response.json().get("features", [])
+                    if not features: break
+                    all_features.extend(features)
+                    if len(features) < 1000: break
+                    offset += 1000
+                else: break
+        except Exception: break
     if all_features:
         gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
         if not gdf.empty:
@@ -133,15 +210,42 @@ def load_federal_boundaries(layer_type):
             return gdf
     return gpd.GeoDataFrame()
 
+
+def load_startup_data(selected_region, region_query, max_workers=STARTUP_MAX_WORKERS):
+    worker_count = max(1, min(max_workers, STARTUP_MAX_WORKERS))
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = {
+            "census": executor.submit(load_census_data),
+            "qct": executor.submit(load_federal_boundaries, "QCT"),
+            "oz": executor.submit(load_federal_boundaries, "OZ"),
+            "infra": executor.submit(load_osm_regional, region_query),
+        }
+        if selected_region == "Pittsburgh":
+            futures["permits"] = executor.submit(load_permit_data)
+
+        gdf_mapped = futures["census"].result()
+
+        def _safe_result(key):
+            if key not in futures:
+                return gpd.GeoDataFrame()
+            try:
+                result = futures[key].result()
+                return result if isinstance(result, gpd.GeoDataFrame) else gpd.GeoDataFrame()
+            except Exception:
+                return gpd.GeoDataFrame()
+
+        gdf_qct = _safe_result("qct")
+        gdf_oz = _safe_result("oz")
+        gdf_permits = _safe_result("permits")
+        gdf_infra = _safe_result("infra")
+
+    return gdf_mapped, gdf_qct, gdf_oz, gdf_permits, gdf_infra
+
+
 # --- INITIALIZE & LOAD DATA ---
 with st.spinner(f"Loading {selected_region} Data & Compiling Spatial Matrices..."):
     try:
-        gdf_mapped = load_census_data()
-        gdf_qct = load_federal_boundaries("QCT")
-        gdf_oz = load_federal_boundaries("OZ")
-        gdf_permits = load_permit_data() if selected_region == "Pittsburgh" else gpd.GeoDataFrame()
-        
-        gdf_infra = load_osm_regional(region_query)
+        gdf_mapped, gdf_qct, gdf_oz, gdf_permits, gdf_infra = load_startup_data(selected_region, region_query)
         if gdf_infra.empty and not gdf_mapped.empty:
             active_row = gdf_mapped[gdf_mapped['GEOID'] == st.session_state.selected_geoid]
             if not active_row.empty:
