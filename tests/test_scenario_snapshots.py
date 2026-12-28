@@ -1,0 +1,273 @@
+import csv
+import io
+import json
+
+import geopandas as gpd
+import pytest
+from shapely.geometry import Polygon
+
+from scenario_snapshots import (
+    COMPARISON_METRIC_SPECS,
+    SCENARIO_SCHEMA_VERSION,
+    build_scenario_comparison,
+    compute_scenario_portfolio,
+    delete_scenario_snapshot,
+    export_comparison_csv,
+    export_scenarios_json,
+    import_scenarios_json,
+    load_scenario_snapshot,
+    save_scenario_snapshot,
+)
+from simulation_utils import compute_tract_io_projection
+
+
+def _make_sample_gdf() -> gpd.GeoDataFrame:
+    """Create a synthetic PA GeoDataFrame matching app.py's baseline_jobs schema."""
+    pgh_poly = Polygon([(-80.02, 40.42), (-79.97, 40.42), (-79.97, 40.46), (-80.02, 40.46)])
+    pgh_neighbor = Polygon([(-79.97, 40.42), (-79.92, 40.42), (-79.92, 40.46), (-79.97, 40.46)])
+    phl_poly = Polygon([(-75.19, 39.93), (-75.14, 39.93), (-75.14, 39.97), (-75.19, 39.97)])
+
+    return gpd.GeoDataFrame(
+        {
+            "GEOID": ["42003010301", "42003010400", "42101000100"],
+            "NAMELSAD": ["Census Tract 103.01", "Census Tract 104", "Census Tract 1"],
+            "baseline_jobs": [2000.0, 400.0, 3500.0],
+            "job_growth": [50, -40, 120],
+            "high_wage_growth": [30, -15, 80],
+            "baseline_home_value": [250000.0, 160000.0, 320000.0],
+        },
+        geometry=[pgh_poly, pgh_neighbor, phl_poly],
+        crs="EPSG:4326",
+    )
+
+
+class TestSnapshotCRUDAndIsolation:
+    def test_save_rejects_empty_and_duplicate_names_without_overwriting(self):
+        snapshots = {}
+        ok_empty, msg_empty = save_scenario_snapshot(snapshots, "   ", {"42003010301": ["Small / Community-Scale Bank / Financial Institution"]})
+        assert ok_empty is False
+        assert "non-empty" in msg_empty.lower()
+        assert snapshots == {}
+
+        active_mods = {"42003010301": ["Medium / Regional-Scale Hospital / Medical Center"]}
+        ok1, _ = save_scenario_snapshot(snapshots, "Hospital Package", active_mods)
+        assert ok1 is True
+        assert "Hospital Package" in snapshots
+        assert snapshots["Hospital Package"]["created_at"]
+
+        # Duplicate name (different case and extra whitespace) must be rejected without overwriting
+        ok_dup, msg_dup = save_scenario_snapshot(
+            snapshots,
+            "  hospital package  ",
+            {"42003010301": ["Small / Community-Scale Grocery Store / Supermarket"]},
+        )
+        assert ok_dup is False
+        assert "already exists" in msg_dup.lower()
+        assert snapshots["Hospital Package"]["tract_modifications"] == {
+            "42003010301": ["Medium / Regional-Scale Hospital / Medical Center"]
+        }
+
+    def test_deep_copy_isolation_on_save_and_load(self):
+        snapshots = {}
+        working_mods = {
+            "42003010301": ["Medium / Regional-Scale Hospital / Medical Center"],
+            "42003010400": [],  # empty lists should be stripped
+        }
+        ok, _ = save_scenario_snapshot(snapshots, "Transit Hospital", working_mods)
+        assert ok is True
+
+        # Mutate working state (simulating submitting sim_form_{geoid})
+        working_mods["42003010301"].append("Medium / Regional Bus Rapid Transit (BRT) Corridor")
+        working_mods["42101000100"] = ["Large / Enterprise Mega-Scale Tech / R&D Campus"]
+
+        # Saved snapshot must be completely unaffected
+        assert snapshots["Transit Hospital"]["tract_modifications"] == {
+            "42003010301": ["Medium / Regional-Scale Hospital / Medical Center"]
+        }
+
+        # Loading returns a deep copy; mutating loaded result must not mutate saved snapshot
+        loaded = load_scenario_snapshot(snapshots, "Transit Hospital")
+        assert loaded == {"42003010301": ["Medium / Regional-Scale Hospital / Medical Center"]}
+        loaded["42003010301"].append("Small / Community-Scale Bank / Financial Institution")
+        assert snapshots["Transit Hospital"]["tract_modifications"] == {
+            "42003010301": ["Medium / Regional-Scale Hospital / Medical Center"]
+        }
+
+    def test_delete_snapshot(self):
+        snapshots = {}
+        save_scenario_snapshot(snapshots, "Temp", {"42003010301": ["Small / Community-Scale Bank / Financial Institution"]})
+        ok_del, _ = delete_scenario_snapshot(snapshots, "Temp")
+        assert ok_del is True
+        assert "Temp" not in snapshots
+        ok_missing, _ = delete_scenario_snapshot(snapshots, "Temp")
+        assert ok_missing is False
+
+
+class TestExtractedIOCalculatorAndPortfolio:
+    def test_compute_tract_io_projection_works_with_baseline_jobs_column(self):
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010301"].iloc[0]
+        anchors = [
+            "Medium / Regional-Scale Hospital / Medical Center",
+            "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+        ]
+        proj = compute_tract_io_projection("42003010301", row, anchors)
+        assert proj["baseline_jobs"] == 2000
+        assert proj["synergy_active"] is True
+        # direct = int((300 + 150) * 1.25) = 562
+        assert proj["tot_direct"] == 562
+        assert proj["tot_capex"] == 270.0
+        assert proj["max_build_years"] == 3
+
+    def test_multi_tract_portfolio_aggregation(self):
+        gdf = _make_sample_gdf()
+        mods = {
+            "42003010301": [
+                "Medium / Regional-Scale Hospital / Medical Center",
+                "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+            ],
+            "42101000100": [
+                "Large / Enterprise Mega-Scale Advanced Manufacturing",
+            ],
+        }
+        portfolio = compute_scenario_portfolio(gdf, mods)
+        assert portfolio["modified_tract_count"] == 2
+        assert portfolio["anchor_count"] == 3
+        assert len(portfolio["tract_breakdowns"]) == 2
+        assert portfolio["missing_geoids"] == []
+
+        # Tract 1 (Hospital + BRT with 1.25x TOD synergy): capex=270, const=800, direct=562, indirect=225, induced=300, retail=343, tax=6250000, build=3
+        # Tract 2 (Mega Manufacturing, no synergy): capex=400, const=1100, direct=600, indirect=550, induced=320, retail=140, tax=3800000, build=5
+        assert portfolio["capex_millions"] == pytest.approx(670.0)
+        assert portfolio["construction_jobs"] == 1900
+        assert portfolio["direct_jobs"] == 562 + 600
+        assert portfolio["indirect_jobs"] == 225 + 550
+        assert portfolio["induced_jobs"] == 300 + 320
+        assert portfolio["retail_jobs"] == 343 + 140
+        assert portfolio["host_tax_lift"] == 6250000 + 3800000
+        assert portfolio["halo_tax_lift"] == pytest.approx((6250000 + 3800000) * 0.35)
+        assert portfolio["total_tax_lift"] == pytest.approx((6250000 + 3800000) * 1.35)
+        assert portfolio["max_build_years"] == 5
+        # Average housing lift % across the 2 tracts: ((0.16 * 1.25 * 100) + (0.14 * 100)) / 2 = (20.0 + 14.0) / 2 = 17.0
+        assert portfolio["housing_lift_pct"] == pytest.approx(17.0)
+
+    def test_empty_portfolio_and_missing_geoid_handling(self):
+        gdf = _make_sample_gdf()
+        empty_port = compute_scenario_portfolio(gdf, {})
+        assert empty_port["modified_tract_count"] == 0
+        assert empty_port["capex_millions"] == 0.0
+        assert empty_port["max_build_years"] == 0
+
+        missing_port = compute_scenario_portfolio(
+            gdf, {"99999999999": ["Small / Community-Scale Bank / Financial Institution"]}
+        )
+        assert missing_port["modified_tract_count"] == 0
+        assert missing_port["missing_geoids"] == ["99999999999"]
+
+
+class TestComparisonDeltasAndSerialization:
+    def test_comparison_deltas_and_csv_export(self):
+        gdf = _make_sample_gdf()
+        snapshots = {}
+        save_scenario_snapshot(
+            snapshots,
+            "Transit Hospital",
+            {
+                "42003010301": [
+                    "Medium / Regional-Scale Hospital / Medical Center",
+                    "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+                ]
+            },
+        )
+        save_scenario_snapshot(
+            snapshots,
+            "Logistics & Mfg",
+            {
+                "42003010301": [
+                    "Large / Enterprise Mega-Scale Fulfillment / Logistics Hub",
+                    "Medium / Regional-Scale Advanced Manufacturing",
+                ]
+            },
+        )
+
+        comp = build_scenario_comparison(
+            gdf, snapshots, baseline_name="Transit Hospital", comparison_names=["Logistics & Mfg"]
+        )
+        assert comp["baseline_name"] == "Transit Hospital"
+        assert comp["scenario_names"] == ["Transit Hospital", "Logistics & Mfg"]
+        assert len(comp["comparison_records"]) == 2
+
+        base_rec, comp_rec = comp["comparison_records"]
+        assert base_rec["role"] == "Baseline"
+        assert comp_rec["role"] == "Comparison"
+
+        for metric_key, _ in COMPARISON_METRIC_SPECS:
+            assert base_rec[f"delta_{metric_key}"] == 0
+            expected_delta = round(comp_rec[metric_key] - base_rec[metric_key], 2)
+            assert comp_rec[f"delta_{metric_key}"] == pytest.approx(expected_delta)
+
+        # Verify display DataFrame has delta column
+        assert "Δ Logistics & Mfg vs Baseline" in comp["comparison_df"].columns
+
+        # Verify UTF-8 CSV export
+        csv_text = export_comparison_csv(comp["comparison_records"])
+        csv_bytes = csv_text.encode("utf-8")
+        reader = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
+        assert len(reader) == 2
+        assert reader[0]["scenario_name"] == "Transit Hospital"
+        assert reader[1]["scenario_name"] == "Logistics & Mfg"
+        assert reader[0]["modified_tract_count"] == "1"
+        assert "Hospital" in reader[0]["anchors"]
+        assert "delta_capex_millions" in reader[1]
+        assert "delta_total_tax_lift" in reader[1]
+        assert "delta_halo_jobs" in reader[1]
+
+    def test_json_export_and_import_roundtrip_and_error_handling(self):
+        gdf = _make_sample_gdf()
+        snapshots = {}
+        save_scenario_snapshot(
+            snapshots,
+            "Scenario A",
+            {"42003010301": ["Medium / Regional-Scale Hospital / Medical Center"]},
+            created_at="2026-01-15T12:00:00+00:00",
+        )
+        save_scenario_snapshot(
+            snapshots,
+            "Scenario B",
+            {
+                "42003010301": ["Small / Community-Scale Grocery Store / Supermarket"],
+                "42101000100": ["Medium / Regional-Scale Tech / R&D Campus"],
+            },
+            created_at="2026-01-15T12:05:00+00:00",
+        )
+
+        json_text = export_scenarios_json(gdf, snapshots)
+        parsed = json.loads(json_text)
+        assert parsed["schema_version"] == SCENARIO_SCHEMA_VERSION
+        assert parsed["scenario_count"] == 2
+        assert parsed["scenarios"][0]["portfolio_totals"]["capex_millions"] == 150.0
+        assert parsed["scenarios"][1]["portfolio_totals"]["modified_tract_count"] == 2
+
+        # Restore into an empty session
+        restored, imported_names, warnings = import_scenarios_json(json_text, {})
+        assert imported_names == ["Scenario A", "Scenario B"]
+        assert warnings == []
+        assert restored["Scenario A"]["created_at"] == "2026-01-15T12:00:00+00:00"
+        assert restored["Scenario B"]["tract_modifications"] == {
+            "42003010301": ["Small / Community-Scale Grocery Store / Supermarket"],
+            "42101000100": ["Medium / Regional-Scale Tech / R&D Campus"],
+        }
+
+        # Re-importing the same JSON into already-populated session skips duplicates with warnings
+        restored_again, imported_again, dup_warnings = import_scenarios_json(json_text, restored)
+        assert imported_again == []
+        assert len(dup_warnings) == 2
+        assert set(restored_again.keys()) == {"Scenario A", "Scenario B"}
+
+        # Malformed JSON raises ValueError
+        with pytest.raises(ValueError, match="Invalid JSON"):
+            import_scenarios_json("{not valid json", {})
+
+        # Missing 'scenarios' list raises ValueError
+        with pytest.raises(ValueError, match="scenarios"):
+            import_scenarios_json(json.dumps({"foo": "bar"}), {})
