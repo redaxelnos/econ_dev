@@ -219,3 +219,78 @@ def test_dynamic_labels_and_io_matrix_constants():
     assert app.HALO_CAPTURE_SHARE == 0.60
     assert app.HALO_TAX_FACTOR == 0.35
     assert app.HALO_HOUSING_FACTOR == 0.35
+
+
+def test_all_recommendations_exist_in_canonical_catalog():
+    """Every likely_anchor and dream_anchor across all branches must exist verbatim in FEATURE_OPTIONS and IO_MATRIX."""
+    feature_set = set(app.FEATURE_OPTIONS)
+    io_set = set(app.IO_MATRIX.keys())
+    assert feature_set == io_set
+    assert len(app.ANCHOR_OPTIONS) == 29
+
+    scenarios = [
+        (4000, ["Hospital"]),                  # base_j > 3000, has_med and not has_edu
+        (4000, ["University"]),                # base_j > 3000, has_edu and not has_med
+        (4000, ["Hospital", "University"]),    # base_j > 3000, else
+        (4000, []),                            # base_j > 3000, else
+        (1200, ["Supermarket", "Bank"]),       # base_j > 800, has_food and has_fin
+        (1200, ["Supermarket"]),               # base_j > 800, has_food and not has_fin
+        (1200, []),                            # base_j > 800, else
+        (300, ["Supermarket"]),                # base_j <= 800, has_food
+        (300, []),                             # base_j <= 800, else
+    ]
+    for base_j, features in scenarios:
+        likely, dream = app.recommend_anchors(base_j, features)
+        assert likely in feature_set, f"likely_anchor '{likely}' missing from FEATURE_OPTIONS"
+        assert likely in io_set, f"likely_anchor '{likely}' missing from IO_MATRIX"
+        assert dream in feature_set, f"dream_anchor '{dream}' missing from FEATURE_OPTIONS"
+        assert dream in io_set, f"dream_anchor '{dream}' missing from IO_MATRIX"
+
+
+def test_apply_anchor_to_tract_is_idempotent_and_validates_catalog():
+    mods = {}
+    anchor = "Medium / Regional-Scale Hospital / Medical Center"
+    updated = app.apply_anchor_to_tract(mods, "42003010301", anchor)
+    assert updated == [anchor]
+    assert mods["42003010301"] == [anchor]
+
+    # Applying same anchor again does not duplicate
+    updated_again = app.apply_anchor_to_tract(mods, "42003010301", anchor)
+    assert updated_again == [anchor]
+
+    # Rejects non-canonical anchor labels
+    with pytest.raises(ValueError):
+        app.apply_anchor_to_tract(mods, "42003010301", "Nonexistent Anchor")
+
+
+def test_counterfactual_mode_overlay_defaults_and_tract_focus():
+    assert app.get_objective_overlay_defaults("🔮 Counterfactual Simulation") == (False, False, False, False)
+    assert app.get_objective_overlay_defaults("Full Spectrum View (All Tracts)") == (True, True, True, True)
+    assert app.get_objective_overlay_defaults("⚠️ Severely Disadvantaged Focus") == (False, True, True, True)
+    assert app.get_objective_overlay_defaults("🌟 High-Growth Scaling Focus") == (True, False, False, False)
+
+    gdf = gpd.GeoDataFrame(
+        {"GEOID": ["42003010300", "42003010400", "42101000100", "42101000200"]},
+        geometry=[Point(-79.99, 40.44), Point(-79.98, 40.45), Point(-75.16, 39.95), Point(-75.15, 39.96)],
+        crs="EPSG:4326",
+    )
+
+    # With no modifications, keeps all tracts clickable and signals initial prompt
+    empty_filtered, needs_prompt = app.filter_simulation_map_tracts(gdf, [], [], "42003010300")
+    assert needs_prompt is True
+    assert len(empty_filtered) == 4
+
+    # With modifications, focuses on modified tracts + spillover halos + selected tract
+    focused, needs_prompt_active = app.filter_simulation_map_tracts(
+        gdf, ["42003010300"], ["42003010400"], "42101000100"
+    )
+    assert needs_prompt_active is False
+    assert set(focused["GEOID"]) == {"42003010300", "42003010400", "42101000100"}
+
+
+def test_requirements_txt_excludes_unused_scikit_learn():
+    req_path = Path(__file__).resolve().parent.parent / "requirements.txt"
+    req_text = req_path.read_text(encoding="utf-8").lower()
+    assert "scikit-learn" not in req_text
+    assert "sklearn" not in req_text
+
