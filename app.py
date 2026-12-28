@@ -5613,7 +5613,6 @@ def load_census_data():
     for col in ["job_growth", "high_wage_growth", "C000_21"]:
         gdf_mapped[col] = gdf_mapped[col].fillna(0)
 
-    np.random.seed(42)
     gdf_mapped["baseline_home_value"] = (
         180000 + (gdf_mapped["high_wage_growth"] * 1200) + (gdf_mapped["C000_21"] * 45)
     )
@@ -6371,7 +6370,6 @@ def load_census_data():
     gdf_mapped = gdf_tracts.merge(df_jobs, left_on='GEOID', right_on='trct', how='left')
     for col in ['job_growth', 'high_wage_growth', 'C000_21']: gdf_mapped[col] = gdf_mapped[col].fillna(0)
         
-    np.random.seed(42)
     gdf_mapped['baseline_home_value'] = 180000 + (gdf_mapped['high_wage_growth'] * 1200) + (gdf_mapped['C000_21'] * 45)
     gdf_mapped['baseline_home_value'] = gdf_mapped['baseline_home_value'].clip(lower=95000, upper=650000)
     return gdf_mapped
@@ -6437,7 +6435,6 @@ def load_federal_boundaries(layer_type):
         gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
         if not gdf.empty:
             gdf['geometry'] = gdf['geometry'].simplify(tolerance=0.001, preserve_topology=True)
-            gdf['Designation'] = 'HUD Distressed Area (QCT)' if layer_type == "QCT" else 'Federal Opportunity Zone'
             return gdf
     return gpd.GeoDataFrame()
 
@@ -7604,17 +7601,6 @@ def load_permit_data(wprdc_url: str, resource_id: str):
 # 3. True Polygon OSM Loaders
 @st.cache_data(ttl=86400)
 def load_osm_regional(query_str: Optional[str]):
-def load_osm_regional(query_str: str):
-    if not query_str:
-        return gpd.GeoDataFrame()
-    try:
-        gdf = ox.features_from_place(query_str, tags=OSM_TAGS)
-        if not gdf.empty:
-            return gdf.to_crs(epsg=4326)
-    except Exception:
-        pass
-    return gpd.GeoDataFrame()
-    source_name = "OpenStreetMap (Regional)"
     if not query_str:
         return gpd.GeoDataFrame()
     try:
@@ -7630,14 +7616,6 @@ def load_osm_regional(query_str: str):
 def load_osm_tract(wkt_polygon: str):
     from shapely import wkt
 
-    try:
-        gdf = ox.features_from_polygon(wkt.loads(wkt_polygon), tags=OSM_TAGS)
-        if not gdf.empty:
-            return gdf.to_crs(epsg=4326)
-    except Exception:
-        pass
-    return gpd.GeoDataFrame()
-    source_name = "OpenStreetMap (Tract)"
     try:
         gdf = ox.features_from_polygon(wkt.loads(wkt_polygon), tags=OSM_TAGS)
         if not gdf.empty:
@@ -7666,23 +7644,8 @@ def load_federal_boundaries(layer_type: str, service_url: str):
         try:
             response = requests.get(service_url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
             if response.ok:
-                features = response.json().get("features", [])
                 payload = response.json()
                 if isinstance(payload, dict) and "error" in payload:
-                    err_obj = payload["error"]
-                    if isinstance(err_obj, dict):
-                        msg = str(err_obj.get("message") or "").strip()
-                        code = err_obj.get("code")
-                        details = err_obj.get("details")
-                        if msg:
-                            error_reason = f"ArcGIS error {code}: {msg}" if code is not None else msg
-                        elif details:
-                            detail_str = "; ".join(str(d) for d in details) if isinstance(details, list) else str(details)
-                            error_reason = f"ArcGIS error {code}: {detail_str}" if code is not None else detail_str
-                        else:
-                            error_reason = f"ArcGIS error {code}" if code is not None else str(err_obj)
-                    else:
-                        error_reason = str(err_obj).strip() or "Unknown ArcGIS error"
                     break
                 features = payload.get("features", [])
                 if not features:
@@ -7699,20 +7662,6 @@ def load_federal_boundaries(layer_type: str, service_url: str):
         gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
         if not gdf.empty:
             gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
-            gdf["Designation"] = "HUD Distressed Area (QCT)" if layer_type == "QCT" else "Federal Opportunity Zone"
-            return gdf, loaded_at
-    return gpd.GeoDataFrame(), loaded_at
-                error_reason = f"HTTP {response.status_code}"
-                break
-        except Exception:
-            break
-    if all_features:
-        gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
-        if not gdf.empty:
-            gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
-            gdf["Designation"] = (
-                "Low-Income Qualified Census Tract (HUD)" if layer_type == "QCT" else "Federal Opportunity Zone"
-            )
             return gdf, loaded_at
     return gpd.GeoDataFrame(), loaded_at
 
@@ -7970,8 +7919,6 @@ def render_data_load_error_banner(
 def main() -> None:
     st.set_page_config(page_title="PA Economic Gap Analysis", layout="wide")
     inject_a11y_styles(theme="light")
-def main() -> None:
-    st.set_page_config(page_title="PA Economic Gap Analysis", layout="wide")
     st.title("Pennsylvania Economic & Infrastructure Gap Analysis")
     sim_live_region = mount_live_region("econ-sim-status", politeness="polite")
     kpi_live_region = mount_live_region("econ-kpi-status", politeness="polite")
@@ -8001,16 +7948,12 @@ def main() -> None:
 
     # --- INITIALIZE & LOAD DATA ---
     load_timestamps = {}
-    with st.spinner(
-        f"Loading Pennsylvania job counts, tract boundaries, and local amenities for {selected_region}..."
-    ):
-    with st.spinner(f"Loading {selected_region} Data & Compiling Spatial Matrices..."):
-        try:
-            gdf_base, load_timestamps["census"] = load_census_data(
     loader_statuses = []
     osm_context_ok = True
     osm_context_error = None
-    with st.spinner(f"Loading {selected_region} Data & Compiling Spatial Matrices..."):
+    with st.spinner(
+        f"Loading Pennsylvania job counts, tract boundaries, and local amenities for {selected_region}..."
+    ):
         try:
             (
                 gdf_mapped,
@@ -8025,30 +7968,6 @@ def main() -> None:
                 data_config["lodes_start_wac_url"],
                 data_config["lodes_end_wac_url"],
                 data_config["tiger_tract_url"],
-            )
-            acs_result = load_acs_home_values(
-                data_config["acs_api_url"],
-                data_config["acs_year"],
-                timeout_seconds=data_config["acs_timeout_seconds"],
-                has_api_key=bool(data_config["census_api_key"]),
-                _api_key=data_config["census_api_key"],
-            )
-            gdf_mapped = merge_acs_home_values(gdf_base, acs_result, data_config["acs_year"])
-            if not gdf_mapped.empty and st.session_state.selected_geoid not in set(gdf_mapped["GEOID"].astype(str)):
-                st.session_state.selected_geoid = str(gdf_mapped["GEOID"].iloc[0])
-
-            gdf_qct, load_timestamps["qct"] = load_federal_boundaries("QCT", data_config["qct_service_url"])
-            gdf_oz, load_timestamps["oz"] = load_federal_boundaries("OZ", data_config["oz_service_url"])
-            if selected_region == "Pittsburgh":
-                gdf_permits, load_timestamps["permits"] = load_permit_data(
-                    data_config["wprdc_url"], data_config["wprdc_resource_id"]
-                )
-            else:
-                gdf_permits = gpd.GeoDataFrame()
-
-            gdf_infra = load_osm_regional(region_query)
-            if gdf_infra.empty and not gdf_mapped.empty:
-                active_row = gdf_mapped[gdf_mapped["GEOID"] == st.session_state.selected_geoid]
                 data_config["acs_api_url"],
                 data_config["acs_year"],
                 data_config["acs_timeout_seconds"],
@@ -8084,15 +8003,6 @@ def main() -> None:
                 active_row = gdf_mapped[gdf_mapped["GEOID"].astype(str) == str(st.session_state.selected_geoid)]
                 if not active_row.empty:
                     gdf_infra = fetch_tract_osm_features(active_row.geometry.iloc[0])
-                    buffered_wkt = (
-                        gpd.GeoSeries([active_row.geometry.iloc[0]], crs="EPSG:4326")
-                        .to_crs(epsg=3857)
-                        .buffer(500)
-                        .to_crs(epsg=4326)
-                        .iloc[0]
-                        .wkt
-                    )
-                    gdf_infra = load_osm_tract(buffered_wkt)
         except Exception:
             logger.exception("Failed to load core Pennsylvania economic datasets")
             render_data_load_error_banner(
@@ -8108,12 +8018,6 @@ def main() -> None:
                 ],
                 retry_key="retry_core_data_load",
             )
-                    gdf_infra, osm_tract_status = load_osm_tract(buffered_wkt)
-                    loader_statuses.append(osm_tract_status)
-                    osm_context_ok = osm_tract_status["ok"]
-                    osm_context_error = osm_tract_status["error"]
-        except Exception as exc:
-            st.error(f"Failed to load core Census data: {exc}")
             st.stop()
 
     acs_live = acs_result.get("status") == "live"
@@ -8416,16 +8320,6 @@ def main() -> None:
                 else:
                     clamped = clamp_value(feature["properties"].get(metric_col), vmin, vmax)
                     return {
-                        "fillColor": colormap(feature["properties"][metric_col])
-                        if feature["properties"][metric_col] is not None
-                        else "transparent",
-                    val = feature["properties"].get(metric_col)
-                    if val is not None and pd.notna(val):
-                        clamped_val = max(vmin, min(vmax, float(val)))
-                        fill_color = colormap(clamped_val)
-                    else:
-                        fill_color = "transparent"
-                    return {
                         "fillColor": colormap(clamped) if clamped is not None else "transparent",
                         "color": "#222222",
                         "weight": 0.8,
@@ -8436,7 +8330,6 @@ def main() -> None:
 
             folium.GeoJson(
                 filtered_tracts,
-                name="Job Creation Heatmap (Census LEHD Net Job Growth)",
                 name="Job Growth Heatmap",
                 style_function=style_job_base,
                 tooltip=folium.features.GeoJsonTooltip(
@@ -8459,7 +8352,6 @@ def main() -> None:
             ).add_to(m)
 
         # User-Friendly Layer Name 2
-        sim_group = folium.FeatureGroup(name="Simulated Interventions (Your Deployed Anchors)")
         sim_group = folium.FeatureGroup(name="Simulated Interventions")
         for geoid, mods in st.session_state.tract_modifications.items():
             if mods:
@@ -8468,12 +8360,6 @@ def main() -> None:
                     centroid = tract_geom.geometry.centroid.iloc[0]
                     t_label = str(tract_geom.iloc[0].get("tract_tooltip_label", f"Tract {geoid}"))
                     marker_desc = f"Simulated intervention marker for {t_label}: {', '.join(mods)}"
-                    marker_desc = f"Simulated intervention marker for Census Tract {geoid}: {', '.join(mods)}"
-                    folium.Marker(
-                        location=[centroid.y, centroid.x],
-                        popup=f"Tract {geoid}: {', '.join(mods)}",
-                        tooltip=marker_desc,
-                        alt=marker_desc,
                     folium.Marker(
                         location=[centroid.y, centroid.x],
                         popup=f"{t_label}: {', '.join(mods)}",
@@ -8487,8 +8373,6 @@ def main() -> None:
             HeatMap(
                 [[row.geometry.y, row.geometry.x, row["cost"]] for _, row in gdf_permits.iterrows()],
                 name="Commercial Building Permits",
-                name="Capital Investment Density (Recent Commercial Permits)",
-                name="Capital Investment (WPRDC)",
                 radius=15,
                 blur=10,
             ).add_to(m)
@@ -8497,8 +8381,6 @@ def main() -> None:
             folium.GeoJson(
                 gdf_high_opp,
                 name="High-Opportunity Job Hubs",
-                name="High Opportunity Hubs (Top 25% Wage Growth Areas)",
-                name="High Opportunity Hubs",
                 style_function=lambda x: {
                     "color": "#7A4F00",
                     "weight": 3.0,
@@ -8511,8 +8393,6 @@ def main() -> None:
             folium.GeoJson(
                 gdf_high_risk,
                 name="High-Risk Distressed Tracts",
-                name="High-Risk / Caution Zones (Declining Distressed Areas)",
-                name="High-Risk / Caution Zones",
                 style_function=lambda x: {
                     "color": "#B0003A",
                     "weight": 3.5,
@@ -8525,8 +8405,6 @@ def main() -> None:
             folium.GeoJson(
                 gdf_qct,
                 name="Low-Income Qualified Tracts",
-                name="HUD Qualified Census Tracts (Federal Low-Income Zones)",
-                name="Distressed Areas (HUD QCT)",
                 style_function=lambda x: {
                     "color": "#005F73",
                     "weight": 3.5,
@@ -8539,8 +8417,6 @@ def main() -> None:
             folium.GeoJson(
                 gdf_oz,
                 name="Federal Opportunity Zones",
-                name="Federal Opportunity Zones (Tax Deferment Eligible)",
-                name="Opportunity Zones (OZ)",
                 style_function=lambda x: {
                     "color": "#3D2C8D",
                     "weight": 3.5,
@@ -8550,19 +8426,6 @@ def main() -> None:
             ).add_to(m)
 
         # Single persistent overlay controls live in the sidebar; no duplicate Folium LayerControl box
-        map_output = st_folium(m, use_container_width=True, returned_objects=["last_clicked"], height=500)
-        # Generate the Layer Control Checkbox FIRST...
-        folium.LayerControl(collapsed=False).add_to(m)
-
-        # ...And inject the Colormap Legend LAST so it doesn't show up as 'macro_element_div_4'
-        if colormap:
-            colormap.add_to(m)
-
-        map_output = st_folium(m, use_container_width=True, returned_objects=["last_clicked"], height=500)
-
-        # Keep layer control collapsed by default so it does not obscure the map at 320px width
-        folium.LayerControl(collapsed=True).add_to(m)
-
         map_output = st_folium(m, width=None, returned_objects=["last_clicked"], height=500)
 
         if colormap:
@@ -8663,8 +8526,6 @@ def main() -> None:
         key_prefix="econ_tracts_table",
         empty_message="No census tracts match the current filters.",
     )
-    except Exception as exc:
-        st.error(f"Map Rendering Error: {str(exc)}")
 
     # ==========================================
     # --- ACCESSIBLE MAP SUMMARY & TABLE ---
@@ -8789,7 +8650,6 @@ def main() -> None:
             filtered_tract_centers[geoid_str] = (float(centroid_pt.y), float(centroid_pt.x))
 
     if filtered_tract_options:
-    if tract_options:
         # Synchronized keyboard & screen-reader tract selector (econ_keyboard_tract_selector)
         render_synced_selectbox(
             label="Census Tract Selector (Search Filtered Tracts)",
@@ -8915,17 +8775,12 @@ def main() -> None:
                 f"{home_value_line}"
             )
             render_heading("Existing Community Amenities & Anchors (OpenStreetMap)", level=3, emoji="🔍")
-            if detected_features:
-                render_semantic_list([f"✅ Detected: `{feat}`" for feat in detected_features])
-            st.markdown("**🔍 Existing Infrastructure Context (OSM):**")
-            if detected_features:
             if not osm_context_ok:
                 st.warning(
                     f"OpenStreetMap context is currently unavailable ({osm_context_error}). Existing commercial anchors could not be verified for this tract."
                 )
             elif detected_features:
-                for feat in detected_features:
-                    st.markdown(f"- ✅ Detected: `{feat}`")
+                render_semantic_list([f"✅ Detected: `{feat}`" for feat in detected_features])
             else:
                 render_semantic_list(["*No major commercial anchors detected via OpenStreetMap in this census tract.*"])
             st.success(f"**Suggested Next Anchor (Based on Local Amenity Gaps):** {likely_anchor}")

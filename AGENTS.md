@@ -64,7 +64,6 @@ import folium
 import requests
 import numpy
 import branca
-import sklearn
 import streamlit_folium
 print('All econ_dev dependencies imported successfully')
 "

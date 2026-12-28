@@ -35,7 +35,6 @@ dependencies = [
     "osmnx",
     "pandas",
     "requests",
-    "scikit-learn",
     "shapely",
     "streamlit",
     "streamlit-folium",
