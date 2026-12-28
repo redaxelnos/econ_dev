@@ -219,3 +219,88 @@ def test_dynamic_labels_and_io_matrix_constants():
     assert app.HALO_CAPTURE_SHARE == 0.60
     assert app.HALO_TAX_FACTOR == 0.35
     assert app.HALO_HOUSING_FACTOR == 0.35
+
+
+def test_regions_have_county_fips_and_resolve_within_county():
+    from shapely.geometry import Polygon
+
+    expected_counties = {
+        "Pittsburgh": "003",
+        "Philadelphia": "101",
+        "Harrisburg": "043",
+        "Allentown": "077",
+        "Erie": "049",
+        "Scranton": "069",
+        "Lancaster": "071",
+    }
+    assert app.REGIONS["Statewide View"]["county_fp"] is None
+
+    rows = []
+    geoms = []
+    for city, cfp in expected_counties.items():
+        cfg = app.REGIONS[city]
+        assert cfg["county_fp"] == cfp
+        assert cfg["county_name"] == app.PA_COUNTY_NAMES[cfp]
+        lat, lon = cfg["coords"]
+        rows.append(
+            {
+                "GEOID": f"42{cfp}000100",
+                "COUNTYFP": cfp,
+                "NAMELSAD": "Census Tract 1",
+            }
+        )
+        geoms.append(
+            Polygon(
+                [
+                    (lon - 0.02, lat - 0.02),
+                    (lon + 0.02, lat - 0.02),
+                    (lon + 0.02, lat + 0.02),
+                    (lon - 0.02, lat + 0.02),
+                ]
+            )
+        )
+
+    gdf = gpd.GeoDataFrame(rows, geometry=geoms, crs="EPSG:4326")
+    for city, cfp in expected_counties.items():
+        resolved = app.resolve_geoid_for_region(gdf, app.REGIONS[city])
+        assert resolved == f"42{cfp}000100"
+        assert app.tract_matches_region(resolved, app.REGIONS[city]) is True
+        assert app.tract_matches_region(resolved, app.REGIONS["Statewide View"]) is False
+
+    # Cross-county tract does not match Pittsburgh's regional OSM query
+    assert app.tract_matches_region("42101000100", app.REGIONS["Pittsburgh"]) is False
+
+
+def test_add_tract_display_columns_uses_tiger_names_and_county_fips():
+    gdf = gpd.GeoDataFrame(
+        {
+            "GEOID": ["42003010301", "42101000600"],
+            "COUNTYFP": ["003", "101"],
+            "NAMELSAD": ["Census Tract 103.01", "Census Tract 6"],
+        },
+        geometry=[Point(-79.99, 40.44), Point(-75.16, 39.95)],
+        crs="EPSG:4326",
+    )
+    enriched = app.add_tract_display_columns(gdf)
+    assert list(enriched["county_name"]) == ["Allegheny County", "Philadelphia County"]
+    assert list(enriched["tract_display_name"]) == [
+        "Census Tract 103.01, Allegheny County",
+        "Census Tract 6, Philadelphia County",
+    ]
+    assert list(enriched["tract_tooltip_label"]) == [
+        "Census Tract 103.01, Allegheny County (GEOID: 42003010301)",
+        "Census Tract 6, Philadelphia County (GEOID: 42101000600)",
+    ]
+
+
+def test_single_layer_control_and_plain_language_ui_guardrails():
+    source = APP_PATH.read_text(encoding="utf-8")
+    assert "folium.LayerControl" not in source
+    assert "Compiling Spatial Matrices" not in source
+    assert "Overlay Capital Investment Heatmap (WPRDC)" not in source
+    assert "Distressed Areas (HUD QCT)" not in source
+    assert "Opportunity Zones (OZ)" not in source
+    assert "disabled=True" in source
+    assert "Pittsburgh (Allegheny County) only" in source
+    assert "Data Sources and Assumptions" in source
+
