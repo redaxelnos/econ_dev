@@ -421,6 +421,71 @@ def load_federal_boundaries(layer_type: str, snapshot_id: str, file_name: str) -
     return gpd.read_parquet(snapshot_path)
 
 
+def score_investment_risk(gdf_mapped, gdf_qct, gdf_oz):
+    """Vectorized investment risk scoring for census tracts against QCT and OZ overlays."""
+    scored = gdf_mapped.copy()
+    if scored.empty:
+        scored["Investment_Rating"] = pd.Series(dtype=object, index=scored.index)
+        return scored, scored.copy(), scored.copy()
+
+    qct_ids = (
+        set(gdf_qct["GEOID"].dropna().astype(str))
+        if gdf_qct is not None and not gdf_qct.empty and "GEOID" in gdf_qct.columns
+        else set()
+    )
+    if gdf_oz is not None and not gdf_oz.empty and "TRACT" in gdf_oz.columns:
+        oz_ids = {t for t in gdf_oz["TRACT"].dropna().astype(str) if t}
+    elif gdf_oz is not None and not gdf_oz.empty and "GEOID" in gdf_oz.columns:
+        oz_ids = {t for t in gdf_oz["GEOID"].dropna().astype(str) if t}
+    else:
+        oz_ids = set()
+
+    valid_high_wage = scored["high_wage_growth"].dropna()
+    high_wage_threshold = np.percentile(valid_high_wage, 75) if not valid_high_wage.empty else np.inf
+
+    geoid_s = scored["GEOID"].astype(str)
+    is_distressed = geoid_s.isin(qct_ids) if qct_ids else pd.Series(False, index=scored.index)
+    if oz_ids:
+        oz_by_len = {}
+        for token in oz_ids:
+            oz_by_len.setdefault(len(token), set()).add(token)
+        for length, tokens in oz_by_len.items():
+            is_distressed = is_distressed | geoid_s.str[-length:].isin(tokens)
+
+    growth = scored["job_growth"].to_numpy()
+    high_wage = scored["high_wage_growth"].to_numpy()
+    distressed = is_distressed.to_numpy(dtype=bool)
+
+    conditions = [
+        growth <= -30,
+        distressed & (growth < -10),
+        distressed & (growth < 20),
+        distressed,
+        (high_wage >= high_wage_threshold) & (growth > 10),
+        growth < -10,
+    ]
+    choices = [
+        "⚠️ Severely Disadvantaged",
+        "🔴 High-Risk / Caution",
+        "🟡 Distressed / Stagnant",
+        "🟢 Distressed / High-Growth",
+        "🌟 High Opportunity Hub",
+        "⚠️ Declining Standard Tract",
+    ]
+    prefixes = np.select(conditions, choices, default="⚪ Stable")
+
+    growth_ints = scored["job_growth"].fillna(0).astype(int).to_numpy()
+    hw_ints = scored["high_wage_growth"].fillna(0).astype(int).to_numpy()
+    scored["Investment_Rating"] = [
+        f"{prefix} | Net job change: {g:+d} | High-Wage change: {hw:+d}."
+        for prefix, g, hw in zip(prefixes, growth_ints, hw_ints)
+    ]
+
+    gdf_high_opp = scored.loc[prefixes == "🌟 High Opportunity Hub"].copy()
+    gdf_high_risk = scored.loc[prefixes == "🔴 High-Risk / Caution"].copy()
+    return scored, gdf_high_opp, gdf_high_risk
+
+
 def _render_app() -> None:
     # Prevent OpenStreetMap from hanging the cloud server
     ox.settings.timeout = 20
@@ -577,41 +642,7 @@ def _render_app() -> None:
                 pass
 
     # --- DIAGNOSTIC EVALUATION ---
-    qct_ids = set(gdf_qct["GEOID"].astype(str)) if not gdf_qct.empty and "GEOID" in gdf_qct.columns else set()
-    oz_ids = (
-        set(gdf_oz["GEOID"].astype(str))
-        if not gdf_oz.empty and "GEOID" in gdf_oz.columns
-        else (set(gdf_oz["TRACT"].astype(str)) if not gdf_oz.empty and "TRACT" in gdf_oz.columns else set())
-    )
-    high_wage_threshold = np.percentile(gdf_mapped["high_wage_growth"].dropna(), 75)
-
-    def evaluate_investment_risk(row):
-        geoid, growth, high_wage = str(row["GEOID"]), row["job_growth"], row["high_wage_growth"]
-        is_distressed = (geoid in qct_ids) or (geoid in oz_ids)
-        job_str, hw_str = f"Net job change: {int(growth):+d}", f"High-Wage change: {int(high_wage):+d}"
-        if growth <= -30:
-            return f"⚠️ Severely Disadvantaged | {job_str} | {hw_str}."
-        elif is_distressed:
-            return (
-                f"🔴 High-Risk / Caution | {job_str} | {hw_str}."
-                if growth < -10
-                else f"🟡 Distressed / Stagnant | {job_str} | {hw_str}."
-                if growth < 20
-                else f"🟢 Distressed / High-Growth | {job_str} | {hw_str}."
-            )
-        else:
-            return (
-                f"🌟 High Opportunity Hub | {job_str} | {hw_str}."
-                if (high_wage >= high_wage_threshold and growth > 10)
-                else f"⚠️ Declining Standard Tract | {job_str} | {hw_str}."
-                if growth < -10
-                else f"⚪ Stable | {job_str} | {hw_str}."
-            )
-
-    gdf_mapped["Investment_Rating"] = gdf_mapped.apply(evaluate_investment_risk, axis=1)
-
-    gdf_high_opp = gdf_mapped[gdf_mapped["Investment_Rating"].str.contains("High Opportunity", na=False)].copy()
-    gdf_high_risk = gdf_mapped[gdf_mapped["Investment_Rating"].str.contains("High-Risk", na=False)].copy()
+    gdf_mapped, gdf_high_opp, gdf_high_risk = score_investment_risk(gdf_mapped, gdf_qct, gdf_oz)
 
     # --- SIDEBAR ---
     st.sidebar.markdown("---")
@@ -712,7 +743,7 @@ def _render_app() -> None:
             if vmin == vmax:
                 vmax += 1
             colormap = cm.LinearColormap(colors=["#B2182B", "#F7F7F7", "#2166AC"], vmin=vmin, vmax=vmax)
-            colormap.caption = f"Net Growth: {base_metric} (Absolute Statewide Scale)"
+            colormap.caption = f"Net Growth: {base_metric}"
 
             def style_job_base(feature):
                 geoid = str(feature["properties"].get("GEOID"))
@@ -748,7 +779,7 @@ def _render_app() -> None:
             # User-Friendly Layer Name 1
             folium.GeoJson(
                 filtered_tracts,
-                name="Job Creation Heatmap (Census LEHD Net Job Growth)",
+                name="Job Growth Heatmap",
                 style_function=style_job_base,
                 tooltip=folium.features.GeoJsonTooltip(
                     fields=["GEOID", "job_growth", "high_wage_growth", "home_value_display", "Investment_Rating"],
@@ -764,7 +795,7 @@ def _render_app() -> None:
             ).add_to(m)
 
         # User-Friendly Layer Name 2
-        sim_group = folium.FeatureGroup(name="Simulated Interventions (Your Deployed Anchors)")
+        sim_group = folium.FeatureGroup(name="Simulated Interventions")
         for geoid, mods in st.session_state.tract_modifications.items():
             if mods:
                 tract_geom = gdf_mapped[gdf_mapped["GEOID"].astype(str) == geoid]
@@ -784,7 +815,7 @@ def _render_app() -> None:
         if show_permits and not gdf_permits.empty:
             HeatMap(
                 [[row.geometry.y, row.geometry.x, row["cost"]] for idx, row in gdf_permits.iterrows()],
-                name="Capital Investment Density (Recent Commercial Permits)",
+                name="Capital Investment Permits",
                 radius=15,
                 blur=10,
             ).add_to(m)
@@ -793,7 +824,7 @@ def _render_app() -> None:
         if show_high_opp and not gdf_high_opp.empty:
             folium.GeoJson(
                 gdf_high_opp,
-                name="High Opportunity Hubs (Top 25% Wage Growth, short-dash border)",
+                name="High Opportunity Hubs",
                 style_function=lambda x: {
                     "color": "#7A4F00",
                     "weight": 3.0,
@@ -805,7 +836,7 @@ def _render_app() -> None:
         if show_high_risk and not gdf_high_risk.empty:
             folium.GeoJson(
                 gdf_high_risk,
-                name="High-Risk / Caution Zones (Declining Distressed, long-dash border)",
+                name="High-Risk / Caution Zones",
                 style_function=lambda x: {
                     "color": "#B0003A",
                     "weight": 3.5,
@@ -817,7 +848,7 @@ def _render_app() -> None:
         if show_qct and not gdf_qct.empty:
             folium.GeoJson(
                 gdf_qct,
-                name="HUD Qualified Census Tracts (Low-Income Zones, dot-dash border)",
+                name="Distressed Areas (QCT)",
                 style_function=lambda x: {
                     "color": "#005F73",
                     "weight": 3.5,
@@ -829,7 +860,7 @@ def _render_app() -> None:
         if show_oz and not gdf_oz.empty:
             folium.GeoJson(
                 gdf_oz,
-                name="Federal Opportunity Zones (Tax Deferment Eligible, solid border)",
+                name="Opportunity Zones (OZ)",
                 style_function=lambda x: {
                     "color": "#3D2C8D",
                     "weight": 3.5,
@@ -838,14 +869,29 @@ def _render_app() -> None:
                 },
             ).add_to(m)
 
-        # Generate the Layer Control Checkbox FIRST...
-        folium.LayerControl(collapsed=False).add_to(m)
-
-        # ...And inject the Colormap Legend LAST so it doesn't show up as 'macro_element_div_4'
-        if colormap:
-            colormap.add_to(m)
+        # Keep layer control collapsed by default so it does not obscure the map at 320px width
+        folium.LayerControl(collapsed=True).add_to(m)
 
         map_output = st_folium(m, use_container_width=True, returned_objects=["last_clicked"], height=500)
+
+        if colormap:
+            vmid = (colormap.vmin + colormap.vmax) / 2
+            with st.expander(f"Map Legend: {colormap.caption}", expanded=False):
+                st.markdown(
+                    f"""
+                    <div style="width: 100%; max-width: 100%; box-sizing: border-box;">
+                        <div style="font-size: 0.875rem; font-weight: 600; margin-bottom: 6px;">{colormap.caption}</div>
+                        <div role="img" aria-label="{colormap.caption}: {int(round(colormap.vmin)):,} to {int(round(colormap.vmax)):,}"
+                             style="width: 100%; max-width: 100%; height: 14px; border-radius: 4px; border: 1px solid rgba(0, 0, 0, 0.2); background: linear-gradient(to right, #B2182B, #F7F7F7, #2166AC);"></div>
+                        <div style="display: flex; justify-content: space-between; font-size: 0.75rem; margin-top: 4px; width: 100%; max-width: 100%;">
+                            <span>{int(round(colormap.vmin)):,}</span>
+                            <span>{int(round(vmid)):,}</span>
+                            <span>{int(round(colormap.vmax)):,}</span>
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
 
         if map_output and map_output.get("last_clicked"):
             click_lat, click_lng = map_output["last_clicked"]["lat"], map_output["last_clicked"]["lng"]
