@@ -7,6 +7,7 @@ on:
     branches: [ "main" ]
 
 jobs:
+  verify-dependencies:
   lint-and-verify:
     runs-on: ubuntu-latest
 
@@ -18,6 +19,51 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Verify requirements.txt matches pyproject.toml
+        run: |
+          uv pip compile pyproject.toml --python-version 3.11 --python-platform x86_64-unknown-linux-gnu -o requirements.txt
+          git diff --exit-code requirements.txt
+
+      - name: Verify LF line endings and exact == pins
+        run: |
+          python -c "
+          from pathlib import Path
+          data = Path('requirements.txt').read_bytes()
+          assert b'\r' not in data, 'requirements.txt contains CRLF line endings'
+          for i, line in enumerate(data.decode('utf-8').splitlines(), 1):
+              stripped = line.strip()
+              if not stripped or stripped.startswith('#'):
+                  continue
+              assert '==' in stripped, f'Line {i} is not exact-pinned: {line}'
+          print('requirements.txt format verified (LF + exact == pins)')
+          "
+
+      - name: Install system packages and Python dependencies
+        run: |
+          if [ -f packages.txt ]; then
+            sudo apt-get update
+            sudo xargs apt-get install -y < packages.txt
+          fi
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Verify syntax and direct dependency imports
+        run: |
+          python -m py_compile app.py
+          python -c "
+          import branca
+          import folium
+          import geopandas
+          import numpy
+          import osmnx
+          import pandas
+          import requests
+          import shapely
+          import sklearn
+          import streamlit
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
