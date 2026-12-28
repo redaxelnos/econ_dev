@@ -8,3 +8,4 @@ numpy
 branca
 scikit-learn
 streamlit-folium
+pyarrow
