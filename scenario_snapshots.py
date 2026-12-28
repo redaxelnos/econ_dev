@@ -14,6 +14,7 @@ import pandas as pd
 
 from simulation_utils import (
     IO_MATRIX,
+    build_spillover_spatial_lookup,
     compute_spillover_halo,
     compute_tract_io_projection,
 )
@@ -161,18 +162,21 @@ def compute_scenario_portfolio(
         totals["missing_geoids"] = sorted(mods.keys()) if mods else []
         return totals
 
-    geoid_col = gdf_mapped["GEOID"].astype(str)
+    spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
+    geoid_to_pos: Dict[str, int] = spatial_lookup["geoid_to_pos"]
     housing_pcts: List[float] = []
 
     for geoid in sorted(mods.keys()):
         anchors = mods[geoid]
-        row_df = gdf_mapped[geoid_col == geoid]
-        if row_df.empty:
+        row_pos = geoid_to_pos.get(geoid)
+        if row_pos is None:
             totals["missing_geoids"].append(geoid)
             continue
 
-        row_data = row_df.iloc[0]
-        halo_info = compute_spillover_halo(gdf_mapped, geoid, anchors)
+        row_data = gdf_mapped.iloc[row_pos]
+        halo_info = compute_spillover_halo(
+            gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
+        )
         proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
 
         tract_total_stabilized = round(
