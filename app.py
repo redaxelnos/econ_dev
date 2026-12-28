@@ -1912,6 +1912,108 @@ def load_federal_boundaries(layer_type: str, service_url: str):
     return gpd.GeoDataFrame(), loaded_at
 
 
+def score_investment_risk(gdf_mapped, gdf_qct, gdf_oz):
+    scored = gdf_mapped.copy()
+    if scored.empty:
+        scored["Investment_Rating"] = pd.Series(dtype=object, index=scored.index)
+        return scored, scored.copy(), scored.copy()
+
+    qct_ids = (
+        set(gdf_qct["GEOID"].dropna().astype(str))
+        if gdf_qct is not None and not gdf_qct.empty and "GEOID" in gdf_qct.columns
+        else set()
+    )
+    oz_ids = (
+        {t for t in gdf_oz["TRACT"].dropna().astype(str) if t}
+        if gdf_oz is not None and not gdf_oz.empty and "TRACT" in gdf_oz.columns
+        else set()
+    )
+
+    valid_high_wage = scored["high_wage_growth"].dropna()
+    high_wage_threshold = np.percentile(valid_high_wage, 75) if not valid_high_wage.empty else np.inf
+
+    geoid_s = scored["GEOID"].astype(str)
+    is_distressed = geoid_s.isin(qct_ids) if qct_ids else pd.Series(False, index=scored.index)
+    if oz_ids:
+        oz_by_len = {}
+        for token in oz_ids:
+            oz_by_len.setdefault(len(token), set()).add(token)
+        for length, tokens in oz_by_len.items():
+            is_distressed = is_distressed | geoid_s.str[-length:].isin(tokens)
+
+    growth = scored["job_growth"].to_numpy()
+    high_wage = scored["high_wage_growth"].to_numpy()
+    distressed = is_distressed.to_numpy(dtype=bool)
+
+    conditions = [
+        growth <= -30,
+        distressed & (growth < -10),
+        distressed & (growth < 20),
+        distressed,
+        (high_wage >= high_wage_threshold) & (growth > 10),
+        growth < -10,
+    ]
+    choices = [
+        "⚠️ Severely Disadvantaged",
+        "🔴 High-Risk / Caution",
+        "🟡 Distressed / Stagnant",
+        "🟢 Distressed / High-Growth",
+        "🌟 High Opportunity Hub",
+        "⚠️ Declining Standard Tract",
+    ]
+    prefixes = np.select(conditions, choices, default="⚪ Stable")
+
+    growth_ints = scored["job_growth"].fillna(0).astype(int).to_numpy()
+    hw_ints = scored["high_wage_growth"].fillna(0).astype(int).to_numpy()
+    scored["Investment_Rating"] = [
+        f"{prefix} | Net job change: {g:+d} | High-Wage change: {hw:+d}."
+        for prefix, g, hw in zip(prefixes, growth_ints, hw_ints)
+    ]
+
+    gdf_high_opp = scored.loc[prefixes == "🌟 High Opportunity Hub"].copy()
+    gdf_high_risk = scored.loc[prefixes == "🔴 High-Risk / Caution"].copy()
+    return scored, gdf_high_opp, gdf_high_risk
+
+
+@st.cache_data(ttl=86400)
+def load_scored_core_data(
+    xwalk_url: str,
+    start_wac_url: str,
+    end_wac_url: str,
+    tiger_tract_url: str,
+    acs_api_url: str,
+    acs_year: str,
+    acs_timeout_seconds: int,
+    has_api_key: bool,
+    qct_service_url: str,
+    oz_service_url: str,
+    _api_key: str = "",
+):
+    gdf_base, census_loaded_at = load_census_data(
+        xwalk_url,
+        start_wac_url,
+        end_wac_url,
+        tiger_tract_url,
+    )
+    acs_result = load_acs_home_values(
+        acs_api_url,
+        acs_year,
+        timeout_seconds=acs_timeout_seconds,
+        has_api_key=has_api_key,
+        _api_key=_api_key,
+    )
+    gdf_merged = merge_acs_home_values(gdf_base, acs_result, acs_year)
+    gdf_qct, qct_loaded_at = load_federal_boundaries("QCT", qct_service_url)
+    gdf_oz, oz_loaded_at = load_federal_boundaries("OZ", oz_service_url)
+    gdf_scored, gdf_high_opp, gdf_high_risk = score_investment_risk(gdf_merged, gdf_qct, gdf_oz)
+    timestamps = {
+        "census": census_loaded_at,
+        "qct": qct_loaded_at,
+        "oz": oz_loaded_at,
+    }
+    return gdf_scored, gdf_qct, gdf_oz, gdf_high_opp, gdf_high_risk, acs_result, timestamps
+
+
 def render_methodology_expander(
     config: dict,
     load_timestamps: dict,
@@ -2050,25 +2152,31 @@ def main() -> None:
     load_timestamps = {}
     with st.spinner(f"Loading {selected_region} Data & Compiling Spatial Matrices..."):
         try:
-            gdf_base, load_timestamps["census"] = load_census_data(
+            (
+                gdf_mapped,
+                gdf_qct,
+                gdf_oz,
+                gdf_high_opp,
+                gdf_high_risk,
+                acs_result,
+                core_timestamps,
+            ) = load_scored_core_data(
                 data_config["lodes_xwalk_url"],
                 data_config["lodes_start_wac_url"],
                 data_config["lodes_end_wac_url"],
                 data_config["tiger_tract_url"],
-            )
-            acs_result = load_acs_home_values(
                 data_config["acs_api_url"],
                 data_config["acs_year"],
-                timeout_seconds=data_config["acs_timeout_seconds"],
-                has_api_key=bool(data_config["census_api_key"]),
+                data_config["acs_timeout_seconds"],
+                bool(data_config["census_api_key"]),
+                data_config["qct_service_url"],
+                data_config["oz_service_url"],
                 _api_key=data_config["census_api_key"],
             )
-            gdf_mapped = merge_acs_home_values(gdf_base, acs_result, data_config["acs_year"])
+            load_timestamps.update(core_timestamps)
             if not gdf_mapped.empty and st.session_state.selected_geoid not in set(gdf_mapped["GEOID"].astype(str)):
                 st.session_state.selected_geoid = str(gdf_mapped["GEOID"].iloc[0])
 
-            gdf_qct, load_timestamps["qct"] = load_federal_boundaries("QCT", data_config["qct_service_url"])
-            gdf_oz, load_timestamps["oz"] = load_federal_boundaries("OZ", data_config["oz_service_url"])
             if selected_region == "Pittsburgh":
                 gdf_permits, load_timestamps["permits"] = load_permit_data(
                     data_config["wprdc_url"], data_config["wprdc_resource_id"]
@@ -2150,39 +2258,6 @@ def main() -> None:
                     )
             except Exception:
                 pass
-
-    # --- DIAGNOSTIC EVALUATION ---
-    qct_ids = set(gdf_qct["GEOID"].astype(str)) if not gdf_qct.empty and "GEOID" in gdf_qct.columns else set()
-    oz_ids = set(gdf_oz["TRACT"].astype(str)) if not gdf_oz.empty and "TRACT" in gdf_oz.columns else set()
-    high_wage_threshold = np.percentile(gdf_mapped["high_wage_growth"].dropna(), 75)
-
-    def evaluate_investment_risk(row):
-        geoid, growth, high_wage = str(row["GEOID"]), row["job_growth"], row["high_wage_growth"]
-        is_distressed = (geoid in qct_ids) or (geoid in oz_ids) or any(geoid.endswith(t) for t in oz_ids)
-        job_str, hw_str = f"Net job change: {int(growth):+d}", f"High-Wage change: {int(high_wage):+d}"
-        if growth <= -30:
-            return f"⚠️ Severely Disadvantaged | {job_str} | {hw_str}."
-        elif is_distressed:
-            return (
-                f"🔴 High-Risk / Caution | {job_str} | {hw_str}."
-                if growth < -10
-                else f"🟡 Distressed / Stagnant | {job_str} | {hw_str}."
-                if growth < 20
-                else f"🟢 Distressed / High-Growth | {job_str} | {hw_str}."
-            )
-        else:
-            return (
-                f"🌟 High Opportunity Hub | {job_str} | {hw_str}."
-                if (high_wage >= high_wage_threshold and growth > 10)
-                else f"⚠️ Declining Standard Tract | {job_str} | {hw_str}."
-                if growth < -10
-                else f"⚪ Stable | {job_str} | {hw_str}."
-            )
-
-    gdf_mapped["Investment_Rating"] = gdf_mapped.apply(evaluate_investment_risk, axis=1)
-
-    gdf_high_opp = gdf_mapped[gdf_mapped["Investment_Rating"].str.contains("High Opportunity", na=False)].copy()
-    gdf_high_risk = gdf_mapped[gdf_mapped["Investment_Rating"].str.contains("High-Risk", na=False)].copy()
 
     # --- SIDEBAR ---
     st.sidebar.markdown("---")
