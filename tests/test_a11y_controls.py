@@ -1,7 +1,8 @@
 """Tests for keyboard tract selection and single-pointer map navigation in econ_dev."""
 
-from pathlib import Path
+import importlib
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -10,11 +11,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import a11y_controls  # noqa: E402
+a11y_controls = importlib.import_module("a11y_controls")
 
 
 def test_map_navigation_controls_clamp_and_reset():
-    lat, lon, zoom = a11y_controls.apply_navigation_action(
+    _lat, _lon, zoom = a11y_controls.apply_navigation_action(
         40.4406, -79.9959, 12.0, "zoom_in", 40.4406, -79.9959, 12.0, max_zoom=16.0
     )
     assert zoom == 13.0
