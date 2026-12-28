@@ -548,7 +548,11 @@ def compute_tract_io_projection(
     halo_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compute Input-Output (I-O) projections preserving exact multiplier math."""
-    base_j = float(row_data["C000_21"])
+    base_j = float(
+        row_data["baseline_jobs"]
+        if "baseline_jobs" in row_data and pd.notna(row_data["baseline_jobs"])
+        else row_data["C000_21"]
+    )
     base_val = float(row_data["baseline_home_value"])
     job_growth = int(row_data["job_growth"])
     high_wage_growth = int(row_data["high_wage_growth"])
