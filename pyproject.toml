@@ -22,3 +22,21 @@ select = [
 quote-style = "double"
 indent-style = "space"
 line-ending = "auto"
+[project]
+name = "econ-dev"
+version = "0.1.0"
+description = "Economic development geospatial Streamlit application"
+requires-python = ">=3.11"
+dependencies = [
+    "branca",
+    "folium",
+    "geopandas",
+    "numpy",
+    "osmnx",
+    "pandas",
+    "requests",
+    "scikit-learn",
+    "shapely",
+    "streamlit",
+    "streamlit-folium",
+]

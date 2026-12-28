@@ -181,7 +181,7 @@ def render_map_navigation_controls(
         if col.button(
             btn_label,
             key=f"{key_prefix}_btn_{action}",
-            use_container_width=True,
+            width="stretch",
         ):
             new_lat, new_lon, new_zoom = apply_navigation_action(
                 lat=lat,
@@ -462,6 +462,7 @@ def render_coordinate_boundary_form(
         if btn_apply.button(
             "✅ Apply Boundary", key=f"{state_key}_apply_btn", use_container_width=True
         ):
+        if btn_apply.button("✅ Apply Boundary", key=f"{state_key}_apply_btn", width="stretch"):
             if geojson_text and geojson_text.strip():
                 poly, err = parse_geojson_polygon(geojson_text)
             else:
@@ -482,6 +483,7 @@ def render_coordinate_boundary_form(
         if btn_clear.button(
             "🗑️ Clear Boundary", key=f"{state_key}_clear_btn", use_container_width=True
         ):
+        if btn_clear.button("🗑️ Clear Boundary", key=f"{state_key}_clear_btn", width="stretch"):
             st.session_state[state_key] = None
             st.session_state[source_key] = None
             st.session_state[geojson_key] = ""
