@@ -329,11 +329,6 @@ def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[st
             gdf["geometry"] = gdf["geometry"].simplify(
                 tolerance=0.001, preserve_topology=True
             )
-            gdf["Designation"] = (
-                "HUD Distressed Area (QCT)"
-                if layer_type == "QCT"
-                else "Federal Opportunity Zone"
-            )
             is_partial = error_msg is not None
             return gdf, make_loader_status(
                 source,

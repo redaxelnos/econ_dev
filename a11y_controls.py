@@ -10,7 +10,7 @@ SC 2.5.1 (Pointer Gestures) alternatives for PyDeck and Folium map workflows:
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Optional, Sequence, Tuple
 
 import streamlit as st
 from shapely.geometry import box, shape

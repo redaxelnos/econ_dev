@@ -131,7 +131,6 @@ def load_census_data():
     for col in ["job_growth", "high_wage_growth", "C000_21"]:
         gdf_mapped[col] = gdf_mapped[col].fillna(0)
 
-    np.random.seed(42)
     gdf_mapped["baseline_home_value"] = (
         180000 + (gdf_mapped["high_wage_growth"] * 1200) + (gdf_mapped["C000_21"] * 45)
     )
@@ -889,7 +888,6 @@ def load_census_data():
     gdf_mapped = gdf_tracts.merge(df_jobs, left_on='GEOID', right_on='trct', how='left')
     for col in ['job_growth', 'high_wage_growth', 'C000_21']: gdf_mapped[col] = gdf_mapped[col].fillna(0)
         
-    np.random.seed(42)
     gdf_mapped['baseline_home_value'] = 180000 + (gdf_mapped['high_wage_growth'] * 1200) + (gdf_mapped['C000_21'] * 45)
     gdf_mapped['baseline_home_value'] = gdf_mapped['baseline_home_value'].clip(lower=95000, upper=650000)
     return gdf_mapped
@@ -955,7 +953,6 @@ def load_federal_boundaries(layer_type):
         gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
         if not gdf.empty:
             gdf['geometry'] = gdf['geometry'].simplify(tolerance=0.001, preserve_topology=True)
-            gdf['Designation'] = 'HUD Distressed Area (QCT)' if layer_type == "QCT" else 'Federal Opportunity Zone'
             return gdf
     return gpd.GeoDataFrame()
 
@@ -1928,7 +1925,6 @@ def load_federal_boundaries(layer_type: str, service_url: str):
         gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
         if not gdf.empty:
             gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
-            gdf["Designation"] = "HUD Distressed Area (QCT)" if layer_type == "QCT" else "Federal Opportunity Zone"
             return gdf, loaded_at
     return gpd.GeoDataFrame(), loaded_at
 
