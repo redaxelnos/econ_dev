@@ -1,10 +1,8 @@
-import ast
 import gzip
 import io
 import os
 import tempfile
 import time
-import types
 import zipfile
 from unittest import mock
 
@@ -14,54 +12,24 @@ import pytest
 import requests
 from shapely.geometry import Polygon
 
-
-def _load_app_functions():
-    """Load non-UI definitions (imports, constants, loader functions) from app.py."""
-    app_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "app.py")
-    with open(app_path, "r", encoding="utf-8") as f:
-        source = f.read()
-
-    tree = ast.parse(source, filename=app_path)
-    allowed_assigns = {
-        "STARTUP_MAX_WORKERS",
-        "CENSUS_MAX_WORKERS",
-        "_HTTP_SESSION",
-        "_HTTP_SESSION_LOCK",
-        "osm_tags",
-        "REGIONS",
-    }
-    selected_nodes = []
-    for node in tree.body:
-        if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef)):
-            selected_nodes.append(node)
-        elif isinstance(node, ast.Assign):
-            targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            if any(t in allowed_assigns for t in targets):
-                selected_nodes.append(node)
-
-    module_ast = ast.Module(body=selected_nodes, type_ignores=[])
-    ast.fix_missing_locations(module_ast)
-    mod = types.ModuleType("app_loaders")
-    exec(compile(module_ast, app_path, "exec"), mod.__dict__)
-    return mod
+import app
 
 
-@pytest.fixture
-def app_mod():
-    mod = _load_app_functions()
-    yield mod
-    mod.close_http_session()
+@pytest.fixture(autouse=True)
+def _cleanup_http_session():
+    yield
+    app.close_http_session()
 
 
 def _make_sample_census_payloads():
     """Build in-memory gzipped CSVs and a zipped shapefile matching Census schemas."""
     xwalk_csv = "tabblk2020,trct\n420030103001000,42003010300\n420030103001001,42003010300\n420030201001000,42003020100\n"
-    wac_21_csv = "w_geocode,C000,CE03\n420030103001000,100,40\n420030103001001,50,20\n420030201001000,200,80\n"
-    wac_16_csv = "w_geocode,C000,CE03\n420030103001000,80,30\n420030103001001,40,10\n420030201001000,250,90\n"
+    wac_end_csv = "w_geocode,C000,CE03\n420030103001000,100,40\n420030103001001,50,20\n420030201001000,200,80\n"
+    wac_start_csv = "w_geocode,C000,CE03\n420030103001000,80,30\n420030103001001,40,10\n420030201001000,250,90\n"
 
     xwalk_gz = gzip.compress(xwalk_csv.encode("utf-8"))
-    wac_21_gz = gzip.compress(wac_21_csv.encode("utf-8"))
-    wac_16_gz = gzip.compress(wac_16_csv.encode("utf-8"))
+    wac_end_gz = gzip.compress(wac_end_csv.encode("utf-8"))
+    wac_start_gz = gzip.compress(wac_start_csv.encode("utf-8"))
 
     gdf = gpd.GeoDataFrame(
         {"GEOID": ["42003010300", "42003020100", "42003030100"]},
@@ -74,16 +42,16 @@ def _make_sample_census_payloads():
     )
     zip_buf = io.BytesIO()
     with tempfile.TemporaryDirectory() as tmpdir:
-        shp_path = os.path.join(tmpdir, "tl_2021_42_tract.shp")
+        shp_path = os.path.join(tmpdir, "tl_2024_42_tract.shp")
         gdf.to_file(shp_path)
         with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for fname in os.listdir(tmpdir):
                 zf.write(os.path.join(tmpdir, fname), arcname=fname)
     return {
         "pa_xwalk.csv.gz": xwalk_gz,
-        "pa_wac_S000_JT00_2021.csv.gz": wac_21_gz,
-        "pa_wac_S000_JT00_2016.csv.gz": wac_16_gz,
-        "tl_2021_42_tract.zip": zip_buf.getvalue(),
+        "pa_wac_S000_JT00_2023.csv.gz": wac_end_gz,
+        "pa_wac_S000_JT00_2018.csv.gz": wac_start_gz,
+        "tl_2024_42_tract.zip": zip_buf.getvalue(),
     }
 
 
@@ -114,85 +82,123 @@ class _FakeResponse:
         return self._json_data
 
 
-def test_startup_loaders_run_concurrently_for_pittsburgh(app_mod):
+def _sample_acs_result():
+    return {
+        "data": pd.DataFrame({"GEOID": ["42003010300"], "acs_home_value": [285000.0]}),
+        "status": "live",
+        "error": None,
+        "loaded_at": "2026-01-01 00:00:00 UTC",
+        "acs_year": "2023",
+        "source_url": "https://api.census.gov/data/2023/acs/acs5",
+    }
+
+
+def test_startup_loaders_run_concurrently_for_pittsburgh():
     delay = 0.2
+    config = app.build_data_config()
     sample_gdf = gpd.GeoDataFrame(
         {"GEOID": ["42003010300"]},
         geometry=[Polygon([(-80.0, 40.44), (-79.99, 40.44), (-79.99, 40.45), (-80.0, 40.45)])],
         crs="EPSG:4326",
     )
 
-    def slow_loader(*_args, **_kwargs):
+    def slow_gdf_ts_loader(*_args, **_kwargs):
+        time.sleep(delay)
+        return sample_gdf.copy(), "2026-01-01 00:00:00 UTC"
+
+    def slow_acs_loader(*_args, **_kwargs):
+        time.sleep(delay)
+        return _sample_acs_result()
+
+    def slow_osm_loader(*_args, **_kwargs):
         time.sleep(delay)
         return sample_gdf.copy()
 
     with (
-        mock.patch.object(app_mod, "load_census_data", side_effect=slow_loader) as m_census,
-        mock.patch.object(app_mod, "load_federal_boundaries", side_effect=slow_loader) as m_fed,
-        mock.patch.object(app_mod, "load_permit_data", side_effect=slow_loader) as m_permits,
-        mock.patch.object(app_mod, "load_osm_regional", side_effect=slow_loader) as m_osm,
+        mock.patch.object(app, "load_census_data", side_effect=slow_gdf_ts_loader) as m_census,
+        mock.patch.object(app, "load_acs_home_values", side_effect=slow_acs_loader) as m_acs,
+        mock.patch.object(app, "load_federal_boundaries", side_effect=slow_gdf_ts_loader) as m_fed,
+        mock.patch.object(app, "load_permit_data", side_effect=slow_gdf_ts_loader) as m_permits,
+        mock.patch.object(app, "load_osm_regional", side_effect=slow_osm_loader) as m_osm,
     ):
         t0 = time.perf_counter()
-        gdf_mapped, gdf_qct, gdf_oz, gdf_permits, gdf_infra = app_mod.load_startup_data(
-            "Pittsburgh", "Allegheny County, Pennsylvania, USA"
+        gdf_base, acs_result, gdf_qct, gdf_oz, gdf_permits, gdf_infra, timestamps = app.load_startup_data(
+            "Pittsburgh",
+            "Allegheny County, Pennsylvania, USA",
+            config,
         )
         elapsed = time.perf_counter() - t0
 
     assert elapsed < delay * 2.5, f"Expected concurrent execution (~{delay}s), got {elapsed:.3f}s"
     assert m_census.call_count == 1
+    assert m_acs.call_count == 1
     assert m_fed.call_count == 2
     assert m_permits.call_count == 1
     assert m_osm.call_count == 1
-    for gdf in (gdf_mapped, gdf_qct, gdf_oz, gdf_permits, gdf_infra):
+    assert acs_result["status"] == "live"
+    assert set(timestamps.keys()) == {"census", "qct", "oz", "permits"}
+    for gdf in (gdf_base, gdf_qct, gdf_oz, gdf_permits, gdf_infra):
         assert len(gdf) == 1
 
 
-def test_startup_skips_permits_outside_pittsburgh(app_mod):
+def test_startup_skips_permits_outside_pittsburgh():
+    config = app.build_data_config()
     sample_gdf = gpd.GeoDataFrame({"GEOID": ["42003010300"]}, geometry=[None], crs="EPSG:4326")
     with (
-        mock.patch.object(app_mod, "load_census_data", return_value=sample_gdf),
-        mock.patch.object(app_mod, "load_federal_boundaries", return_value=sample_gdf),
-        mock.patch.object(app_mod, "load_permit_data") as m_permits,
-        mock.patch.object(app_mod, "load_osm_regional", return_value=gpd.GeoDataFrame()) as m_osm,
+        mock.patch.object(app, "load_census_data", return_value=(sample_gdf, "ts")),
+        mock.patch.object(app, "load_acs_home_values", return_value=_sample_acs_result()),
+        mock.patch.object(app, "load_federal_boundaries", return_value=(sample_gdf, "ts")),
+        mock.patch.object(app, "load_permit_data") as m_permits,
+        mock.patch.object(app, "load_osm_regional", return_value=gpd.GeoDataFrame()) as m_osm,
     ):
-        _, _, _, gdf_permits, gdf_infra = app_mod.load_startup_data("Statewide View", None)
+        _, _, _, _, gdf_permits, gdf_infra, timestamps = app.load_startup_data("Statewide View", None, config)
 
     m_permits.assert_not_called()
     m_osm.assert_called_once_with(None)
     assert gdf_permits.empty
     assert gdf_infra.empty
+    assert "permits" not in timestamps
 
 
-def test_startup_isolates_non_core_provider_failures(app_mod):
+def test_startup_isolates_non_core_provider_failures():
+    config = app.build_data_config()
     sample_census = gpd.GeoDataFrame({"GEOID": ["42003010300"]}, geometry=[None], crs="EPSG:4326")
     with (
-        mock.patch.object(app_mod, "load_census_data", return_value=sample_census),
-        mock.patch.object(app_mod, "load_federal_boundaries", side_effect=requests.Timeout("arcgis timeout")),
-        mock.patch.object(app_mod, "load_permit_data", side_effect=requests.Timeout("wprdc timeout")),
-        mock.patch.object(app_mod, "load_osm_regional", side_effect=RuntimeError("osm timeout")),
+        mock.patch.object(app, "load_census_data", return_value=(sample_census, "ts")),
+        mock.patch.object(app, "load_acs_home_values", side_effect=requests.Timeout("acs timeout")),
+        mock.patch.object(app, "load_federal_boundaries", side_effect=requests.Timeout("arcgis timeout")),
+        mock.patch.object(app, "load_permit_data", side_effect=requests.Timeout("wprdc timeout")),
+        mock.patch.object(app, "load_osm_regional", side_effect=RuntimeError("osm timeout")),
     ):
-        gdf_mapped, gdf_qct, gdf_oz, gdf_permits, gdf_infra = app_mod.load_startup_data(
-            "Pittsburgh", "Allegheny County, Pennsylvania, USA"
+        gdf_base, acs_result, gdf_qct, gdf_oz, gdf_permits, gdf_infra, _ = app.load_startup_data(
+            "Pittsburgh",
+            "Allegheny County, Pennsylvania, USA",
+            config,
         )
 
-    assert len(gdf_mapped) == 1
+    assert len(gdf_base) == 1
+    assert acs_result["status"] == "fallback"
+    assert acs_result["data"].empty
     assert gdf_qct.empty
     assert gdf_oz.empty
     assert gdf_permits.empty
     assert gdf_infra.empty
 
 
-def test_startup_propagates_core_census_failure(app_mod):
+def test_startup_propagates_core_census_failure():
+    config = app.build_data_config()
     with (
-        mock.patch.object(app_mod, "load_census_data", side_effect=RuntimeError("census down")),
-        mock.patch.object(app_mod, "load_federal_boundaries", return_value=gpd.GeoDataFrame()),
-        mock.patch.object(app_mod, "load_osm_regional", return_value=gpd.GeoDataFrame()),
+        mock.patch.object(app, "load_census_data", side_effect=RuntimeError("census down")),
+        mock.patch.object(app, "load_acs_home_values", return_value=_sample_acs_result()),
+        mock.patch.object(app, "load_federal_boundaries", return_value=(gpd.GeoDataFrame(), "ts")),
+        mock.patch.object(app, "load_osm_regional", return_value=gpd.GeoDataFrame()),
     ):
         with pytest.raises(RuntimeError, match="census down"):
-            app_mod.load_startup_data("Statewide View", None)
+            app.load_startup_data("Statewide View", None, config)
 
 
-def test_census_data_downloads_concurrently_and_preserves_schema(app_mod):
+def test_census_data_downloads_concurrently_and_preserves_schema():
+    config = app.build_data_config()
     payloads = _make_sample_census_payloads()
     delay = 0.15
     responses = []
@@ -209,38 +215,43 @@ def test_census_data_downloads_concurrently_and_preserves_schema(app_mod):
     fake_session = mock.Mock()
     fake_session.get.side_effect = fake_get
 
-    app_mod.load_census_data.clear()
-    with mock.patch.object(app_mod, "get_http_session", return_value=fake_session):
+    app.load_census_data.clear()
+    with mock.patch.object(app, "get_http_session", return_value=fake_session):
         t0 = time.perf_counter()
-        gdf_mapped = app_mod.load_census_data()
+        gdf_mapped, loaded_at = app.load_census_data(
+            config["lodes_xwalk_url"],
+            config["lodes_start_wac_url"],
+            config["lodes_end_wac_url"],
+            config["tiger_tract_url"],
+        )
         elapsed = time.perf_counter() - t0
 
     assert elapsed < delay * 2.5, f"Expected 4 concurrent Census downloads (~{delay}s), got {elapsed:.3f}s"
     assert len(responses) == 4
     assert all(r.closed for r in responses)
+    assert isinstance(loaded_at, str) and "UTC" in loaded_at
 
-    expected_cols = {"GEOID", "geometry", "C000_21", "job_growth", "high_wage_growth", "baseline_home_value"}
+    expected_cols = {"GEOID", "geometry", "baseline_jobs", "job_growth", "high_wage_growth"}
     assert expected_cols.issubset(set(gdf_mapped.columns))
 
     row1 = gdf_mapped.loc[gdf_mapped["GEOID"] == "42003010300"].iloc[0]
-    assert row1["C000_21"] == 150
+    assert row1["baseline_jobs"] == 150
     assert row1["job_growth"] == 30  # 150 - 120
     assert row1["high_wage_growth"] == 20  # 60 - 40
-    assert row1["baseline_home_value"] == 180000 + (20 * 1200) + (150 * 45)
 
     row2 = gdf_mapped.loc[gdf_mapped["GEOID"] == "42003020100"].iloc[0]
-    assert row2["C000_21"] == 200
+    assert row2["baseline_jobs"] == 200
     assert row2["job_growth"] == -50
     assert row2["high_wage_growth"] == -10
 
     row3 = gdf_mapped.loc[gdf_mapped["GEOID"] == "42003030100"].iloc[0]
-    assert row3["C000_21"] == 0
+    assert row3["baseline_jobs"] == 0
     assert row3["job_growth"] == 0
     assert row3["high_wage_growth"] == 0
-    assert row3["baseline_home_value"] == 180000
 
 
-def test_federal_boundaries_reuses_pooled_session_and_closes_responses(app_mod):
+def test_federal_boundaries_reuses_pooled_session_and_closes_responses():
+    config = app.build_data_config()
     page1_features = [
         {
             "type": "Feature",
@@ -268,12 +279,13 @@ def test_federal_boundaries_reuses_pooled_session_and_closes_responses(app_mod):
     fake_session = mock.Mock()
     fake_session.get.side_effect = [resp1, resp2]
 
-    app_mod.load_federal_boundaries.clear()
-    with mock.patch.object(app_mod, "get_http_session", return_value=fake_session):
-        gdf_qct = app_mod.load_federal_boundaries("QCT")
+    app.load_federal_boundaries.clear()
+    with mock.patch.object(app, "get_http_session", return_value=fake_session):
+        gdf_qct, loaded_at = app.load_federal_boundaries("QCT", config["qct_service_url"])
 
     assert len(gdf_qct) == 1001
     assert (gdf_qct["Designation"] == "HUD Distressed Area (QCT)").all()
+    assert isinstance(loaded_at, str) and "UTC" in loaded_at
     assert fake_session.get.call_count == 2
     assert fake_session.get.call_args_list[0].kwargs["timeout"] == 15
     assert fake_session.get.call_args_list[0].kwargs["params"]["resultOffset"] == 0
@@ -281,7 +293,8 @@ def test_federal_boundaries_reuses_pooled_session_and_closes_responses(app_mod):
     assert resp1.closed and resp2.closed
 
 
-def test_permit_data_reuses_pooled_session_and_handles_timeout(app_mod):
+def test_permit_data_reuses_pooled_session_and_handles_timeout():
+    config = app.build_data_config()
     resp = _FakeResponse(
         json_data={
             "result": {
@@ -295,36 +308,38 @@ def test_permit_data_reuses_pooled_session_and_handles_timeout(app_mod):
     fake_session = mock.Mock()
     fake_session.get.return_value = resp
 
-    app_mod.load_permit_data.clear()
-    with mock.patch.object(app_mod, "get_http_session", return_value=fake_session):
-        gdf_permits = app_mod.load_permit_data()
+    app.load_permit_data.clear()
+    with mock.patch.object(app, "get_http_session", return_value=fake_session):
+        gdf_permits, loaded_at = app.load_permit_data(config["wprdc_url"], config["wprdc_resource_id"])
 
     assert len(gdf_permits) == 1
     assert gdf_permits.iloc[0]["cost"] == 250000
+    assert isinstance(loaded_at, str) and "UTC" in loaded_at
     assert fake_session.get.call_args.kwargs["timeout"] == 10
     assert resp.closed
 
     # Timeout returns empty GeoDataFrame without raising
-    app_mod.load_permit_data.clear()
+    app.load_permit_data.clear()
     fake_session.get.side_effect = requests.Timeout("wprdc timeout")
-    with mock.patch.object(app_mod, "get_http_session", return_value=fake_session):
-        gdf_timeout = app_mod.load_permit_data()
+    with mock.patch.object(app, "get_http_session", return_value=fake_session):
+        gdf_timeout, _ = app.load_permit_data(config["wprdc_url"], config["wprdc_resource_id"])
     assert gdf_timeout.empty
 
 
-def test_http_session_is_singleton_and_closable(app_mod):
-    s1 = app_mod.get_http_session()
-    s2 = app_mod.get_http_session()
+def test_http_session_is_singleton_and_closable():
+    s1 = app.get_http_session()
+    s2 = app.get_http_session()
     assert s1 is s2
     assert s1.headers["User-Agent"] == "Mozilla/5.0"
-    app_mod.close_http_session()
-    s3 = app_mod.get_http_session()
+    app.close_http_session()
+    s3 = app.get_http_session()
     assert s3 is not s1
 
 
-def test_per_loader_caching_across_region_changes(app_mod):
-    app_mod.load_federal_boundaries.clear()
-    app_mod.load_permit_data.clear()
+def test_per_loader_caching_across_region_changes():
+    config = app.build_data_config()
+    app.load_federal_boundaries.clear()
+    app.load_permit_data.clear()
 
     qct_resp = _FakeResponse(
         json_data={
@@ -343,9 +358,9 @@ def test_per_loader_caching_across_region_changes(app_mod):
     fake_session = mock.Mock()
     fake_session.get.return_value = qct_resp
 
-    with mock.patch.object(app_mod, "get_http_session", return_value=fake_session):
-        first = app_mod.load_federal_boundaries("QCT")
-        second = app_mod.load_federal_boundaries("QCT")
+    with mock.patch.object(app, "get_http_session", return_value=fake_session):
+        first, _ = app.load_federal_boundaries("QCT", config["qct_service_url"])
+        second, _ = app.load_federal_boundaries("QCT", config["qct_service_url"])
 
     assert len(first) == 1
     assert len(second) == 1
@@ -359,7 +374,7 @@ def test_end_to_end_app_renders_on_provider_timeouts_and_region_switch():
     census_hits = []
     osm_tract_calls = []
 
-    def fake_get(self, url, **kwargs):
+    def fake_session_get(self, url, **kwargs):
         for suffix, data in payloads.items():
             if url.endswith(suffix):
                 census_hits.append(suffix)
@@ -376,7 +391,8 @@ def test_end_to_end_app_renders_on_provider_timeouts_and_region_switch():
 
     app_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "app.py")
     with (
-        mock.patch.object(requests.Session, "get", new=fake_get),
+        mock.patch.object(requests.Session, "get", new=fake_session_get),
+        mock.patch("requests.get", side_effect=requests.Timeout("simulated acs timeout")),
         mock.patch("osmnx.features_from_place", side_effect=RuntimeError("simulated osm timeout")),
         mock.patch("osmnx.features_from_polygon", side_effect=fake_osm_tract),
     ):
@@ -395,4 +411,3 @@ def test_end_to_end_app_renders_on_provider_timeouts_and_region_switch():
         assert len(at.error) == 0
         assert any("Interactive Tract Inspector" in m.value for m in at.markdown)
         assert len(census_hits) == 4
-
