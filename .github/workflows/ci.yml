@@ -20,6 +20,16 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  lint-and-verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -43,6 +53,21 @@ jobs:
 
       - name: Verify dependency imports
         run: |
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install flake8==7.1.1
+
+      - name: Lint with flake8
+        run: |
+          flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+          flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+
+      - name: Verify syntax and dependency imports
+        run: |
+          python -m py_compile app.py scripts/refresh_data.py
           python -c "
           import streamlit
           import pandas
@@ -53,6 +78,7 @@ jobs:
           import numpy
           import branca
           import sklearn
+          import shapely
           import streamlit_folium
           print('All econ_dev dependencies imported successfully')
           "
