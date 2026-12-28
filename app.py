@@ -34,6 +34,8 @@ REGIONS = {
 }
 
 selected_region = st.sidebar.selectbox("Select Target Analysis Region", list(REGIONS.keys()))
+if "previous_region" not in st.session_state:
+    st.session_state.previous_region = selected_region
 region_coords = REGIONS[selected_region]["coords"]
 region_zoom = REGIONS[selected_region]["zoom"]
 region_query = REGIONS[selected_region]["query"]
@@ -71,85 +73,178 @@ def load_census_data():
 # 2. Capital Velocity Data
 @st.cache_data
 def load_permit_data():
+    source_name = "WPRDC Commercial Permits"
     wprdc_url = "https://data.wprdc.org/api/3/action/datastore_search"
     params = {'resource_id': '20162fb2-7a09-43c1-b0b3-34e87754d9a8', 'q': 'COMMERCIAL', 'limit': 1000}
     try:
         response = requests.get(wprdc_url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-        df_permits = pd.DataFrame(response.json()['result']['records'])
-        if df_permits.empty: return gpd.GeoDataFrame()
+        response.raise_for_status()
+        payload = response.json()
+        records = payload['result']['records']
+        df_permits = pd.DataFrame(records)
+        if df_permits.empty:
+            return gpd.GeoDataFrame(), {"ok": True, "partial": False, "source": source_name, "error": None}
         df_permits['cost'] = pd.to_numeric(df_permits.get('estimated_cost', 0), errors='coerce').fillna(0)
         lat_col = 'latitude' if 'latitude' in df_permits.columns else 'y'
         lon_col = 'longitude' if 'longitude' in df_permits.columns else 'x'
         df_permits = df_permits.dropna(subset=[lat_col, lon_col])
-        return gpd.GeoDataFrame(df_permits, geometry=gpd.points_from_xy(df_permits[lon_col], df_permits[lat_col]), crs="EPSG:4326")[lambda x: x['cost'] > 0]
-    except: return gpd.GeoDataFrame()
+        gdf = gpd.GeoDataFrame(df_permits, geometry=gpd.points_from_xy(df_permits[lon_col], df_permits[lat_col]), crs="EPSG:4326")[lambda x: x['cost'] > 0]
+        return gdf, {"ok": True, "partial": False, "source": source_name, "error": None}
+    except (requests.RequestException, ValueError, KeyError, TypeError, OSError, RuntimeError) as e:
+        return gpd.GeoDataFrame(), {"ok": False, "partial": False, "source": source_name, "error": str(e)}
 
 # 3. True Polygon OSM Loaders
 osm_tags = {'amenity': ['bank', 'hospital', 'childcare', 'university', 'college', 'clinic', 'dentist', 'pharmacy'], 'shop': ['supermarket', 'mall', 'wholesale'], 'healthcare': ['hospital', 'clinic', 'center']}
+_OSM_EMPTY_ERRORS = tuple(
+    err for err in (getattr(getattr(ox, "_errors", None), "InsufficientResponseError", None),)
+    if isinstance(err, type) and issubclass(err, Exception)
+)
 
 @st.cache_data
 def load_osm_regional(query_str):
-    if not query_str: return gpd.GeoDataFrame()
+    source_name = "OpenStreetMap (Regional)"
+    if not query_str:
+        return gpd.GeoDataFrame(), {"ok": True, "partial": False, "skipped": True, "source": source_name, "error": None}
     try:
         gdf = ox.features_from_place(query_str, tags=osm_tags)
-        if not gdf.empty: return gdf.to_crs(epsg=4326)
-    except: pass
-    return gpd.GeoDataFrame()
+        if not gdf.empty:
+            return gdf.to_crs(epsg=4326), {"ok": True, "partial": False, "skipped": False, "source": source_name, "error": None}
+        return gpd.GeoDataFrame(), {"ok": True, "partial": False, "skipped": False, "source": source_name, "error": None}
+    except _OSM_EMPTY_ERRORS:
+        return gpd.GeoDataFrame(), {"ok": True, "partial": False, "skipped": False, "source": source_name, "error": None}
+    except (requests.RequestException, ValueError, KeyError, TypeError, OSError, RuntimeError) as e:
+        return gpd.GeoDataFrame(), {"ok": False, "partial": False, "skipped": False, "source": source_name, "error": str(e)}
 
 @st.cache_data
 def load_osm_tract(wkt_polygon):
     from shapely import wkt
+    source_name = "OpenStreetMap (Tract)"
     try:
         gdf = ox.features_from_polygon(wkt.loads(wkt_polygon), tags=osm_tags)
-        if not gdf.empty: return gdf.to_crs(epsg=4326)
-    except: pass
-    return gpd.GeoDataFrame()
+        if not gdf.empty:
+            return gdf.to_crs(epsg=4326), {"ok": True, "partial": False, "source": source_name, "error": None}
+        return gpd.GeoDataFrame(), {"ok": True, "partial": False, "source": source_name, "error": None}
+    except _OSM_EMPTY_ERRORS:
+        return gpd.GeoDataFrame(), {"ok": True, "partial": False, "source": source_name, "error": None}
+    except (requests.RequestException, ValueError, KeyError, TypeError, OSError, RuntimeError) as e:
+        return gpd.GeoDataFrame(), {"ok": False, "partial": False, "source": source_name, "error": str(e)}
 
 # 4. Federal Boundaries
 @st.cache_data
 def load_federal_boundaries(layer_type):
+    source_name = "HUD Qualified Census Tracts (ArcGIS)" if layer_type == "QCT" else "Federal Opportunity Zones (ArcGIS)"
     url = "https://services6.arcgis.com/zDzo4EZXf1AjkPjO/ArcGIS/rest/services/Qualified_Census_Tracts_2025/FeatureServer/0/query" if layer_type == "QCT" else "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/Opportunity_Zones/FeatureServer/0/query"
     out_fields = "GEOID,TRACT,NAME" if layer_type == "QCT" else "TRACT,STATE_NAME"
     where_clause = "GEOID LIKE '42%'" if layer_type == "QCT" else "TRACT LIKE '42%'"
     all_features = []
     offset = 0
+    error_reason = None
     while offset < 4000:
         params = {"where": where_clause, "outFields": out_fields, "resultRecordCount": 1000, "resultOffset": offset, "f": "geojson"}
         try:
             response = requests.get(url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
             if response.ok:
-                features = response.json().get("features", [])
-                if not features: break
+                payload = response.json()
+                if isinstance(payload, dict) and "error" in payload:
+                    err_obj = payload["error"]
+                    if isinstance(err_obj, dict):
+                        msg = str(err_obj.get("message") or "").strip()
+                        code = err_obj.get("code")
+                        details = err_obj.get("details")
+                        if msg:
+                            error_reason = f"ArcGIS error {code}: {msg}" if code is not None else msg
+                        elif details:
+                            detail_str = "; ".join(str(d) for d in details) if isinstance(details, list) else str(details)
+                            error_reason = f"ArcGIS error {code}: {detail_str}" if code is not None else detail_str
+                        else:
+                            error_reason = f"ArcGIS error {code}" if code is not None else str(err_obj)
+                    else:
+                        error_reason = str(err_obj).strip() or "Unknown ArcGIS error"
+                    break
+                features = payload.get("features", [])
+                if not features:
+                    break
                 all_features.extend(features)
-                if len(features) < 1000: break
+                if len(features) < 1000:
+                    break
                 offset += 1000
-            else: break
-        except: break
+            else:
+                error_reason = f"HTTP {response.status_code}"
+                break
+        except (requests.RequestException, ValueError, KeyError, TypeError, OSError, RuntimeError) as e:
+            error_reason = str(e)
+            break
     if all_features:
-        gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
-        if not gdf.empty:
-            gdf['geometry'] = gdf['geometry'].simplify(tolerance=0.001, preserve_topology=True)
-            gdf['Designation'] = 'HUD Distressed Area (QCT)' if layer_type == "QCT" else 'Federal Opportunity Zone'
-            return gdf
-    return gpd.GeoDataFrame()
+        try:
+            gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
+            if not gdf.empty:
+                gdf['geometry'] = gdf['geometry'].simplify(tolerance=0.001, preserve_topology=True)
+                gdf['Designation'] = 'HUD Distressed Area (QCT)' if layer_type == "QCT" else 'Federal Opportunity Zone'
+                is_partial = error_reason is not None
+                status = {"ok": not is_partial, "partial": is_partial, "source": source_name, "error": error_reason}
+                return gdf, status
+        except (ValueError, KeyError, TypeError, RuntimeError) as e:
+            error_reason = str(e)
+    status = {"ok": error_reason is None, "partial": False, "source": source_name, "error": error_reason}
+    return gpd.GeoDataFrame(), status
 
 # --- INITIALIZE & LOAD DATA ---
+loader_statuses = []
+osm_context_ok = True
+osm_context_error = None
 with st.spinner(f"Loading {selected_region} Data & Compiling Spatial Matrices..."):
     try:
         gdf_mapped = load_census_data()
-        gdf_qct = load_federal_boundaries("QCT")
-        gdf_oz = load_federal_boundaries("OZ")
-        gdf_permits = load_permit_data() if selected_region == "Pittsburgh" else gpd.GeoDataFrame()
-        
-        gdf_infra = load_osm_regional(region_query)
+        if st.session_state.previous_region != selected_region:
+            if not gdf_mapped.empty:
+                target_point = Point(region_coords[1], region_coords[0])
+                containing_tract = gdf_mapped[gdf_mapped.contains(target_point)]
+                if not containing_tract.empty:
+                    st.session_state.selected_geoid = str(containing_tract.iloc[0]['GEOID'])
+                else:
+                    if gdf_mapped.crs is not None:
+                        target_pt_proj = gpd.GeoSeries([target_point], crs="EPSG:4326").to_crs(epsg=3857).iloc[0]
+                        centroids_proj = gdf_mapped.to_crs(epsg=3857).geometry.centroid
+                        nearest_idx = centroids_proj.distance(target_pt_proj).idxmin()
+                    else:
+                        nearest_idx = gdf_mapped.geometry.centroid.distance(target_point).idxmin()
+                    st.session_state.selected_geoid = str(gdf_mapped.loc[nearest_idx, 'GEOID'])
+            st.session_state.previous_region = selected_region
+
+        gdf_qct, qct_status = load_federal_boundaries("QCT")
+        gdf_oz, oz_status = load_federal_boundaries("OZ")
+        loader_statuses.extend([qct_status, oz_status])
+
+        if selected_region == "Pittsburgh":
+            gdf_permits, permits_status = load_permit_data()
+            loader_statuses.append(permits_status)
+        else:
+            gdf_permits = gpd.GeoDataFrame()
+
+        gdf_infra, osm_regional_status = load_osm_regional(region_query)
+        if not osm_regional_status.get("skipped", False):
+            loader_statuses.append(osm_regional_status)
+            osm_context_ok = osm_regional_status["ok"]
+            osm_context_error = osm_regional_status["error"]
+
         if gdf_infra.empty and not gdf_mapped.empty:
-            active_row = gdf_mapped[gdf_mapped['GEOID'] == st.session_state.selected_geoid]
+            active_row = gdf_mapped[gdf_mapped['GEOID'].astype(str) == str(st.session_state.selected_geoid)]
             if not active_row.empty:
                 buffered_wkt = gpd.GeoSeries([active_row.geometry.iloc[0]], crs="EPSG:4326").to_crs(epsg=3857).buffer(500).to_crs(epsg=4326).iloc[0].wkt
-                gdf_infra = load_osm_tract(buffered_wkt)
+                gdf_infra, osm_tract_status = load_osm_tract(buffered_wkt)
+                loader_statuses.append(osm_tract_status)
+                osm_context_ok = osm_tract_status["ok"]
+                osm_context_error = osm_tract_status["error"]
     except Exception as e:
         st.error(f"Failed to load core data: {e}")
         st.stop()
+
+for status in loader_statuses:
+    err_detail = str(status.get("error") or "Unknown error").strip() or "Unknown error"
+    if status.get("partial"):
+        st.warning(f"⚠️ **{status['source']}** returned partial data ({err_detail}). Some boundaries or overlays may be incomplete.")
+    elif not status.get("ok", True):
+        st.warning(f"⚠️ **{status['source']}** failed to load ({err_detail}). Dependent layers or context may be unavailable.")
 
 # --- DYNAMIC SPATIAL SPILLOVER HALO CALCULATION ---
 halo_radius_m, base_radius_m, spillover_geoids, zone_type, halo_radius_miles = 0, 0, [], "Unknown", 0
@@ -213,6 +308,15 @@ elif "Turnaround" in analysis_mode:
 elif "High-Growth" in analysis_mode:
     filtered_tracts = gdf_mapped[gdf_mapped['Investment_Rating'].str.contains("High Opportunity|High-Growth", na=False)]
     default_high_opp, default_high_risk, default_qct, default_oz = True, False, False, False
+elif "Counterfactual Simulation" in analysis_mode:
+    modified_geoids = {str(g) for g, mods in st.session_state.tract_modifications.items() if mods}
+    if modified_geoids:
+        sim_geoids = modified_geoids | {str(g) for g in spillover_geoids}
+        filtered_tracts = gdf_mapped[gdf_mapped['GEOID'].astype(str).isin(sim_geoids)]
+    else:
+        st.sidebar.info("Deploy one or more anchors in the Tract Inspector below to visualize simulated tracts and spillover halos.")
+        filtered_tracts = gdf_mapped.iloc[0:0]
+    default_high_opp, default_high_risk, default_qct, default_oz = False, False, False, False
 else:
     min_growth = st.sidebar.slider("Minimum Job Growth Threshold", min_value=int(gdf_mapped[metric_col].min()), max_value=int(gdf_mapped[metric_col].max()), value=int(gdf_mapped[metric_col].min()), step=50)
     filtered_tracts = gdf_mapped[gdf_mapped[metric_col] >= min_growth]
@@ -231,10 +335,11 @@ try:
 
     if not filtered_tracts.empty:
         global_p5, global_p95 = np.percentile(gdf_mapped[metric_col].dropna(), [5, 95])
-        vmin, vmax = min(global_p5, gdf_mapped[metric_col].min()), max(global_p95, gdf_mapped[metric_col].max())
+        vmin, vmax = float(global_p5), float(global_p95)
         if vmin == vmax: vmax += 1
         colormap = cm.LinearColormap(colors=['#d73027', '#fee08b', '#1a9850'], vmin=vmin, vmax=vmax)
-        colormap.caption = f'Net Growth: {base_metric} (Absolute Statewide Scale)'
+        short_metric = "Total Job Growth" if "Total" in base_metric else "High-Wage Job Growth"
+        colormap.caption = f'{short_metric} (Clipped to 5th-95th Percentiles)'
 
         def style_job_base(feature):
             geoid = str(feature['properties'].get('GEOID'))
@@ -245,7 +350,14 @@ try:
             if has_mod: return {'fillColor': '#00FF00', 'color': '#000000', 'weight': 3.5, 'fillOpacity': 0.85}
             elif is_halo: return {'fillColor': '#00BFFF', 'color': '#00BFFF', 'weight': 2.5, 'dashArray': '5, 5', 'fillOpacity': 0.45}
             elif is_selected: return {'fillColor': '#9400D3', 'color': '#000000', 'weight': 3.5, 'fillOpacity': 0.85}
-            else: return {'fillColor': colormap(feature['properties'][metric_col]) if feature['properties'][metric_col] is not None else 'transparent', 'color': '#333333', 'weight': 0.4, 'fillOpacity': 0.75}
+            else:
+                val = feature['properties'].get(metric_col)
+                if val is not None and pd.notna(val):
+                    clamped_val = max(vmin, min(vmax, float(val)))
+                    fill_color = colormap(clamped_val)
+                else:
+                    fill_color = 'transparent'
+                return {'fillColor': fill_color, 'color': '#333333', 'weight': 0.4, 'fillOpacity': 0.75}
 
         # User-Friendly Layer Name 1
         folium.GeoJson(
@@ -346,7 +458,9 @@ if not selected_row.empty:
     with col_info:
         st.markdown(f"- **Baseline Jobs:** `{int(base_j):,}`\n- **Job Growth (16-21):** `{jg:+d}` (:{trend_color}[{trend_word}])\n- **Est. Home Value:** `${int(base_val):,}`")
         st.markdown(f"**🔍 Existing Infrastructure Context (OSM):**")
-        if detected_features:
+        if not osm_context_ok:
+            st.warning(f"OpenStreetMap context is currently unavailable ({osm_context_error}). Existing commercial anchors could not be verified for this tract.")
+        elif detected_features:
             for feat in detected_features: st.markdown(f"- ✅ Detected: `{feat}`")
         else:
             st.markdown("- *No major commercial anchors detected via OpenStreetMap in this specific block.*")
@@ -516,3 +630,5 @@ if not selected_row.empty:
                 st.markdown(f"- **Dominant Sectors:** Stabilized **{core_sectors}**, supplemented by local services.")
                 st.markdown(f"- **Full Stabilization:** {int(primary_jobs_created + halo_total_jobs):,} total jobs.")
                 st.markdown(f"- **Full Tax Yield:** ${tot_tax + halo_tax:,.0f} annually.")
+        else:
+            st.info("Deploy one or more anchors in the Tract Inspector above to view the phased temporal impact horizon.")
