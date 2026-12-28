@@ -297,7 +297,7 @@ try:
     if colormap:
         colormap.add_to(m)
 
-    map_output = st_folium(m, use_container_width=True, returned_objects=['last_clicked'], height=500)
+    map_output = st_folium(m, width=None, returned_objects=['last_clicked'], height=500)
 
     if map_output and map_output.get('last_clicked'):
         click_lat, click_lng = map_output['last_clicked']['lat'], map_output['last_clicked']['lng']
@@ -1170,7 +1170,7 @@ def render_methodology_expander(
                 },
             ]
         )
-        st.dataframe(sources_df, use_container_width=True, hide_index=True)
+        st.dataframe(sources_df, width="stretch", hide_index=True)
 
         st.markdown("#### 2. Median Home Value Provenance & Fallback Disclosure")
         acs_status = acs_result.get("status", "fallback")
@@ -1229,7 +1229,7 @@ def render_methodology_expander(
             for name, vals in IO_MATRIX.items()
         ]
         st.markdown("**Active `io_matrix` Anchor Profiles (29 profiles):**")
-        st.dataframe(pd.DataFrame(io_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(io_rows), width="stretch", hide_index=True)
 
 
 def main() -> None:
@@ -1580,7 +1580,7 @@ def main() -> None:
         if colormap:
             colormap.add_to(m)
 
-        map_output = st_folium(m, use_container_width=True, returned_objects=["last_clicked"], height=500)
+        map_output = st_folium(m, width=None, returned_objects=["last_clicked"], height=500)
 
         if map_output and map_output.get("last_clicked"):
             click_lat, click_lng = map_output["last_clicked"]["lat"], map_output["last_clicked"]["lng"]
