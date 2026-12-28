@@ -80,6 +80,7 @@ from simulation_utils import (
     export_scenario_csv,
     export_scenario_json,
     filter_counterfactual_tracts,
+    get_memoized_scenario_exports,
     resolve_region_geoid,
 )
 from simulation_utils import IO_MATRIX
@@ -1383,6 +1384,7 @@ def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
             gdf_mapped=gdf_mapped,
             snapshots=snapshots,
             selected_names=comparison["scenario_names"],
+            portfolios=comparison["portfolios"],
         ).encode("utf-8")
 
         exp_c1, exp_c2 = st.columns(2)
@@ -2508,15 +2510,16 @@ def main() -> None:
             horizontal=True,
         )
         export_scope = "all" if export_scope_label.startswith("All Simulated") else "active"
-        export_records = build_scenario_export_records(
+        export_records, csv_payload, json_payload = get_memoized_scenario_exports(
+            session_state=st.session_state,
             gdf_mapped=gdf_mapped,
             tract_modifications=st.session_state.tract_modifications,
             selected_geoid=primary_geoid,
             selected_region=selected_region,
             scope=export_scope,
+            precomputed_halos={primary_geoid: active_halo},
+            precomputed_projections={primary_geoid: projection},
         )
-        csv_payload = export_scenario_csv(export_records)
-        json_payload = export_scenario_json(export_records, selected_region=selected_region, scope=export_scope)
         file_suffix = f"tract_{primary_geoid}" if export_scope == "active" else f"multi_tract_{len(export_records)}"
 
         exp_col1, exp_col2 = st.columns(2)
@@ -8331,6 +8334,7 @@ from simulation_utils import (
     compute_percentile_bounds,
     compute_spillover_halo,
     compute_tract_io_projection,
+    get_memoized_scenario_exports,
     resolve_region_geoid,
 )
 
@@ -12230,15 +12234,16 @@ def main() -> None:
             horizontal=True,
         )
         export_scope = "all" if export_scope_label.startswith("All Simulated") else "active"
-        export_records = build_scenario_export_records(
+        export_records, csv_payload, json_payload = get_memoized_scenario_exports(
+            session_state=st.session_state,
             gdf_mapped=gdf_mapped,
             tract_modifications=st.session_state.tract_modifications,
             selected_geoid=primary_geoid,
             selected_region=selected_region,
             scope=export_scope,
+            precomputed_halos={primary_geoid: active_halo},
+            precomputed_projections={primary_geoid: projection},
         )
-        csv_payload = export_scenario_csv(export_records)
-        json_payload = export_scenario_json(export_records, selected_region=selected_region, scope=export_scope)
         file_suffix = f"tract_{primary_geoid}" if export_scope == "active" else f"multi_tract_{len(export_records)}"
 
         exp_col1, exp_col2 = st.columns(2)

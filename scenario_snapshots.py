@@ -14,7 +14,6 @@ import pandas as pd
 
 from simulation_utils import (
     IO_MATRIX,
-    compute_spillover_halo,
     compute_tract_io_projection,
 )
 
@@ -130,8 +129,8 @@ def compute_scenario_portfolio(
 ) -> Dict[str, Any]:
     """Aggregate tract-level and multi-tract portfolio I-O totals for a scenario.
 
-    Uses ``compute_tract_io_projection`` and ``compute_spillover_halo`` for every
-    modified tract so formulas match single-tract simulation exactly.
+    Uses ``compute_tract_io_projection`` for every modified tract so formulas
+    match single-tract simulation exactly without running unused spatial halo scans.
     """
     mods = normalize_tract_modifications(tract_modifications)
 
@@ -172,8 +171,7 @@ def compute_scenario_portfolio(
             continue
 
         row_data = row_df.iloc[0]
-        halo_info = compute_spillover_halo(gdf_mapped, geoid, anchors)
-        proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
+        proj = compute_tract_io_projection(geoid, row_data, anchors)
 
         tract_total_stabilized = round(
             float(proj["primary_jobs_created"]) + float(proj["halo_total_jobs"]), 2
@@ -362,6 +360,7 @@ def export_scenarios_json(
     gdf_mapped: gpd.GeoDataFrame,
     snapshots: Dict[str, Dict[str, Any]],
     selected_names: Optional[List[str]] = None,
+    portfolios: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> str:
     """Serialize scenario definitions and computed portfolio metrics to a JSON bundle."""
     names_to_export = (
@@ -374,7 +373,10 @@ def export_scenarios_json(
     for name in names_to_export:
         snap = snapshots[name]
         mods = normalize_tract_modifications(snap.get("tract_modifications", {}))
-        portfolio = compute_scenario_portfolio(gdf_mapped, mods)
+        if portfolios is not None and name in portfolios:
+            portfolio = portfolios[name]
+        else:
+            portfolio = compute_scenario_portfolio(gdf_mapped, mods)
         portfolio_summary = {
             k: v for k, v in portfolio.items() if k != "tract_breakdowns"
         }
