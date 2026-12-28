@@ -32,6 +32,7 @@ from simulation_utils import (
     fetch_permit_data,
     filter_counterfactual_tracts,
     format_status_warning,
+    get_memoized_scenario_exports,
     make_loader_status,
     resolve_region_geoid,
 )
@@ -522,3 +523,163 @@ class TestSpilloverSpatialIndexing:
             assert len(actual["spillover_geoids"]) > 0
 
         assert indexed_elapsed < brute_elapsed
+    def test_build_scenario_export_records_skips_halo_for_precomputed_tracts_with_identical_exports(
+        self,
+    ):
+        gdf = _make_sample_gdf()
+        mods = {
+            "42003010300": ["Small / Community-Scale Grocery Store / Supermarket"],
+            "42101000100": ["Medium / Regional-Scale Tech / R&D Campus"],
+        }
+        row_phl = gdf[gdf["GEOID"] == "42101000100"].iloc[0]
+        halo_phl = compute_spillover_halo(gdf, "42101000100", mods["42101000100"])
+        proj_phl = compute_tract_io_projection("42101000100", row_phl, mods["42101000100"], halo_phl)
+
+        expected_active_records = build_scenario_export_records(
+            gdf, mods, "42101000100", "Philadelphia", scope="active"
+        )
+        expected_active_csv = export_scenario_csv(expected_active_records)
+
+        expected_all_records = build_scenario_export_records(
+            gdf, mods, "42101000100", "Philadelphia", scope="all"
+        )
+        expected_all_csv = export_scenario_csv(expected_all_records)
+
+        fixed_ts = "2026-01-15T12:00:00+00:00"
+        with patch("simulation_utils.datetime") as mock_dt:
+            mock_dt.now.return_value.isoformat.return_value = fixed_ts
+            expected_active_json = export_scenario_json(
+                expected_active_records, selected_region="Philadelphia", scope="active"
+            )
+            expected_all_json = export_scenario_json(
+                expected_all_records, selected_region="Philadelphia", scope="all"
+            )
+
+        # Active scope with precomputed projection skips compute_spillover_halo completely
+        with patch("simulation_utils.compute_spillover_halo") as mock_halo:
+            precomp_active_records = build_scenario_export_records(
+                gdf,
+                mods,
+                "42101000100",
+                "Philadelphia",
+                scope="active",
+                precomputed_halos={"42101000100": halo_phl},
+                precomputed_projections={"42101000100": proj_phl},
+            )
+            assert mock_halo.call_count == 0
+
+        assert precomp_active_records == expected_active_records
+        assert export_scenario_csv(precomp_active_records) == expected_active_csv
+        with patch("simulation_utils.datetime") as mock_dt:
+            mock_dt.now.return_value.isoformat.return_value = fixed_ts
+            assert (
+                export_scenario_json(
+                    precomp_active_records, selected_region="Philadelphia", scope="active"
+                )
+                == expected_active_json
+            )
+
+        # Active scope with precomputed halo only also skips compute_spillover_halo
+        with patch("simulation_utils.compute_spillover_halo") as mock_halo:
+            halo_only_records = build_scenario_export_records(
+                gdf,
+                mods,
+                "42101000100",
+                "Philadelphia",
+                scope="active",
+                precomputed_halos={"42101000100": halo_phl},
+            )
+            assert mock_halo.call_count == 0
+        assert halo_only_records == expected_active_records
+
+        # All scope skips compute_spillover_halo for the precomputed tract and computes only the other
+        with patch(
+            "simulation_utils.compute_spillover_halo", wraps=compute_spillover_halo
+        ) as wrapped_halo:
+            precomp_all_records = build_scenario_export_records(
+                gdf,
+                mods,
+                "42101000100",
+                "Philadelphia",
+                scope="all",
+                precomputed_halos={"42101000100": halo_phl},
+                precomputed_projections={"42101000100": proj_phl},
+            )
+            assert wrapped_halo.call_count == 1
+            assert wrapped_halo.call_args.args[1] == "42003010300"
+
+        assert precomp_all_records == expected_all_records
+        assert export_scenario_csv(precomp_all_records) == expected_all_csv
+        with patch("simulation_utils.datetime") as mock_dt:
+            mock_dt.now.return_value.isoformat.return_value = fixed_ts
+            assert (
+                export_scenario_json(
+                    precomp_all_records, selected_region="Philadelphia", scope="all"
+                )
+                == expected_all_json
+            )
+
+    def test_get_memoized_scenario_exports_reuses_and_invalidates_cache(self):
+        gdf = _make_sample_gdf()
+        mods = {"42101000100": ["Medium / Regional-Scale Tech / R&D Campus"]}
+        row_phl = gdf[gdf["GEOID"] == "42101000100"].iloc[0]
+        halo_phl = compute_spillover_halo(gdf, "42101000100", mods["42101000100"])
+        proj_phl = compute_tract_io_projection("42101000100", row_phl, mods["42101000100"], halo_phl)
+        session_state = {}
+
+        with patch(
+            "simulation_utils.build_scenario_export_records",
+            wraps=build_scenario_export_records,
+        ) as wrapped_build:
+            r1, csv1, json1 = get_memoized_scenario_exports(
+                session_state=session_state,
+                gdf_mapped=gdf,
+                tract_modifications=mods,
+                selected_geoid="42101000100",
+                selected_region="Philadelphia",
+                scope="active",
+                precomputed_halos={"42101000100": halo_phl},
+                precomputed_projections={"42101000100": proj_phl},
+            )
+            assert wrapped_build.call_count == 1
+
+            # Identical inputs (including an empty list for another tract) hit cache
+            r2, csv2, json2 = get_memoized_scenario_exports(
+                session_state=session_state,
+                gdf_mapped=gdf,
+                tract_modifications={**mods, "42003010300": []},
+                selected_geoid="42101000100",
+                selected_region="Philadelphia",
+                scope="active",
+                precomputed_halos={"42101000100": halo_phl},
+                precomputed_projections={"42101000100": proj_phl},
+            )
+            assert wrapped_build.call_count == 1
+            assert r2 == r1
+            assert csv2 == csv1
+            assert json2 == json1
+
+            # Changing scope invalidates cache
+            get_memoized_scenario_exports(
+                session_state=session_state,
+                gdf_mapped=gdf,
+                tract_modifications=mods,
+                selected_geoid="42101000100",
+                selected_region="Philadelphia",
+                scope="all",
+                precomputed_halos={"42101000100": halo_phl},
+                precomputed_projections={"42101000100": proj_phl},
+            )
+            assert wrapped_build.call_count == 2
+
+            # Changing modifications invalidates cache
+            mods["42101000100"].append("Small / Community-Scale Bank / Financial Institution")
+            get_memoized_scenario_exports(
+                session_state=session_state,
+                gdf_mapped=gdf,
+                tract_modifications=mods,
+                selected_geoid="42101000100",
+                selected_region="Philadelphia",
+                scope="all",
+            )
+            assert wrapped_build.call_count == 3

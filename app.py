@@ -80,6 +80,7 @@ from simulation_utils import (
     export_scenario_csv,
     export_scenario_json,
     filter_counterfactual_tracts,
+    get_memoized_scenario_exports,
     resolve_region_geoid,
 )
 from simulation_utils import IO_MATRIX
@@ -1383,6 +1384,7 @@ def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
             gdf_mapped=gdf_mapped,
             snapshots=snapshots,
             selected_names=comparison["scenario_names"],
+            portfolios=comparison["portfolios"],
         ).encode("utf-8")
 
         exp_c1, exp_c2 = st.columns(2)
@@ -2508,15 +2510,16 @@ def main() -> None:
             horizontal=True,
         )
         export_scope = "all" if export_scope_label.startswith("All Simulated") else "active"
-        export_records = build_scenario_export_records(
+        export_records, csv_payload, json_payload = get_memoized_scenario_exports(
+            session_state=st.session_state,
             gdf_mapped=gdf_mapped,
             tract_modifications=st.session_state.tract_modifications,
             selected_geoid=primary_geoid,
             selected_region=selected_region,
             scope=export_scope,
+            precomputed_halos={primary_geoid: active_halo},
+            precomputed_projections={primary_geoid: projection},
         )
-        csv_payload = export_scenario_csv(export_records)
-        json_payload = export_scenario_json(export_records, selected_region=selected_region, scope=export_scope)
         file_suffix = f"tract_{primary_geoid}" if export_scope == "active" else f"multi_tract_{len(export_records)}"
 
         exp_col1, exp_col2 = st.columns(2)
@@ -8331,6 +8334,7 @@ from simulation_utils import (
     compute_percentile_bounds,
     compute_spillover_halo,
     compute_tract_io_projection,
+    get_memoized_scenario_exports,
     resolve_region_geoid,
 )
 
@@ -10896,6 +10900,78 @@ def _jump_to_tract(gdf_mapped: gpd.GeoDataFrame, geoid: str, region_zoom: int) -
         )
 
 
+BASE_MAP_GEOJSON_PROPERTIES: Tuple[str, ...] = (
+    "GEOID",
+    "tract_tooltip_label",
+    "job_growth",
+    "high_wage_growth",
+    "home_value_display",
+    "Investment_Rating",
+)
+_EMPTY_FEATURE_COLLECTION_JSON: str = '{"type": "FeatureCollection", "features": []}'
+
+
+def project_geojson_columns(
+    gdf: Optional[gpd.GeoDataFrame],
+    columns: Tuple[str, ...] = (),
+) -> gpd.GeoDataFrame:
+    """Return a GeoDataFrame projected to geometry plus existing requested columns."""
+    if gdf is None or gdf.empty:
+        return gpd.GeoDataFrame()
+
+    geom_col = getattr(gdf, "active_geometry_name", None) or "geometry"
+    selected_cols: List[str] = []
+    seen: Set[str] = set()
+    for col in columns:
+        if col != geom_col and col in gdf.columns and col not in seen:
+            selected_cols.append(col)
+            seen.add(col)
+
+    if geom_col in gdf.columns:
+        selected_cols.append(geom_col)
+
+    return gdf[selected_cols]
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def serialize_overlay_geojson(
+    _gdf: Optional[gpd.GeoDataFrame],
+    layer_name: str,
+    row_count: int,
+    load_timestamp: Optional[str] = None,
+) -> str:
+    """Serialize a static overlay GeoDataFrame to a geometry-only GeoJSON string."""
+    if _gdf is None or _gdf.empty:
+        return _EMPTY_FEATURE_COLLECTION_JSON
+    projected = project_geojson_columns(_gdf, ())
+    return projected.to_json(drop_id=True)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def serialize_base_tracts_geojson(
+    _gdf: Optional[gpd.GeoDataFrame],
+    geoid_key: Tuple[str, ...],
+    metric_col: str,
+    load_timestamp: Optional[str] = None,
+) -> str:
+    """Serialize trimmed base tract features to a cached GeoJSON string."""
+    if _gdf is None or _gdf.empty:
+        return _EMPTY_FEATURE_COLLECTION_JSON
+
+    required_cols = (
+        BASE_MAP_GEOJSON_PROPERTIES
+        if metric_col in BASE_MAP_GEOJSON_PROPERTIES
+        else (*BASE_MAP_GEOJSON_PROPERTIES, metric_col)
+    )
+    projected = project_geojson_columns(_gdf, required_cols)
+    missing_base_cols = [col for col in BASE_MAP_GEOJSON_PROPERTIES if col not in projected.columns]
+    if missing_base_cols:
+        projected = projected.copy()
+        for col in missing_base_cols:
+            projected[col] = ""
+    return projected.to_json(drop_id=True)
+
+
 def main() -> None:
     st.set_page_config(page_title="PA Economic Gap Analysis", layout="wide")
     inject_a11y_styles(theme="light")
@@ -11402,9 +11478,20 @@ def main() -> None:
                     }
 
             home_val_alias = get_home_value_tooltip_alias(acs_live, data_config["acs_year"])
+            base_geoid_key = (
+                tuple(filtered_tracts["GEOID"].astype(str).tolist())
+                if "GEOID" in filtered_tracts.columns
+                else tuple(str(idx) for idx in filtered_tracts.index)
+            )
+            base_tracts_geojson = serialize_base_tracts_geojson(
+                filtered_tracts,
+                base_geoid_key,
+                metric_col,
+                load_timestamps.get("census"),
+            )
 
             folium.GeoJson(
-                filtered_tracts,
+                base_tracts_geojson,
                 name="Job Growth Heatmap",
                 style_function=style_job_base,
                 tooltip=folium.features.GeoJsonTooltip(
@@ -11452,9 +11539,17 @@ def main() -> None:
                 blur=10,
             ).add_to(m)
 
+        risk_overlay_ts = (
+            f"{load_timestamps.get('census')}|{load_timestamps.get('qct')}|{load_timestamps.get('oz')}"
+        )
         if show_high_opp and not gdf_high_opp.empty:
             folium.GeoJson(
-                gdf_high_opp,
+                serialize_overlay_geojson(
+                    gdf_high_opp,
+                    "High-Opportunity Job Hubs",
+                    len(gdf_high_opp),
+                    risk_overlay_ts,
+                ),
                 name="High-Opportunity Job Hubs",
                 style_function=lambda x: {
                     "color": "#7A4F00",
@@ -11466,7 +11561,12 @@ def main() -> None:
             ).add_to(m)
         if show_high_risk and not gdf_high_risk.empty:
             folium.GeoJson(
-                gdf_high_risk,
+                serialize_overlay_geojson(
+                    gdf_high_risk,
+                    "High-Risk Distressed Tracts",
+                    len(gdf_high_risk),
+                    risk_overlay_ts,
+                ),
                 name="High-Risk Distressed Tracts",
                 style_function=lambda x: {
                     "color": "#B0003A",
@@ -11478,7 +11578,12 @@ def main() -> None:
             ).add_to(m)
         if show_qct and not gdf_qct.empty:
             folium.GeoJson(
-                gdf_qct,
+                serialize_overlay_geojson(
+                    gdf_qct,
+                    "Low-Income Qualified Tracts",
+                    len(gdf_qct),
+                    load_timestamps.get("qct"),
+                ),
                 name="Low-Income Qualified Tracts",
                 style_function=lambda x: {
                     "color": "#005F73",
@@ -11490,7 +11595,12 @@ def main() -> None:
             ).add_to(m)
         if show_oz and not gdf_oz.empty:
             folium.GeoJson(
-                gdf_oz,
+                serialize_overlay_geojson(
+                    gdf_oz,
+                    "Federal Opportunity Zones",
+                    len(gdf_oz),
+                    load_timestamps.get("oz"),
+                ),
                 name="Federal Opportunity Zones",
                 style_function=lambda x: {
                     "color": "#3D2C8D",
@@ -12230,15 +12340,16 @@ def main() -> None:
             horizontal=True,
         )
         export_scope = "all" if export_scope_label.startswith("All Simulated") else "active"
-        export_records = build_scenario_export_records(
+        export_records, csv_payload, json_payload = get_memoized_scenario_exports(
+            session_state=st.session_state,
             gdf_mapped=gdf_mapped,
             tract_modifications=st.session_state.tract_modifications,
             selected_geoid=primary_geoid,
             selected_region=selected_region,
             scope=export_scope,
+            precomputed_halos={primary_geoid: active_halo},
+            precomputed_projections={primary_geoid: projection},
         )
-        csv_payload = export_scenario_csv(export_records)
-        json_payload = export_scenario_json(export_records, selected_region=selected_region, scope=export_scope)
         file_suffix = f"tract_{primary_geoid}" if export_scope == "active" else f"multi_tract_{len(export_records)}"
 
         exp_col1, exp_col2 = st.columns(2)

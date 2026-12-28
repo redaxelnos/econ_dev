@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+from unittest.mock import patch
 
 import geopandas as gpd
 import pytest
@@ -18,7 +19,7 @@ from scenario_snapshots import (
     load_scenario_snapshot,
     save_scenario_snapshot,
 )
-from simulation_utils import compute_tract_io_projection
+from simulation_utils import compute_spillover_halo, compute_tract_io_projection
 
 
 def _make_sample_gdf() -> gpd.GeoDataFrame:
@@ -271,3 +272,112 @@ class TestComparisonDeltasAndSerialization:
         # Missing 'scenarios' list raises ValueError
         with pytest.raises(ValueError, match="scenarios"):
             import_scenarios_json(json.dumps({"foo": "bar"}), {})
+
+
+class TestPerformanceRegressions:
+    def test_compute_tract_io_projection_identical_without_halo_info(self):
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010301"].iloc[0]
+        anchors = [
+            "Medium / Regional-Scale Hospital / Medical Center",
+            "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+        ]
+        halo = compute_spillover_halo(gdf, "42003010301", anchors)
+        with_halo = compute_tract_io_projection("42003010301", row, anchors, halo)
+        without_halo = compute_tract_io_projection("42003010301", row, anchors)
+
+        halo_only_keys = {"zone_type", "halo_radius_miles", "spillover_geoids"}
+        for key, value in with_halo.items():
+            if key in halo_only_keys:
+                continue
+            assert without_halo[key] == value
+
+    def test_portfolio_and_comparison_make_zero_spillover_halo_calls(self):
+        gdf = _make_sample_gdf()
+        snapshots = {}
+        save_scenario_snapshot(
+            snapshots,
+            "Transit Hospital",
+            {
+                "42003010301": [
+                    "Medium / Regional-Scale Hospital / Medical Center",
+                    "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+                ]
+            },
+        )
+        save_scenario_snapshot(
+            snapshots,
+            "Manufacturing Push",
+            {
+                "42101000100": ["Large / Enterprise Mega-Scale Advanced Manufacturing"],
+            },
+        )
+
+        with patch("simulation_utils.compute_spillover_halo") as mock_halo:
+            portfolio = compute_scenario_portfolio(
+                gdf, snapshots["Transit Hospital"]["tract_modifications"]
+            )
+            comparison = build_scenario_comparison(
+                gdf,
+                snapshots,
+                baseline_name="Transit Hospital",
+                comparison_names=["Manufacturing Push"],
+            )
+            assert mock_halo.call_count == 0
+            assert portfolio["modified_tract_count"] == 1
+            assert len(comparison["portfolios"]) == 2
+
+    def test_export_scenarios_json_reuses_precomputed_portfolios(self):
+        gdf = _make_sample_gdf()
+        snapshots = {}
+        save_scenario_snapshot(
+            snapshots,
+            "Scenario A",
+            {"42003010301": ["Medium / Regional-Scale Hospital / Medical Center"]},
+            created_at="2026-01-15T12:00:00+00:00",
+        )
+        save_scenario_snapshot(
+            snapshots,
+            "Scenario B",
+            {"42101000100": ["Medium / Regional-Scale Tech / R&D Campus"]},
+            created_at="2026-01-15T12:05:00+00:00",
+        )
+
+        comparison = build_scenario_comparison(
+            gdf,
+            snapshots,
+            baseline_name="Scenario A",
+            comparison_names=["Scenario B"],
+        )
+        baseline_json = json.loads(
+            export_scenarios_json(gdf, snapshots, selected_names=comparison["scenario_names"])
+        )
+
+        with patch("scenario_snapshots.compute_scenario_portfolio") as mock_portfolio:
+            reused_json = json.loads(
+                export_scenarios_json(
+                    gdf,
+                    snapshots,
+                    selected_names=comparison["scenario_names"],
+                    portfolios=comparison["portfolios"],
+                )
+            )
+            assert mock_portfolio.call_count == 0
+
+        assert reused_json["scenarios"] == baseline_json["scenarios"]
+
+        # Partial portfolios dict only computes missing scenarios
+        with patch(
+            "scenario_snapshots.compute_scenario_portfolio",
+            wraps=compute_scenario_portfolio,
+        ) as wrapped_portfolio:
+            partial_json = json.loads(
+                export_scenarios_json(
+                    gdf,
+                    snapshots,
+                    selected_names=comparison["scenario_names"],
+                    portfolios={"Scenario A": comparison["portfolios"]["Scenario A"]},
+                )
+            )
+            assert wrapped_portfolio.call_count == 1
+            assert partial_json["scenarios"] == baseline_json["scenarios"]
