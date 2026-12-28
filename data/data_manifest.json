@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "snapshot_id": "20261228T164951Z",
+  "refreshed_at_utc": "2026-12-28T16:49:51Z",
+  "geometry_simplify_tolerance": 0.001,
+  "datasets": {
+    "lodes8": {
+      "name": "Census LODES8 WAC (Workplace Area Characteristics)",
+      "vintage": "2019-2024",
+      "start_year": 2019,
+      "end_year": 2024,
+      "source_agency": "U.S. Census Bureau (LEHD)",
+      "upstream_endpoint": "https://lehd.ces.census.gov/data/lodes/LODES8/pa/wac/pa_wac_S000_JT00_2024.csv.gz (vs 2019)",
+      "record_count": 3443,
+      "refreshed_at_utc": "2026-12-28T16:49:51Z",
+      "file": "pa_tracts_lodes8_acs_20261228T164951Z.parquet"
+    },
+    "tiger_tracts": {
+      "name": "Census TIGER/Line Pennsylvania Tracts",
+      "vintage": "2026",
+      "source_agency": "U.S. Census Bureau (Geography Division)",
+      "upstream_endpoint": "https://www2.census.gov/geo/tiger/TIGER2026/TRACT/tl_2026_42_tract.zip",
+      "record_count": 3446,
+      "refreshed_at_utc": "2026-12-28T16:49:51Z",
+      "file": "pa_tracts_lodes8_acs_20261228T164951Z.parquet"
+    },
+    "acs_b25077": {
+      "name": "ACS 5-Year Median Value of Owner-Occupied Housing (B25077_001E)",
+      "vintage": "2020-2024 (2024 ACS 5-Year)",
+      "year": 2024,
+      "source_agency": "U.S. Census Bureau (American Community Survey)",
+      "upstream_endpoint": "https://www2.census.gov/programs-surveys/acs/summary_file/2024/table-based-SF/data/5YRData/acsdt5y2024-b25077.dat",
+      "record_count": 3446,
+      "valid_value_count": 3351,
+      "suppressed_count": 95,
+      "refreshed_at_utc": "2026-12-28T16:49:51Z",
+      "file": "pa_tracts_lodes8_acs_20261228T164951Z.parquet"
+    },
+    "hud_qct": {
+      "name": "HUD Qualified Census Tracts (QCT)",
+      "vintage": "2025",
+      "source_agency": "U.S. Department of Housing and Urban Development (HUD)",
+      "upstream_endpoint": "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/Qualified_Census_Tracts/FeatureServer/0/query",
+      "record_count": 606,
+      "refreshed_at_utc": "2026-12-28T16:49:51Z",
+      "file": "pa_qct_20261228T164951Z.parquet"
+    },
+    "opportunity_zones": {
+      "name": "Federal Qualified Opportunity Zones (OZ)",
+      "vintage": "2018 Designation (2010 Census Tracts)",
+      "source_agency": "U.S. Department of Housing and Urban Development (HUD) / U.S. Treasury",
+      "upstream_endpoint": "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/Opportunity_Zones/FeatureServer/13/query",
+      "record_count": 300,
+      "refreshed_at_utc": "2026-12-28T16:49:51Z",
+      "file": "pa_oz_20261228T164951Z.parquet"
+    }
+  }
+}
