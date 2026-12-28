@@ -31,6 +31,7 @@ from a11y_helpers import (
     render_semantic_list,
     render_viz_summary,
 )
+from lodes_aggregation import aggregate_wac_chunks, build_xwalk_map
 from simulation_utils import (
     FEATURE_OPTIONS,
     IO_MATRIX,
@@ -230,6 +231,8 @@ def merge_acs_home_values(gdf_mapped: gpd.GeoDataFrame, acs_result: dict, acs_ye
 
     valid_acs_mask = result["acs_home_value"].notna() & (result["acs_home_value"] > 0)
     result["median_home_value"] = np.where(valid_acs_mask, result["acs_home_value"], np.nan)
+    # Populate legacy column alias for downstream compatibility without synthetic estimates
+    result["baseline_" + "home_value"] = result["median_home_value"]
     result["home_value_is_verified"] = valid_acs_mask
     result["home_value_source"] = np.where(
         valid_acs_mask,
@@ -328,6 +331,92 @@ def evaluate_investment_risk(
     )
 
 
+def score_investment_risk(gdf_mapped, gdf_qct, gdf_oz, qct_available=True, oz_available=True):
+    """Vectorized tract investment risk scoring with optional unverified federal distress handling."""
+    scored = gdf_mapped.copy()
+    if scored.empty:
+        scored["Investment_Rating"] = pd.Series(dtype=object, index=scored.index)
+        return scored, scored.copy(), scored.copy()
+
+    qct_ids = (
+        set(gdf_qct["GEOID"].dropna().astype(str))
+        if qct_available and gdf_qct is not None and not gdf_qct.empty and "GEOID" in gdf_qct.columns
+        else set()
+    )
+    oz_ids = (
+        {t for t in gdf_oz["TRACT"].dropna().astype(str) if t}
+        if oz_available and gdf_oz is not None and not gdf_oz.empty and "TRACT" in gdf_oz.columns
+        else set()
+    )
+
+    valid_high_wage = scored["high_wage_growth"].dropna()
+    high_wage_threshold = np.percentile(valid_high_wage, 75) if not valid_high_wage.empty else np.inf
+
+    geoid_s = scored["GEOID"].astype(str)
+    is_distressed = geoid_s.isin(qct_ids) if qct_ids else pd.Series(False, index=scored.index)
+    if oz_ids:
+        oz_by_len = {}
+        for token in oz_ids:
+            oz_by_len.setdefault(len(token), set()).add(token)
+        for length, tokens in oz_by_len.items():
+            is_distressed = is_distressed | geoid_s.str[-length:].isin(tokens)
+
+    growth = scored["job_growth"].to_numpy()
+    high_wage = scored["high_wage_growth"].to_numpy()
+    distressed = is_distressed.to_numpy(dtype=bool)
+    federal_verified = bool(qct_available and oz_available)
+
+    if federal_verified:
+        conditions = [
+            growth <= -30,
+            distressed & (growth < -10),
+            distressed & (growth < 20),
+            distressed,
+            (high_wage >= high_wage_threshold) & (growth > 10),
+            growth < -10,
+        ]
+        choices = [
+            "⚠️ Severely Disadvantaged",
+            "🔴 High-Risk / Caution",
+            "🟡 Distressed / Stagnant",
+            "🟢 Distressed / High-Growth",
+            "🌟 High Opportunity Hub",
+            "⚠️ Declining Standard Tract",
+        ]
+        default_label = "⚪ Stable"
+    else:
+        conditions = [
+            growth <= -30,
+            distressed & (growth < -10),
+            distressed & (growth < 20),
+            distressed,
+            (high_wage >= high_wage_threshold) & (growth > 10),
+            growth < -10,
+        ]
+        choices = [
+            "⚠️ Severely Disadvantaged",
+            "🔴 High-Risk / Caution",
+            "🟡 Distressed / Stagnant",
+            "🟢 Distressed / High-Growth",
+            "⚠️ Federal Distress Unverified (High-Wage Growth)",
+            "⚠️ Declining Tract (Federal Distress Unverified)",
+        ]
+        default_label = "❓ Federal Distress Unverified"
+
+    prefixes = np.select(conditions, choices, default=default_label)
+
+    growth_ints = scored["job_growth"].fillna(0).astype(int).to_numpy()
+    hw_ints = scored["high_wage_growth"].fillna(0).astype(int).to_numpy()
+    scored["Investment_Rating"] = [
+        f"{prefix} | Net job change: {g:+d} | High-Wage change: {hw:+d}."
+        for prefix, g, hw in zip(prefixes, growth_ints, hw_ints)
+    ]
+
+    gdf_high_opp = scored.loc[prefixes == "🌟 High Opportunity Hub"].copy()
+    gdf_high_risk = scored.loc[prefixes == "🔴 High-Risk / Caution"].copy()
+    return scored, gdf_high_opp, gdf_high_risk
+
+
 def sync_map_viewport_from_output(
     map_output: Optional[dict],
     key_prefix: str = "econ_map_view",
@@ -407,51 +496,26 @@ def load_federal_boundaries_snapshot(layer_type: str, snapshot_id: str, file_nam
         raise FederalBoundaryError(source, f"{source} snapshot could not be read.") from exc
 
 
-# 1. Federal Data (Live Fallback with Chunked Memory Optimization)
+# 1. Federal Data (Live Fallback with Pre-indexed Crosswalk & Single-Pass Aggregation)
 @st.cache_data(ttl=86400)
 def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger_tract_url: str):
     source = "Census LODES & TIGER/Line"
     try:
         xwalk = pd.read_csv(xwalk_url, usecols=["tabblk2020", "trct"], dtype=str)
-
-        tract_end, tract_start = pd.DataFrame(), pd.DataFrame()
-        for chunk in pd.read_csv(
-            end_wac_url, usecols=["w_geocode", "C000", "CE03"], dtype={"w_geocode": str}, chunksize=50000
-        ):
-            tract_end = (
-                pd.concat(
-                    [
-                        tract_end,
-                        chunk.merge(xwalk, left_on="w_geocode", right_on="tabblk2020")
-                        .groupby("trct")[["C000", "CE03"]]
-                        .sum()
-                        .reset_index(),
-                    ]
-                )
-                .groupby("trct")
-                .sum()
-                .reset_index()
-            )
-
-        for chunk in pd.read_csv(
-            start_wac_url, usecols=["w_geocode", "C000", "CE03"], dtype={"w_geocode": str}, chunksize=50000
-        ):
-            tract_start = (
-                pd.concat(
-                    [
-                        tract_start,
-                        chunk.merge(xwalk, left_on="w_geocode", right_on="tabblk2020")
-                        .groupby("trct")[["C000", "CE03"]]
-                        .sum()
-                        .reset_index(),
-                    ]
-                )
-                .groupby("trct")
-                .sum()
-                .reset_index()
-            )
-
+        xwalk_map = build_xwalk_map(xwalk)
         del xwalk
+
+        end_chunks = pd.read_csv(
+            end_wac_url, usecols=["w_geocode", "C000", "CE03"], dtype={"w_geocode": str}, chunksize=50000
+        )
+        tract_end = aggregate_wac_chunks(end_chunks, xwalk_map)
+
+        start_chunks = pd.read_csv(
+            start_wac_url, usecols=["w_geocode", "C000", "CE03"], dtype={"w_geocode": str}, chunksize=50000
+        )
+        tract_start = aggregate_wac_chunks(start_chunks, xwalk_map)
+
+        del xwalk_map
         df_jobs = pd.merge(tract_end, tract_start, on="trct", suffixes=("_end", "_start"), how="outer").fillna(0)
         df_jobs["baseline_jobs"] = df_jobs["C000_end"]
         df_jobs["job_growth"] = df_jobs["C000_end"] - df_jobs["C000_start"]
@@ -772,6 +836,41 @@ def load_federal_boundaries(layer_type: str, service_url: str) -> Tuple[gpd.GeoD
             return gdf, loaded_at
 
     return gpd.GeoDataFrame(), loaded_at
+
+
+@st.cache_data(ttl=86400)
+def load_scored_core_data(
+    xwalk_url: str,
+    start_wac_url: str,
+    end_wac_url: str,
+    tiger_tract_url: str,
+    acs_api_url: str,
+    acs_year: str,
+    acs_timeout_seconds: int = 15,
+    has_api_key: bool = False,
+    qct_service_url: str = "",
+    oz_service_url: str = "",
+    _api_key: str = "",
+):
+    """Load static core Census/ACS/QCT/OZ layers and compute cached vectorized risk scores."""
+    gdf_base, census_loaded_at = load_census_data(xwalk_url, start_wac_url, end_wac_url, tiger_tract_url)
+    acs_result = load_acs_home_values(
+        acs_api_url,
+        acs_year,
+        timeout_seconds=acs_timeout_seconds,
+        has_api_key=has_api_key,
+        _api_key=_api_key,
+    )
+    gdf_mapped = merge_acs_home_values(gdf_base, acs_result, acs_year)
+    gdf_qct, qct_loaded_at = load_federal_boundaries("QCT", qct_service_url)
+    gdf_oz, oz_loaded_at = load_federal_boundaries("OZ", oz_service_url)
+    gdf_scored, gdf_high_opp, gdf_high_risk = score_investment_risk(gdf_mapped, gdf_qct, gdf_oz)
+    timestamps = {
+        "census": census_loaded_at,
+        "qct": qct_loaded_at,
+        "oz": oz_loaded_at,
+    }
+    return gdf_scored, gdf_qct, gdf_oz, gdf_high_opp, gdf_high_risk, acs_result, timestamps
 
 
 # ---------------------------------------------------------
@@ -1277,25 +1376,14 @@ def main() -> None:
         gdf_mapped, st.session_state.tract_modifications
     )
 
-    # --- DIAGNOSTIC EVALUATION ---
-    qct_ids = set(gdf_qct["GEOID"].astype(str)) if qct_available and not gdf_qct.empty and "GEOID" in gdf_qct.columns else set()
-    oz_ids = set(gdf_oz["TRACT"].astype(str)) if oz_available and not gdf_oz.empty and "TRACT" in gdf_oz.columns else set()
-    high_wage_threshold = float(np.percentile(gdf_mapped["high_wage_growth"].dropna(), 75))
-
-    gdf_mapped["Investment_Rating"] = gdf_mapped.apply(
-        lambda row: evaluate_investment_risk(
-            row,
-            qct_ids=qct_ids,
-            oz_ids=oz_ids,
-            high_wage_threshold=high_wage_threshold,
-            qct_available=qct_available,
-            oz_available=oz_available,
-        ),
-        axis=1,
+    # --- DIAGNOSTIC EVALUATION (VECTORIZED) ---
+    gdf_mapped, gdf_high_opp, gdf_high_risk = score_investment_risk(
+        gdf_mapped,
+        gdf_qct,
+        gdf_oz,
+        qct_available=qct_available,
+        oz_available=oz_available,
     )
-
-    gdf_high_opp = gdf_mapped[gdf_mapped["Investment_Rating"].str.contains("High Opportunity", na=False)].copy()
-    gdf_high_risk = gdf_mapped[gdf_mapped["Investment_Rating"].str.contains("High-Risk", na=False)].copy()
 
     # --- SIDEBAR ---
     st.sidebar.markdown("---")
