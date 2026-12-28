@@ -209,7 +209,9 @@ def render_viz_summary(
     region_label: str | None = None,
 ) -> None:
     """Render a dynamic plain-text summary directly beneath a visualization."""
-    st.markdown(build_summary_html(title, summary_text, region_label=region_label), unsafe_allow_html=True)
+    st.markdown(
+        build_summary_html(title, summary_text, region_label=region_label), unsafe_allow_html=True
+    )
 
 
 def build_accessible_table_html(
@@ -239,8 +241,7 @@ def build_accessible_table_html(
     fmt_map = formatters or {}
 
     header_cells = "".join(
-        f'<th scope="col">{html.escape(str(labels.get(col, col)))}</th>'
-        for col in selected_cols
+        f'<th scope="col">{html.escape(str(labels.get(col, col)))}</th>' for col in selected_cols
     )
 
     body_rows = []
@@ -313,7 +314,7 @@ def render_accessible_table(
     end_idx = min(start_idx + page_size, total_rows)
     page_df = df.iloc[start_idx:end_idx]
 
-    full_caption = f"{caption} (Showing rows {start_idx + 1}–{end_idx} of {total_rows:,})"
+    full_caption = f"{caption} (Showing rows {start_idx + 1}\u2013{end_idx} of {total_rows:,})"
     st.markdown(
         build_accessible_table_html(
             page_df,

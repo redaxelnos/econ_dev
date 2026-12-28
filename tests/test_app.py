@@ -21,7 +21,11 @@ def test_all_cache_data_decorators_have_24h_ttl():
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef):
             for dec in node.decorator_list:
-                if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "cache_data":
+                if (
+                    isinstance(dec, ast.Call)
+                    and isinstance(dec.func, ast.Attribute)
+                    and dec.func.attr == "cache_data"
+                ):
                     ttl_kw = next((kw for kw in dec.keywords if kw.arg == "ttl"), None)
                     assert ttl_kw is not None, f"@st.cache_data on {node.name} is missing ttl"
                     assert isinstance(ttl_kw.value, ast.Constant) and ttl_kw.value.value == 86400, (
@@ -143,7 +147,9 @@ def test_load_acs_home_values_success_and_sentinel_filtering():
 def test_load_acs_home_values_handles_timeout_http_error_and_html_missing_key():
     app.load_acs_home_values.clear()
     with patch("app.requests.get", side_effect=requests.Timeout("timed out")):
-        res_timeout = app.load_acs_home_values("https://api.census.gov/data/2023/acs/acs5", "2023", timeout_seconds=5)
+        res_timeout = app.load_acs_home_values(
+            "https://api.census.gov/data/2023/acs/acs5", "2023", timeout_seconds=5
+        )
     assert res_timeout["status"] == "fallback"
     assert "timed out" in res_timeout["error"].lower()
     assert res_timeout["data"].empty
@@ -182,7 +188,9 @@ def test_merge_acs_home_values_live_partial_and_full_fallback():
 
     live_acs = {
         "status": "live",
-        "data": pd.DataFrame({"GEOID": ["42003010300", "42003980000"], "acs_home_value": [310000.0, np.nan]}),
+        "data": pd.DataFrame(
+            {"GEOID": ["42003010300", "42003980000"], "acs_home_value": [310000.0, np.nan]}
+        ),
     }
     merged_live = app.merge_acs_home_values(base_gdf, live_acs, "2023")
     r0 = merged_live[merged_live["GEOID"] == "42003010300"].iloc[0]
@@ -192,7 +200,9 @@ def test_merge_acs_home_values_live_partial_and_full_fallback():
     assert bool(r0["home_value_is_verified"]) is True
     assert "ACS 2023" in r0["home_value_display"]
 
-    expected_modeled_r1 = float(app.compute_modeled_home_value(pd.Series([20.0]), pd.Series([2000.0])).iloc[0])
+    expected_modeled_r1 = float(
+        app.compute_modeled_home_value(pd.Series([20.0]), pd.Series([2000.0])).iloc[0]
+    )
     assert r1["baseline_home_value"] == expected_modeled_r1
     assert bool(r1["home_value_is_verified"]) is False
     assert "Modeled Home Value Estimate" in r1["home_value_display"]
