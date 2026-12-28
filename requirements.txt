@@ -160,3 +160,13 @@ websockets==17.4
     # via streamlit
 xyzservices==2026.9.1
     # via folium
+streamlit==1.69.0
+pandas==3.1.2
+geopandas==1.2.1
+osmnx==2.1.2
+folium==1.0.0
+requests==2.34.2
+numpy==2.4.6
+branca==0.8.2
+shapely==2.2.0
+streamlit-folium==0.29.0
