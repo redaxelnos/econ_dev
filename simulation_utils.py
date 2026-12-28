@@ -142,12 +142,14 @@ def format_status_warning(status: Dict[str, Any]) -> Optional[str]:
     )
 
 
-def fetch_permit_data() -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_permit_data(
+    wprdc_url: str = "https://data.wprdc.org/api/3/action/datastore_search",
+    resource_id: str = "20162fb2-7a09-43c1-b0b3-34e87754d9a8",
+) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
     """Fetch Pittsburgh commercial permit data from WPRDC with explicit error reporting."""
     source = "WPRDC Commercial Permits"
-    wprdc_url = "https://data.wprdc.org/api/3/action/datastore_search"
     params = {
-        "resource_id": "20162fb2-7a09-43c1-b0b3-34e87754d9a8",
+        "resource_id": resource_id,
         "q": "COMMERCIAL",
         "limit": 1000,
     }
@@ -256,10 +258,13 @@ def fetch_osm_tract(wkt_polygon: str, ox_module: Any) -> Tuple[gpd.GeoDataFrame,
         raise
 
 
-def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_federal_boundaries(
+    layer_type: str,
+    service_url: Optional[str] = None,
+) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
     """Fetch paginated ArcGIS QCT or OZ boundaries and report full, partial, or failed status."""
     source = "ArcGIS HUD QCT" if layer_type == "QCT" else "ArcGIS Opportunity Zones"
-    url = (
+    url = service_url or (
         "https://services6.arcgis.com/zDzo4EZXf1AjkPjO/ArcGIS/rest/services/Qualified_Census_Tracts_2025/FeatureServer/0/query"
         if layer_type == "QCT"
         else "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/Opportunity_Zones/FeatureServer/0/query"
@@ -548,7 +553,11 @@ def compute_tract_io_projection(
     halo_info: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compute Input-Output (I-O) projections preserving exact multiplier math."""
-    base_j = float(row_data["C000_21"])
+    base_j = float(
+        row_data["baseline_jobs"]
+        if "baseline_jobs" in row_data
+        else row_data["C000_21"]
+    )
     base_val = float(row_data["baseline_home_value"])
     job_growth = int(row_data["job_growth"])
     high_wage_growth = int(row_data["high_wage_growth"])
