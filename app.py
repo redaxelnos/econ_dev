@@ -2005,16 +2005,10 @@ def load_federal_boundaries(layer_type: str, service_url: str):
             error_reason = str(exc)
             break
     if all_features:
-        gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
-        if not gdf.empty:
-            gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
-            return gdf, loaded_at
-    return gpd.GeoDataFrame(), loaded_at
         try:
             gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
             if not gdf.empty:
                 gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
-                gdf["Designation"] = "HUD Distressed Area (QCT)" if layer_type == "QCT" else "Federal Opportunity Zone"
                 is_partial = error_reason is not None
                 status = {
                     "ok": not is_partial,
