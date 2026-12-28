@@ -133,12 +133,80 @@ def load_federal_boundaries(layer_type):
             return gdf
     return gpd.GeoDataFrame()
 
+def score_investment_risk(gdf_mapped, gdf_qct, gdf_oz):
+    scored = gdf_mapped.copy()
+    if scored.empty:
+        scored['Investment_Rating'] = pd.Series(dtype=object, index=scored.index)
+        return scored, scored.copy(), scored.copy()
+
+    qct_ids = (
+        set(gdf_qct['GEOID'].dropna().astype(str))
+        if gdf_qct is not None and not gdf_qct.empty and 'GEOID' in gdf_qct.columns
+        else set()
+    )
+    oz_ids = (
+        {t for t in gdf_oz['TRACT'].dropna().astype(str) if t}
+        if gdf_oz is not None and not gdf_oz.empty and 'TRACT' in gdf_oz.columns
+        else set()
+    )
+
+    valid_high_wage = scored['high_wage_growth'].dropna()
+    high_wage_threshold = np.percentile(valid_high_wage, 75) if not valid_high_wage.empty else np.inf
+
+    geoid_s = scored['GEOID'].astype(str)
+    is_distressed = geoid_s.isin(qct_ids) if qct_ids else pd.Series(False, index=scored.index)
+    if oz_ids:
+        oz_by_len = {}
+        for token in oz_ids:
+            oz_by_len.setdefault(len(token), set()).add(token)
+        for length, tokens in oz_by_len.items():
+            is_distressed = is_distressed | geoid_s.str[-length:].isin(tokens)
+
+    growth = scored['job_growth'].to_numpy()
+    high_wage = scored['high_wage_growth'].to_numpy()
+    distressed = is_distressed.to_numpy(dtype=bool)
+
+    conditions = [
+        growth <= -30,
+        distressed & (growth < -10),
+        distressed & (growth < 20),
+        distressed,
+        (high_wage >= high_wage_threshold) & (growth > 10),
+        growth < -10,
+    ]
+    choices = [
+        "⚠️ Severely Disadvantaged",
+        "🔴 High-Risk / Caution",
+        "🟡 Distressed / Stagnant",
+        "🟢 Distressed / High-Growth",
+        "🌟 High Opportunity Hub",
+        "⚠️ Declining Standard Tract",
+    ]
+    prefixes = np.select(conditions, choices, default="⚪ Stable")
+
+    growth_ints = scored['job_growth'].fillna(0).astype(int).to_numpy()
+    hw_ints = scored['high_wage_growth'].fillna(0).astype(int).to_numpy()
+    scored['Investment_Rating'] = [
+        f"{prefix} | Net job change: {g:+d} | High-Wage change: {hw:+d}."
+        for prefix, g, hw in zip(prefixes, growth_ints, hw_ints)
+    ]
+
+    gdf_high_opp = scored.loc[prefixes == "🌟 High Opportunity Hub"].copy()
+    gdf_high_risk = scored.loc[prefixes == "🔴 High-Risk / Caution"].copy()
+    return scored, gdf_high_opp, gdf_high_risk
+
+@st.cache_data
+def load_scored_core_data():
+    gdf_mapped = load_census_data()
+    gdf_qct = load_federal_boundaries("QCT")
+    gdf_oz = load_federal_boundaries("OZ")
+    gdf_scored, gdf_high_opp, gdf_high_risk = score_investment_risk(gdf_mapped, gdf_qct, gdf_oz)
+    return gdf_scored, gdf_qct, gdf_oz, gdf_high_opp, gdf_high_risk
+
 # --- INITIALIZE & LOAD DATA ---
 with st.spinner(f"Loading {selected_region} Data & Compiling Spatial Matrices..."):
     try:
-        gdf_mapped = load_census_data()
-        gdf_qct = load_federal_boundaries("QCT")
-        gdf_oz = load_federal_boundaries("OZ")
+        gdf_mapped, gdf_qct, gdf_oz, gdf_high_opp, gdf_high_risk = load_scored_core_data()
         gdf_permits = load_permit_data() if selected_region == "Pittsburgh" else gpd.GeoDataFrame()
         
         gdf_infra = load_osm_regional(region_query)
@@ -178,24 +246,6 @@ if active_mods:
                 buffer_4326 = gpd.GeoSeries([target_geom_3857], crs="EPSG:3857").buffer(halo_radius_m).to_crs(epsg=4326).iloc[0]
                 spillover_geoids = gdf_mapped[(gdf_mapped.intersects(buffer_4326)) & (gdf_mapped['GEOID'] != primary_geoid)]['GEOID'].astype(str).tolist()
         except: pass
-
-# --- DIAGNOSTIC EVALUATION ---
-qct_ids = set(gdf_qct['GEOID'].astype(str)) if not gdf_qct.empty and 'GEOID' in gdf_qct.columns else set()
-oz_ids = set(gdf_oz['TRACT'].astype(str)) if not gdf_oz.empty and 'TRACT' in gdf_oz.columns else set()
-high_wage_threshold = np.percentile(gdf_mapped['high_wage_growth'].dropna(), 75)
-
-def evaluate_investment_risk(row):
-    geoid, growth, high_wage = str(row['GEOID']), row['job_growth'], row['high_wage_growth']
-    is_distressed = (geoid in qct_ids) or (geoid in oz_ids) or any(geoid.endswith(t) for t in oz_ids)
-    job_str, hw_str = f"Net job change: {int(growth):+d}", f"High-Wage change: {int(high_wage):+d}"
-    if growth <= -30: return f"⚠️ Severely Disadvantaged | {job_str} | {hw_str}."
-    elif is_distressed: return f"🔴 High-Risk / Caution | {job_str} | {hw_str}." if growth < -10 else f"🟡 Distressed / Stagnant | {job_str} | {hw_str}." if growth < 20 else f"🟢 Distressed / High-Growth | {job_str} | {hw_str}."
-    else: return f"🌟 High Opportunity Hub | {job_str} | {hw_str}." if (high_wage >= high_wage_threshold and growth > 10) else f"⚠️ Declining Standard Tract | {job_str} | {hw_str}." if growth < -10 else f"⚪ Stable | {job_str} | {hw_str}."
-
-gdf_mapped['Investment_Rating'] = gdf_mapped.apply(evaluate_investment_risk, axis=1)
-
-gdf_high_opp = gdf_mapped[gdf_mapped['Investment_Rating'].str.contains("High Opportunity", na=False)].copy()
-gdf_high_risk = gdf_mapped[gdf_mapped['Investment_Rating'].str.contains("High-Risk", na=False)].copy()
 
 # --- SIDEBAR ---
 st.sidebar.markdown("---")
