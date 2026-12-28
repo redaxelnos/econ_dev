@@ -18,6 +18,7 @@ from a11y_controls import (
     render_synced_selectbox,
 )
 from a11y_helpers import (
+    mount_live_region,
     render_accessible_table,
     render_heading,
     render_viz_summary,
@@ -49,6 +50,9 @@ ox.settings.timeout = 20
 
 st.set_page_config(page_title="PA Economic Gap Analysis", layout="wide")
 st.title("Pennsylvania Economic & Infrastructure Gap Analysis")
+sim_live_region = mount_live_region("econ-sim-status", politeness="polite")
+kpi_live_region = mount_live_region("econ-kpi-status", politeness="polite")
+alert_live_region = mount_live_region("econ-alert-status", politeness="assertive")
 
 # --- SESSION STATE INITIALIZATION ---
 if "selected_geoid" not in st.session_state:
@@ -447,7 +451,7 @@ render_accessible_table(
 # --- TRACT INSPECTOR & I-O DASHBOARD ---
 # ==========================================
 st.markdown("---")
-render_heading(f"Interactive Tract Inspector (Selected Tract: {st.session_state.selected_geoid})", level=3, emoji="📍")
+render_heading(f"Interactive Tract Inspector (Selected Tract: {st.session_state.selected_geoid})", level=2, emoji="📍")
 
 tract_options = []
 tract_labels = {}
@@ -581,7 +585,7 @@ if not selected_row.empty:
 
     # --- I-O MATH ---
     st.markdown("---")
-    st.markdown("### 📊 Projected Input-Output (I-O) Impact")
+    render_heading("Projected Input-Output (I-O) Impact", level=2, emoji="📊")
     
     io_matrix = {
         "Small / Community-Scale Hospital / Medical Center": {"capex": 15, "const": 45, "direct": 50, "indirect": 15, "induced": 20, "tax": 450000, "retail": 12, "housing": 0.025},
@@ -650,7 +654,7 @@ if not selected_row.empty:
                 tot_indirect += d["indirect"]; tot_induced += d["induced"]; tot_tax += d["tax"]
                 tot_retail += d["retail"]; tot_housing_pct += d["housing"]
 
-        st.markdown("#### 🎯 Deployment Feasibility Analysis")
+        render_heading("Deployment Feasibility Analysis", level=3, emoji="🎯")
         if plausible_flags: st.success(f"**🟢 Plausible Fit:** {', '.join(plausible_flags)}")
         if stretch_flags: st.warning(f"**🟡 Stretch Goal:** {', '.join(stretch_flags)}")
         if dream_flags: st.error(f"**🟣 Dream Scenario:** {', '.join(dream_flags)}")
@@ -712,17 +716,17 @@ if not selected_row.empty:
             core_sectors = ", ".join(list(job_categories)[:6]) if job_categories else "Mixed Commercial Operations"
             c1, c2, c3 = st.columns(3)
             with c1:
-                st.markdown(f"#### Phase 1: Years 0 - {max_build_years} (Development)")
+                render_heading(f"Phase 1: Years 0 - {max_build_years} (Development)", level=3)
                 st.markdown(f"- **Primary Workforce:** Heavy Civil construction, Trades (Steel, Electrical, Carpentry), Architecture & Engineering.")
                 st.markdown(f"- **Construction Jobs:** {tot_const:,} (Temporary Peak)")
                 st.markdown(f"- **CapEx Deployed:** ${tot_capex}M")
             with c2:
-                st.markdown(f"#### Phase 2: Years {max_build_years + 1} - {max_build_years + 3} (Ramp-Up)")
+                render_heading(f"Phase 2: Years {max_build_years + 1} - {max_build_years + 3} (Ramp-Up)", level=3)
                 st.markdown(f"- **Emerging Sectors:** Initial facility hiring focusing on **{core_sectors}**.")
                 st.markdown(f"- **Direct Hiring:** {tot_direct:,} jobs")
                 st.markdown(f"- **Tax Base:** 50% realization (${tot_tax * 0.5:,.0f})")
             with c3:
-                st.markdown(f"#### Phase 3: Years {max_build_years + 4}+ (Maturation)")
+                render_heading(f"Phase 3: Years {max_build_years + 4}+ (Maturation)", level=3)
                 st.markdown(f"- **Dominant Sectors:** Stabilized **{core_sectors}**, supplemented by local services.")
                 st.markdown(f"- **Full Stabilization:** {int(primary_jobs_created + halo_total_jobs):,} total jobs.")
                 st.markdown(f"- **Full Tax Yield:** ${tot_tax + halo_tax:,.0f} annually.")
