@@ -532,7 +532,7 @@ try:
     if colormap:
         colormap.add_to(m)
 
-    map_output = st_folium(m, use_container_width=True, returned_objects=["last_clicked"], height=500)
+    map_output = st_folium(m, width=None, returned_objects=["last_clicked"], height=500)
 
     if map_output and map_output.get("last_clicked"):
         click_lat, click_lng = map_output["last_clicked"]["lat"], map_output["last_clicked"]["lng"]
@@ -807,7 +807,7 @@ if not selected_row.empty:
             data=csv_payload,
             file_name=f"pa_economic_scenario_{file_suffix}.csv",
             mime="text/csv",
-            use_container_width=True,
+            width="stretch",
         )
     with exp_col2:
         st.download_button(
@@ -815,7 +815,7 @@ if not selected_row.empty:
             data=json_payload,
             file_name=f"pa_economic_scenario_{file_suffix}.json",
             mime="application/json",
-            use_container_width=True,
+            width="stretch",
         )
 import streamlit as st
 import pandas as pd
@@ -1116,7 +1116,7 @@ try:
     if colormap:
         colormap.add_to(m)
 
-    map_output = st_folium(m, use_container_width=True, returned_objects=['last_clicked'], height=500)
+    map_output = st_folium(m, width=None, returned_objects=['last_clicked'], height=500)
 
     if map_output and map_output.get('last_clicked'):
         click_lat, click_lng = map_output['last_clicked']['lat'], map_output['last_clicked']['lng']
@@ -2267,7 +2267,7 @@ def render_methodology_expander(
                 },
             ]
         )
-        st.dataframe(sources_df, use_container_width=True, hide_index=True)
+        st.dataframe(sources_df, width="stretch", hide_index=True)
 
         st.markdown("#### 2. Median Home Value Provenance & Fallback Disclosure")
         acs_status = acs_result.get("status", "fallback")
@@ -2326,7 +2326,7 @@ def render_methodology_expander(
             for name, vals in IO_MATRIX.items()
         ]
         st.markdown("**Active `io_matrix` Anchor Profiles (29 profiles):**")
-        st.dataframe(pd.DataFrame(io_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(io_rows), width="stretch", hide_index=True)
 
 
 def render_data_load_error_banner(
@@ -2837,7 +2837,7 @@ def main() -> None:
         # Keep layer control collapsed by default so it does not obscure the map at 320px width
         folium.LayerControl(collapsed=True).add_to(m)
 
-        map_output = st_folium(m, use_container_width=True, returned_objects=["last_clicked"], height=500)
+        map_output = st_folium(m, width=None, returned_objects=["last_clicked"], height=500)
 
         if colormap:
             vmid = (colormap.vmin + colormap.vmax) / 2
@@ -3642,7 +3642,7 @@ try:
     if colormap:
         colormap.add_to(m)
 
-    map_output = st_folium(m, use_container_width=True, returned_objects=['last_clicked'], height=500)
+    map_output = st_folium(m, width=None, returned_objects=['last_clicked'], height=500)
 
     if map_output and map_output.get('last_clicked'):
         click_lat, click_lng = map_output['last_clicked']['lat'], map_output['last_clicked']['lng']
@@ -4068,7 +4068,7 @@ if not selected_row.empty:
             }
             for meta in datasets_meta.values()
         ]
-        st.dataframe(pd.DataFrame(provenance_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(provenance_rows), width="stretch", hide_index=True)
 
         st.markdown("#### Illustrative Anchor Profile Matrix (`io_matrix` — 29 Profiles)")
         io_df = pd.DataFrame.from_dict(io_matrix, orient="index").reset_index()
@@ -4086,4 +4086,4 @@ if not selected_row.empty:
             }
         )
         io_df["Housing Lift (%)"] = (io_df["Housing Lift (%)"] * 100).round(1)
-        st.dataframe(io_df, use_container_width=True, hide_index=True)
+        st.dataframe(io_df, width="stretch", hide_index=True)
