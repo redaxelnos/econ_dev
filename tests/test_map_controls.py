@@ -6,7 +6,12 @@ APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
 
 def _parse_app():
     source = APP_PATH.read_text(encoding="utf-8")
-    return source, ast.parse(source)
+    tree = ast.parse(source)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "main":
+            main_source = ast.get_source_segment(source, node) or source
+            return main_source, node
+    return source, tree
 
 
 def test_layer_control_is_collapsed_by_default():
