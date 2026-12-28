@@ -1,4 +1,5 @@
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -7,13 +8,16 @@ import numpy as np
 import pandas as pd
 import pytest
 import requests
+from shapely.errors import GEOSException
 from shapely.geometry import Polygon
 
+from scenario_snapshots import compute_scenario_portfolio
 from simulation_utils import (
     build_halo_breakdown_df,
     build_io_breakdown_df,
     build_phase_timeline_df,
     build_scenario_export_records,
+    build_spillover_spatial_lookup,
     build_tract_labels,
     clamp_value,
     compute_multi_tract_spillover,
@@ -278,6 +282,247 @@ class TestCounterfactualSimulationAndIO:
         assert parsed["selected_region"] == "Philadelphia"
         assert parsed["summary"]["total_stabilized_jobs"] > 0
 
+
+def _brute_force_spillover_halo(
+    gdf_mapped: gpd.GeoDataFrame,
+    primary_geoid: str,
+    anchors: list[str],
+) -> dict:
+    """Reference brute-force implementation using full-column string cast and intersects()."""
+    result = {
+        "base_radius_m": 0,
+        "halo_radius_m": 0.0,
+        "halo_radius_miles": 0.0,
+        "zone_type": "Unknown",
+        "spillover_geoids": [],
+        "error": None,
+    }
+    if not anchors or gdf_mapped is None or gdf_mapped.empty:
+        return result
+
+    base_radius_m = 0
+    for anchor in anchors:
+        if "Large" in anchor:
+            base_radius_m = max(base_radius_m, 8046)
+        elif "Medium" in anchor:
+            base_radius_m = max(base_radius_m, 3218)
+        elif "Small" in anchor:
+            base_radius_m = max(base_radius_m, 1609)
+
+    if base_radius_m <= 0:
+        return result
+
+    active_tract_geom = gdf_mapped[gdf_mapped["GEOID"].astype(str) == str(primary_geoid)]
+    if active_tract_geom.empty:
+        return result
+
+    target_geom_3857 = active_tract_geom.to_crs(epsg=3857).geometry.iloc[0]
+    tract_area_sqkm = target_geom_3857.area / 1e6
+    if tract_area_sqkm < 2.0:
+        zone_type, multiplier = "Dense Urban", 0.70
+    elif tract_area_sqkm < 10.0:
+        zone_type, multiplier = "Suburban", 1.0
+    elif tract_area_sqkm < 50.0:
+        zone_type, multiplier = "Exurban / Rural", 2.0
+    else:
+        zone_type, multiplier = "Deep Rural", 4.0
+
+    halo_radius_m = base_radius_m * multiplier
+    halo_radius_miles = round(halo_radius_m / 1609.34, 1)
+    buffer_4326 = (
+        gpd.GeoSeries([target_geom_3857], crs="EPSG:3857")
+        .buffer(halo_radius_m)
+        .to_crs(epsg=4326)
+        .iloc[0]
+    )
+    spillover_geoids = (
+        gdf_mapped[
+            (gdf_mapped.intersects(buffer_4326))
+            & (gdf_mapped["GEOID"].astype(str) != str(primary_geoid))
+        ]["GEOID"]
+        .astype(str)
+        .tolist()
+    )
+    result.update(
+        {
+            "base_radius_m": base_radius_m,
+            "halo_radius_m": halo_radius_m,
+            "halo_radius_miles": halo_radius_miles,
+            "zone_type": zone_type,
+            "spillover_geoids": spillover_geoids,
+            "error": None,
+        }
+    )
+    return result
+
+
+def _make_grid_gdf(n_tracts: int = 3446, cols: int = 60) -> gpd.GeoDataFrame:
+    """Create a deterministic PA-coordinate grid GeoDataFrame of n_tracts polygons."""
+    step = 0.02
+    lon0, lat0 = -80.2, 40.0
+    geoids = []
+    geoms = []
+    for idx in range(n_tracts):
+        row = idx // cols
+        col = idx % cols
+        x0 = lon0 + col * step
+        y0 = lat0 + row * step
+        geoids.append(f"42003{idx:06d}")
+        geoms.append(Polygon([(x0, y0), (x0 + step, y0), (x0 + step, y0 + step), (x0, y0 + step)]))
+
+    return gpd.GeoDataFrame(
+        {
+            "GEOID": geoids,
+            "C000_21": [1000] * n_tracts,
+            "job_growth": [25] * n_tracts,
+            "high_wage_growth": [10] * n_tracts,
+            "baseline_home_value": [220000.0] * n_tracts,
+        },
+        geometry=geoms,
+        crs="EPSG:4326",
+    )
+
+
+class TestSpilloverSpatialIndexing:
+    def test_indexed_spillover_matches_brute_force_parity(self):
+        # Use a reversed, non-RangeIndex GeoDataFrame to confirm row-order preservation.
+        gdf = _make_grid_gdf(n_tracts=64, cols=8).iloc[::-1]
+        gdf.index = pd.Index(range(100, 100 + len(gdf)))
+        lookup = build_spillover_spatial_lookup(gdf)
+
+        anchor_sets = [
+            ["Small / Community-Scale Grocery Store / Supermarket"],
+            ["Medium / Regional-Scale Hospital / Medical Center"],
+            ["Large / Enterprise Mega-Scale Tech / R&D Campus"],
+        ]
+        target_geoids = [gdf["GEOID"].iloc[0], gdf["GEOID"].iloc[27], gdf["GEOID"].iloc[-1]]
+
+        for geoid in target_geoids:
+            for anchors in anchor_sets:
+                expected = _brute_force_spillover_halo(gdf, geoid, anchors)
+                actual_default = compute_spillover_halo(gdf, geoid, anchors)
+                actual_shared = compute_spillover_halo(gdf, geoid, anchors, spatial_lookup=lookup)
+
+                assert actual_default == expected
+                assert actual_shared == expected
+
+    def test_indexed_spillover_handles_edge_cases(self):
+        poly_a = Polygon([(-80.02, 40.42), (-79.97, 40.42), (-79.97, 40.46), (-80.02, 40.46)])
+        poly_b = Polygon([(-79.97, 40.42), (-79.92, 40.42), (-79.92, 40.46), (-79.97, 40.46)])
+        poly_far = Polygon([(-75.19, 39.93), (-75.14, 39.93), (-75.14, 39.97), (-75.19, 39.97)])
+        anchors = ["Medium / Regional-Scale Hospital / Medical Center"]
+
+        # Integer GEOID dtype
+        gdf_int = gpd.GeoDataFrame(
+            {"GEOID": [42003010300, 42003010400, 42101000100]},
+            geometry=[poly_a, poly_b, poly_far],
+            crs="EPSG:4326",
+        )
+        assert compute_spillover_halo(gdf_int, "42003010300", anchors) == (
+            _brute_force_spillover_halo(gdf_int, "42003010300", anchors)
+        )
+
+        # Duplicate GEOID rows: first row matches iloc[0] behavior, and primary GEOID is excluded
+        gdf_dup = gpd.GeoDataFrame(
+            {"GEOID": ["42003010300", "42003010400", "42003010300"]},
+            geometry=[poly_a, poly_b, poly_far],
+            crs="EPSG:4326",
+        )
+        assert compute_spillover_halo(gdf_dup, "42003010300", anchors) == (
+            _brute_force_spillover_halo(gdf_dup, "42003010300", anchors)
+        )
+
+        # Missing primary GEOID
+        missing = compute_spillover_halo(gdf_dup, "99999999999", anchors)
+        assert missing["zone_type"] == "Unknown"
+        assert missing["spillover_geoids"] == []
+        assert missing["error"] is None
+
+        # Empty and None geometries on non-primary rows do not break sindex queries
+        gdf_empty_and_none = gpd.GeoDataFrame(
+            {"GEOID": ["42003010300", "42003010400", "42003010500", "42003010600"]},
+            geometry=[poly_a, poly_b, Polygon(), None],
+            crs="EPSG:4326",
+        )
+        assert compute_spillover_halo(gdf_empty_and_none, "42003010300", anchors) == (
+            _brute_force_spillover_halo(gdf_empty_and_none, "42003010300", anchors)
+        )
+
+        # Empty geometry on primary row returns empty spillover without error
+        empty_primary = compute_spillover_halo(gdf_empty_and_none, "42003010500", anchors)
+        assert empty_primary["spillover_geoids"] == []
+        assert empty_primary["error"] is None
+
+        # None geometry on primary row reports error instead of crashing
+        none_primary = compute_spillover_halo(gdf_empty_and_none, "42003010600", anchors)
+        assert none_primary["error"] is not None
+        assert "Unable to compute the spatial spillover halo" in none_primary["error"]
+
+        # Patched GeoDataFrame.to_crs GEOSException is still caught and reported
+        with patch.object(
+            gpd.GeoDataFrame, "to_crs", side_effect=GEOSException("Invalid topology")
+        ):
+            errored = compute_spillover_halo(gdf_dup, "42003010300", anchors)
+        assert errored["zone_type"] == "Unknown"
+        assert errored["error"] is not None
+        assert "Unable to compute the spatial spillover halo" in errored["error"]
+
+    def test_multi_tract_callers_build_lookup_once(self):
+        gdf = _make_sample_gdf()
+        mods = {
+            "42003010300": ["Small / Community-Scale Grocery Store / Supermarket"],
+            "42003010400": ["Medium / Regional-Scale Hospital / Medical Center"],
+            "42101000100": ["Medium / Regional-Scale Tech / R&D Campus"],
+        }
+
+        with patch(
+            "simulation_utils.build_spillover_spatial_lookup",
+            wraps=build_spillover_spatial_lookup,
+        ) as spy_lookup:
+            sim_ids, halo_ids = compute_multi_tract_spillover(gdf, mods)
+            assert spy_lookup.call_count == 1
+            assert len(sim_ids) == 3
+            assert "42101000200" in halo_ids
+
+        with patch(
+            "simulation_utils.build_spillover_spatial_lookup",
+            wraps=build_spillover_spatial_lookup,
+        ) as spy_lookup:
+            records = build_scenario_export_records(
+                gdf, mods, "42003010300", "Pittsburgh", scope="all"
+            )
+            assert spy_lookup.call_count == 1
+            assert len(records) == 3
+
+        with patch(
+            "scenario_snapshots.build_spillover_spatial_lookup",
+            wraps=build_spillover_spatial_lookup,
+        ) as spy_lookup:
+            portfolio = compute_scenario_portfolio(gdf, mods)
+            assert spy_lookup.call_count == 1
+            assert portfolio["modified_tract_count"] == 3
+
+    def test_indexed_spillover_parity_and_runtime_on_3446_tracts(self):
+        gdf = _make_grid_gdf(n_tracts=3446, cols=60)
+        sample_geoids = [gdf["GEOID"].iloc[idx] for idx in (125, 745, 1525, 2245, 3105)]
+        anchors = ["Medium / Regional-Scale Hospital / Medical Center"]
+
+        t0 = time.perf_counter()
+        brute_results = [_brute_force_spillover_halo(gdf, g, anchors) for g in sample_geoids]
+        brute_elapsed = time.perf_counter() - t0
+
+        t1 = time.perf_counter()
+        lookup = build_spillover_spatial_lookup(gdf)
+        indexed_results = [
+            compute_spillover_halo(gdf, g, anchors, spatial_lookup=lookup) for g in sample_geoids
+        ]
+        indexed_elapsed = time.perf_counter() - t1
+
+        for expected, actual in zip(brute_results, indexed_results, strict=True):
+            assert actual == expected
+            assert len(actual["spillover_geoids"]) > 0
+
+        assert indexed_elapsed < brute_elapsed
     def test_build_scenario_export_records_skips_halo_for_precomputed_tracts_with_identical_exports(
         self,
     ):

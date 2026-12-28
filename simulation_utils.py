@@ -418,10 +418,32 @@ def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> Tuple[List[str], Dict[st
     return sorted_geoids, labels
 
 
+def build_spillover_spatial_lookup(gdf_mapped: Optional[gpd.GeoDataFrame]) -> Dict[str, Any]:
+    """Build an O(1) string-GEOID position map and STRtree spatial index for spillover queries."""
+    if gdf_mapped is None or gdf_mapped.empty:
+        return {
+            "geoid_values": [],
+            "geoid_to_pos": {},
+            "sindex": None,
+        }
+
+    geoid_values = [str(val) for val in gdf_mapped["GEOID"].tolist()]
+    geoid_to_pos: Dict[str, int] = {}
+    for pos, geoid in enumerate(geoid_values):
+        geoid_to_pos.setdefault(geoid, pos)
+
+    return {
+        "geoid_values": geoid_values,
+        "geoid_to_pos": geoid_to_pos,
+        "sindex": gdf_mapped.sindex,
+    }
+
+
 def compute_spillover_halo(
     gdf_mapped: gpd.GeoDataFrame,
     primary_geoid: str,
     anchors: List[str],
+    spatial_lookup: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compute topology zone type, halo radius, and intersecting spillover tract GEOIDs."""
     result = {
@@ -447,9 +469,21 @@ def compute_spillover_halo(
     if base_radius_m <= 0:
         return result
 
-    active_tract_geom = gdf_mapped[gdf_mapped["GEOID"].astype(str) == str(primary_geoid)]
-    if active_tract_geom.empty:
+    lookup = (
+        spatial_lookup
+        if spatial_lookup is not None
+        else build_spillover_spatial_lookup(gdf_mapped)
+    )
+    geoid_to_pos: Dict[str, int] = lookup["geoid_to_pos"]
+    geoid_values: List[str] = lookup["geoid_values"]
+    sindex = lookup["sindex"]
+
+    primary_geoid_str = str(primary_geoid)
+    primary_pos = geoid_to_pos.get(primary_geoid_str)
+    if primary_pos is None:
         return result
+
+    active_tract_geom = gdf_mapped.iloc[[primary_pos]]
 
     try:
         target_geom_3857 = active_tract_geom.to_crs(epsg=3857).geometry.iloc[0]
@@ -471,14 +505,15 @@ def compute_spillover_halo(
             .to_crs(epsg=4326)
             .iloc[0]
         )
-        spillover_geoids = (
-            gdf_mapped[
-                (gdf_mapped.intersects(buffer_4326))
-                & (gdf_mapped["GEOID"].astype(str) != str(primary_geoid))
-            ]["GEOID"]
-            .astype(str)
-            .tolist()
-        )
+        if sindex is None:
+            spillover_geoids: List[str] = []
+        else:
+            matched_positions = sindex.query(buffer_4326, predicate="intersects")
+            spillover_geoids = [
+                geoid_values[pos]
+                for pos in sorted(int(pos) for pos in matched_positions)
+                if geoid_values[pos] != primary_geoid_str
+            ]
         result.update(
             {
                 "base_radius_m": base_radius_m,
@@ -504,14 +539,20 @@ def compute_multi_tract_spillover(
     tract_modifications: Dict[str, List[str]],
 ) -> Tuple[List[str], List[str]]:
     """Return (simulated_geoids, spillover_geoids) across all tracts with deployed anchors."""
-    simulated_geoids = [
-        str(g) for g, mods in tract_modifications.items() if mods
-    ]
+    simulated_geoids = [str(g) for g, mods in tract_modifications.items() if mods]
     simulated_set = set(simulated_geoids)
     halo_set = set()
+    spatial_lookup = (
+        build_spillover_spatial_lookup(gdf_mapped)
+        if simulated_geoids and gdf_mapped is not None and not gdf_mapped.empty
+        else None
+    )
     for geoid in simulated_geoids:
         halo_info = compute_spillover_halo(
-            gdf_mapped, geoid, tract_modifications.get(geoid, [])
+            gdf_mapped,
+            geoid,
+            tract_modifications.get(geoid, []),
+            spatial_lookup=spatial_lookup,
         )
         for neighbor in halo_info["spillover_geoids"]:
             if neighbor not in simulated_set:
@@ -819,6 +860,20 @@ def build_scenario_export_records(
     else:
         target_geoids = [str(selected_geoid)]
 
+    spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
+    geoid_to_pos: Dict[str, int] = spatial_lookup["geoid_to_pos"]
+
+    records: List[Dict[str, Any]] = []
+    for geoid in target_geoids:
+        row_pos = geoid_to_pos.get(geoid)
+        if row_pos is None:
+            continue
+        row_data = gdf_mapped.iloc[row_pos]
+        anchors = tract_modifications.get(geoid, [])
+        halo_info = compute_spillover_halo(
+            gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
+        )
+        proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
     geoid_col = None
     records: List[Dict[str, Any]] = []
     for geoid in target_geoids:
