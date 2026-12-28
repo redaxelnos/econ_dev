@@ -209,43 +209,81 @@ def test_exact_parity_with_legacy_on_synthetic_pa_dataset():
 
 
 def test_load_scored_core_data_calls_static_loaders_and_scores():
+    from unittest.mock import patch
+
+    import app
+
+    app.load_scored_core_data.clear()
     sample_tracts = _make_gdf(
         [
-            {"GEOID": "42003000100", "job_growth": -15, "high_wage_growth": 0},
-            {"GEOID": "42003000200", "job_growth": 30, "high_wage_growth": 40},
+            {"GEOID": "42003000100", "job_growth": -15.0, "high_wage_growth": 0.0, "baseline_jobs": 500.0},
+            {"GEOID": "42003000200", "job_growth": 30.0, "high_wage_growth": 40.0, "baseline_jobs": 1200.0},
         ]
     )
+    sample_acs = {
+        "status": "live",
+        "data": pd.DataFrame({"GEOID": ["42003000100", "42003000200"], "acs_home_value": [210000.0, 340000.0]}),
+        "loaded_at": "2026-12-28 18:00 UTC",
+        "error": None,
+    }
     sample_qct = _make_gdf([{"GEOID": "42003000100"}])
     sample_oz = gpd.GeoDataFrame()
     calls = []
 
-    class DummySt:
-        @staticmethod
-        def cache_data(fn):
-            return fn
+    def fake_load_census(xwalk_url, start_wac_url, end_wac_url, tiger_tract_url):
+        calls.append(("census", xwalk_url, start_wac_url, end_wac_url, tiger_tract_url))
+        return sample_tracts, "2026-12-28 18:00 UTC"
 
-    def fake_load_census():
-        calls.append(("census",))
-        return sample_tracts
+    def fake_load_acs(acs_api_url, acs_year, timeout_seconds=15, has_api_key=False, _api_key=""):
+        calls.append(("acs", acs_api_url, acs_year, timeout_seconds, has_api_key, _api_key))
+        return sample_acs
 
-    def fake_load_federal(layer_type):
-        calls.append(("federal", layer_type))
-        return sample_qct if layer_type == "QCT" else sample_oz
+    def fake_load_federal(layer_type, service_url):
+        calls.append(("federal", layer_type, service_url))
+        return (sample_qct if layer_type == "QCT" else sample_oz), f"2026-12-28 18:0{1 if layer_type == 'QCT' else 2} UTC"
 
-    funcs = _load_app_functions(
-        "score_investment_risk",
-        "load_scored_core_data",
-        extra_globals={
-            "st": DummySt,
-            "load_census_data": fake_load_census,
-            "load_federal_boundaries": fake_load_federal,
-        },
-    )
+    with (
+        patch.object(app, "load_census_data", side_effect=fake_load_census),
+        patch.object(app, "load_acs_home_values", side_effect=fake_load_acs),
+        patch.object(app, "load_federal_boundaries", side_effect=fake_load_federal),
+    ):
+        (
+            gdf_scored,
+            gdf_qct,
+            gdf_oz,
+            gdf_high_opp,
+            gdf_high_risk,
+            acs_result,
+            timestamps,
+        ) = app.load_scored_core_data(
+            "https://example.org/xwalk",
+            "https://example.org/wac_start",
+            "https://example.org/wac_end",
+            "https://example.org/tiger",
+            "https://example.org/acs",
+            "2023",
+            15,
+            True,
+            "https://example.org/qct",
+            "https://example.org/oz",
+            _api_key="secret",
+        )
 
-    gdf_scored, gdf_qct, gdf_oz, gdf_high_opp, gdf_high_risk = funcs["load_scored_core_data"]()
-    assert calls == [("census",), ("federal", "QCT"), ("federal", "OZ")]
+    assert calls == [
+        ("census", "https://example.org/xwalk", "https://example.org/wac_start", "https://example.org/wac_end", "https://example.org/tiger"),
+        ("acs", "https://example.org/acs", "2023", 15, True, "secret"),
+        ("federal", "QCT", "https://example.org/qct"),
+        ("federal", "OZ", "https://example.org/oz"),
+    ]
     assert "Investment_Rating" in gdf_scored.columns
+    assert "baseline_home_value" in gdf_scored.columns
     assert gdf_qct is sample_qct
     assert gdf_oz is sample_oz
+    assert acs_result is sample_acs
+    assert timestamps == {
+        "census": "2026-12-28 18:00 UTC",
+        "qct": "2026-12-28 18:01 UTC",
+        "oz": "2026-12-28 18:02 UTC",
+    }
     assert gdf_high_opp["GEOID"].tolist() == ["42003000200"]
     assert gdf_high_risk["GEOID"].tolist() == ["42003000100"]
