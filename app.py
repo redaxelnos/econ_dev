@@ -8,6 +8,11 @@ import branca.colormap as cm
 from shapely.geometry import Point
 from folium.plugins import HeatMap
 from streamlit_folium import st_folium
+from a11y_controls import (
+    focus_map_on,
+    render_map_navigation_controls,
+    render_synced_selectbox,
+)
 
 from simulation_utils import (
     FEATURE_OPTIONS,
@@ -62,8 +67,6 @@ if "tract_modifications" not in st.session_state:
     st.session_state.tract_modifications = {}
 if "last_region" not in st.session_state:
     st.session_state.last_region = selected_region
-if "map_center_override" not in st.session_state:
-    st.session_state.map_center_override = None
 
 
 # 1. Federal Data (Chunked Memory Optimization)
@@ -176,7 +179,6 @@ with st.spinner(f"Loading {selected_region} Data & Compiling Spatial Matrices...
         if resolved_geoid:
             st.session_state.selected_geoid = resolved_geoid
         st.session_state.last_region = selected_region
-        st.session_state.map_center_override = None
 
     gdf_qct, qct_status = load_federal_boundaries("QCT")
     loader_statuses.append(qct_status)
@@ -241,10 +243,12 @@ if tract_options:
         chosen_row = gdf_mapped[gdf_mapped["GEOID"].astype(str) == chosen_geoid]
         if not chosen_row.empty:
             chosen_centroid = chosen_row.geometry.centroid.iloc[0]
-            st.session_state.map_center_override = {
-                "coords": [chosen_centroid.y, chosen_centroid.x],
-                "zoom": max(region_zoom, 12),
-            }
+            focus_map_on(
+                key_prefix="econ_map_view",
+                lat=float(chosen_centroid.y),
+                lon=float(chosen_centroid.x),
+                min_zoom=max(float(region_zoom), 12.0),
+            )
         st.rerun()
 
 # --- DYNAMIC SPATIAL SPILLOVER HALO CALCULATION ---
@@ -388,22 +392,23 @@ show_high_risk = st.sidebar.checkbox("High-Risk / Caution Zones - Neon Red", val
 show_qct = st.sidebar.checkbox("Distressed Areas (HUD QCT) - Neon Blue", value=default_qct)
 show_oz = st.sidebar.checkbox("Opportunity Zones (OZ) - Neon White", value=default_oz)
 
-# --- MAP RENDERING ---
-map_center = (
-    st.session_state.map_center_override["coords"]
-    if st.session_state.map_center_override
-    else region_coords
-)
-map_zoom = (
-    st.session_state.map_center_override["zoom"]
-    if st.session_state.map_center_override
-    else region_zoom
+# --- MAP NAVIGATION & RENDERING ---
+map_lat, map_lon, map_zoom = render_map_navigation_controls(
+    key_prefix="econ_map_view",
+    default_lat=region_coords[0],
+    default_lon=region_coords[1],
+    default_zoom=float(region_zoom),
+    context_key=selected_region,
+    min_zoom=6.0,
+    max_zoom=16.0,
+    zoom_step=1.0,
+    label="Census Tract Map Navigation (Keyboard & Single-Pointer)",
 )
 
 highlighted_halos = set(all_spillover_geoids) if is_counterfactual_mode else set(spillover_geoids)
 
 try:
-    m = folium.Map(location=map_center, zoom_start=map_zoom, tiles="OpenStreetMap")
+    m = folium.Map(location=[map_lat, map_lon], zoom_start=int(round(map_zoom)), tiles="OpenStreetMap")
     colormap = None
 
     if not filtered_tracts.empty:
@@ -530,13 +535,17 @@ try:
 
     if map_output and map_output.get("last_clicked"):
         click_lat, click_lng = map_output["last_clicked"]["lat"], map_output["last_clicked"]["lng"]
-        containing_tract = gdf_mapped[gdf_mapped.contains(Point(click_lng, click_lat))]
-        if not containing_tract.empty:
-            clicked_geoid = str(containing_tract.iloc[0]["GEOID"])
-            if str(st.session_state.selected_geoid) != clicked_geoid:
-                st.session_state.selected_geoid = clicked_geoid
-                st.session_state.map_center_override = None
-                st.rerun()
+        click_sig = (round(float(click_lat), 6), round(float(click_lng), 6))
+        if click_sig != st.session_state.get("econ_map_last_click"):
+            st.session_state["econ_map_last_click"] = click_sig
+            containing_tract = gdf_mapped[gdf_mapped.contains(Point(click_lng, click_lat))]
+            if not containing_tract.empty:
+                clicked_geoid = str(containing_tract.iloc[0]["GEOID"])
+                st.session_state["econ_tract_source"] = "map"
+                st.session_state["econ_tract_selector"] = clicked_geoid
+                if str(st.session_state.selected_geoid) != clicked_geoid:
+                    st.session_state.selected_geoid = clicked_geoid
+                    st.rerun()
 except Exception as e:
     st.error(f"Map Rendering Error: {str(e)}")
 
@@ -545,6 +554,36 @@ except Exception as e:
 # ==========================================
 st.markdown("---")
 st.markdown(f"### 📍 Interactive Tract Inspector (Selected Tract: `{st.session_state.selected_geoid}`)")
+
+filtered_tract_options = []
+filtered_tract_labels = {}
+filtered_tract_centers = {}
+if not filtered_tracts.empty:
+    for _, t_row in filtered_tracts.sort_values("GEOID").iterrows():
+        geoid_str = str(t_row["GEOID"])
+        filtered_tract_options.append(geoid_str)
+        filtered_tract_labels[geoid_str] = (
+            f"Tract {geoid_str} — {t_row.get('Investment_Rating', '')}"
+        )
+        centroid_pt = t_row.geometry.centroid
+        filtered_tract_centers[geoid_str] = (float(centroid_pt.y), float(centroid_pt.x))
+
+if filtered_tract_options:
+    render_synced_selectbox(
+        label="⌨️ Census Tract Selector (Search Filtered Tracts)",
+        options=filtered_tract_options,
+        format_func=lambda g: filtered_tract_labels.get(g, f"Tract {g}"),
+        state_prefix="econ_tract",
+        selector_key="econ_tract_selector",
+        placeholder=f"Current: {st.session_state.selected_geoid} — Type a GEOID or rating to switch tracts...",
+        help_text="Keyboard-accessible alternative to clicking census tracts on the map. Selecting a tract highlights and centers it on the map.",
+        center_lookup=filtered_tract_centers,
+        map_key_prefix="econ_map_view",
+        focus_min_zoom=12.0,
+        external_state_key="selected_geoid",
+    )
+else:
+    st.info("No census tracts match the current filter. Adjust sidebar filters to populate the keyboard tract selector.")
 
 selected_row = gdf_mapped[gdf_mapped["GEOID"].astype(str) == str(st.session_state.selected_geoid)]
 
