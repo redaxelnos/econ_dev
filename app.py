@@ -219,10 +219,10 @@ else:
     default_high_opp, default_high_risk, default_qct, default_oz = True, True, True, True
 
 show_permits = st.sidebar.checkbox("Overlay Capital Investment Heatmap (WPRDC)", value=True) if selected_region == "Pittsburgh" else False
-show_high_opp = st.sidebar.checkbox("High Opportunity Hubs - Neon Yellow", value=default_high_opp)
-show_high_risk = st.sidebar.checkbox("High-Risk / Caution Zones - Neon Red", value=default_high_risk)
-show_qct = st.sidebar.checkbox("Distressed Areas (HUD QCT) - Neon Blue", value=default_qct)
-show_oz = st.sidebar.checkbox("Opportunity Zones (OZ) - Neon White", value=default_oz)
+show_high_opp = st.sidebar.checkbox("High Opportunity Hubs (Amber, short-dash border)", value=default_high_opp)
+show_high_risk = st.sidebar.checkbox("High-Risk / Caution Zones (Crimson, long-dash border)", value=default_high_risk)
+show_qct = st.sidebar.checkbox("Distressed Areas — HUD QCT (Teal, dot-dash border)", value=default_qct)
+show_oz = st.sidebar.checkbox("Opportunity Zones — Federal OZ (Indigo, solid border)", value=default_oz)
 
 # --- MAP RENDERING ---
 try:
@@ -233,7 +233,7 @@ try:
         global_p5, global_p95 = np.percentile(gdf_mapped[metric_col].dropna(), [5, 95])
         vmin, vmax = min(global_p5, gdf_mapped[metric_col].min()), max(global_p95, gdf_mapped[metric_col].max())
         if vmin == vmax: vmax += 1
-        colormap = cm.LinearColormap(colors=['#d73027', '#fee08b', '#1a9850'], vmin=vmin, vmax=vmax)
+        colormap = cm.LinearColormap(colors=['#B2182B', '#F7F7F7', '#2166AC'], vmin=vmin, vmax=vmax)
         colormap.caption = f'Net Growth: {base_metric} (Absolute Statewide Scale)'
 
         def style_job_base(feature):
@@ -242,10 +242,10 @@ try:
             has_mod = geoid in st.session_state.tract_modifications and len(st.session_state.tract_modifications[geoid]) > 0
             is_halo = geoid in spillover_geoids
             
-            if has_mod: return {'fillColor': '#00FF00', 'color': '#000000', 'weight': 3.5, 'fillOpacity': 0.85}
-            elif is_halo: return {'fillColor': '#00BFFF', 'color': '#00BFFF', 'weight': 2.5, 'dashArray': '5, 5', 'fillOpacity': 0.45}
-            elif is_selected: return {'fillColor': '#9400D3', 'color': '#000000', 'weight': 3.5, 'fillOpacity': 0.85}
-            else: return {'fillColor': colormap(feature['properties'][metric_col]) if feature['properties'][metric_col] is not None else 'transparent', 'color': '#333333', 'weight': 0.4, 'fillOpacity': 0.75}
+            if has_mod: return {'fillColor': '#005A32', 'color': '#111111', 'weight': 3.5, 'fillOpacity': 0.85}
+            elif is_halo: return {'fillColor': '#004C97', 'color': '#004C97', 'weight': 2.5, 'dashArray': '5, 5', 'fillOpacity': 0.35}
+            elif is_selected: return {'fillColor': '#9400D3', 'color': '#111111', 'weight': 3.5, 'fillOpacity': 0.85}
+            else: return {'fillColor': colormap(feature['properties'][metric_col]) if feature['properties'][metric_col] is not None else 'transparent', 'color': '#222222', 'weight': 0.8, 'fillOpacity': 0.80}
 
         # User-Friendly Layer Name 1
         folium.GeoJson(
@@ -270,10 +270,10 @@ try:
         HeatMap([[row.geometry.y, row.geometry.x, row['cost']] for idx, row in gdf_permits.iterrows()], name="Capital Investment Density (Recent Commercial Permits)", radius=15, blur=10).add_to(m)
         
     # User-Friendly Layer Names 4 - 7
-    if show_high_opp and not gdf_high_opp.empty: folium.GeoJson(gdf_high_opp, name="High Opportunity Hubs (Top 25% Wage Growth Areas)", style_function=lambda x: {'color': '#FFFF00', 'weight': 3.0, 'fillColor': '#FFFF00', 'fillOpacity': 0.3, 'dashArray': '2, 2'}).add_to(m)
-    if show_high_risk and not gdf_high_risk.empty: folium.GeoJson(gdf_high_risk, name="High-Risk / Caution Zones (Declining Distressed Areas)", style_function=lambda x: {'color': '#FF0055', 'weight': 3.5, 'fillColor': '#FF0055', 'fillOpacity': 0.3, 'dashArray': '5, 3'}).add_to(m)
-    if show_qct and not gdf_qct.empty: folium.GeoJson(gdf_qct, name="HUD Qualified Census Tracts (Federal Low-Income Zones)", style_function=lambda x: {'color': '#00FFFF', 'weight': 3.5, 'fillColor': '#00FFFF', 'fillOpacity': 0.25, 'dashArray': '4, 4'}).add_to(m)
-    if show_oz and not gdf_oz.empty: folium.GeoJson(gdf_oz, name="Federal Opportunity Zones (Tax Deferment Eligible)", style_function=lambda x: {'color': '#FFFFFF', 'weight': 3.5, 'fillColor': '#FFFFFF', 'fillOpacity': 0.25}).add_to(m)
+    if show_high_opp and not gdf_high_opp.empty: folium.GeoJson(gdf_high_opp, name="High Opportunity Hubs (Top 25% Wage Growth, short-dash border)", style_function=lambda x: {'color': '#7A4F00', 'weight': 3.0, 'fillColor': '#7A4F00', 'fillOpacity': 0.20, 'dashArray': '2, 3'}).add_to(m)
+    if show_high_risk and not gdf_high_risk.empty: folium.GeoJson(gdf_high_risk, name="High-Risk / Caution Zones (Declining Distressed, long-dash border)", style_function=lambda x: {'color': '#B0003A', 'weight': 3.5, 'fillColor': '#B0003A', 'fillOpacity': 0.20, 'dashArray': '8, 4'}).add_to(m)
+    if show_qct and not gdf_qct.empty: folium.GeoJson(gdf_qct, name="HUD Qualified Census Tracts (Low-Income Zones, dot-dash border)", style_function=lambda x: {'color': '#005F73', 'weight': 3.5, 'fillColor': '#005F73', 'fillOpacity': 0.20, 'dashArray': '8, 3, 2, 3'}).add_to(m)
+    if show_oz and not gdf_oz.empty: folium.GeoJson(gdf_oz, name="Federal Opportunity Zones (Tax Deferment Eligible, solid border)", style_function=lambda x: {'color': '#3D2C8D', 'weight': 3.5, 'fillColor': '#3D2C8D', 'fillOpacity': 0.20}).add_to(m)
 
     # Generate the Layer Control Checkbox FIRST...
     folium.LayerControl(collapsed=False).add_to(m)
