@@ -9,18 +9,30 @@ import branca.colormap as cm
 from shapely.geometry import Point
 from folium.plugins import HeatMap
 from streamlit_folium import st_folium
+from a11y_helpers import (
+    inject_a11y_styles,
+    mount_live_region,
+    render_heading,
+    render_semantic_list,
+)
 
 # Prevent OpenStreetMap from hanging the cloud server
 ox.settings.timeout = 20
 
 st.set_page_config(page_title="PA Economic Gap Analysis", layout="wide")
 st.title("Pennsylvania Economic & Infrastructure Gap Analysis")
+inject_a11y_styles()
+sim_live_region = mount_live_region("econ-sim-status", politeness="polite")
+kpi_live_region = mount_live_region("econ-kpi-status", politeness="polite")
+alert_live_region = mount_live_region("econ-alert-status", politeness="assertive")
 
 # --- SESSION STATE INITIALIZATION ---
 if "selected_geoid" not in st.session_state:
     st.session_state.selected_geoid = "42003010300" 
 if "tract_modifications" not in st.session_state:
     st.session_state.tract_modifications = {} 
+if "sim_status_message" not in st.session_state:
+    st.session_state.sim_status_message = ""
 
 REGIONS = {
     "Statewide View": {"coords": [40.9, -77.6], "zoom": 7, "query": None},
@@ -299,7 +311,7 @@ except Exception as e:
 # --- TRACT INSPECTOR & I-O DASHBOARD ---
 # ==========================================
 st.markdown("---")
-st.markdown(f"### 📍 Interactive Tract Inspector (Selected Tract: `{st.session_state.selected_geoid}`)")
+render_heading(f"📍 Interactive Tract Inspector (Selected Tract: {st.session_state.selected_geoid})", level=2, visual_level=3)
 
 selected_row = gdf_mapped[gdf_mapped['GEOID'].astype(str) == st.session_state.selected_geoid]
 
@@ -345,11 +357,11 @@ if not selected_row.empty:
     
     with col_info:
         st.markdown(f"- **Baseline Jobs:** `{int(base_j):,}`\n- **Job Growth (16-21):** `{jg:+d}` (:{trend_color}[{trend_word}])\n- **Est. Home Value:** `${int(base_val):,}`")
-        st.markdown(f"**🔍 Existing Infrastructure Context (OSM):**")
+        render_heading("🔍 Existing Infrastructure Context (OSM)", level=3, visual_level="compact")
         if detected_features:
-            for feat in detected_features: st.markdown(f"- ✅ Detected: `{feat}`")
+            render_semantic_list([f"✅ Detected: `{feat}`" for feat in detected_features])
         else:
-            st.markdown("- *No major commercial anchors detected via OpenStreetMap in this specific block.*")
+            render_semantic_list(["*No major commercial anchors detected via OpenStreetMap in this specific block.*"])
         st.success(f"**Highly Probable Fit (Based on OSM gaps):** {likely_anchor}")
         st.info(f"**Dream Catalyst Scenario:** {dream_anchor}")
 
@@ -376,14 +388,21 @@ if not selected_row.empty:
 
         if run_sim:
             st.session_state.tract_modifications[st.session_state.selected_geoid] = selected_adds
+            st.session_state.sim_status_message = (
+                f"Simulation loaded for tract {st.session_state.selected_geoid} "
+                f"with {len(selected_adds)} deployed anchor(s)."
+            )
             st.rerun()
         if clear_sim:
             st.session_state.tract_modifications[st.session_state.selected_geoid] = []
+            st.session_state.sim_status_message = (
+                f"Simulation cleared for tract {st.session_state.selected_geoid}."
+            )
             st.rerun()
 
     # --- I-O MATH ---
     st.markdown("---")
-    st.markdown("### 📊 Projected Input-Output (I-O) Impact")
+    render_heading("📊 Projected Input-Output (I-O) Impact", level=2, visual_level=3)
     
     io_matrix = {
         "Small / Community-Scale Hospital / Medical Center": {"capex": 15, "const": 45, "direct": 50, "indirect": 15, "induced": 20, "tax": 450000, "retail": 12, "housing": 0.025},
@@ -452,7 +471,7 @@ if not selected_row.empty:
                 tot_indirect += d["indirect"]; tot_induced += d["induced"]; tot_tax += d["tax"]
                 tot_retail += d["retail"]; tot_housing_pct += d["housing"]
 
-        st.markdown("#### 🎯 Deployment Feasibility Analysis")
+        render_heading("🎯 Deployment Feasibility Analysis", level=3, visual_level=4)
         if plausible_flags: st.success(f"**🟢 Plausible Fit:** {', '.join(plausible_flags)}")
         if stretch_flags: st.warning(f"**🟡 Stretch Goal:** {', '.join(stretch_flags)}")
         if dream_flags: st.error(f"**🟣 Dream Scenario:** {', '.join(dream_flags)}")
@@ -496,23 +515,45 @@ if not selected_row.empty:
         h2.metric("Halo Retail/Dining Lift", f"+{int(halo_retail)} service jobs")
         h3.metric("Halo Municipal Tax Lift", f"+${halo_tax:,.0f}")
         h4.metric("Secondary Housing Bump", f"+{tot_housing_pct*100*0.35:.1f}% avg lift")
+
+    if st.session_state.sim_status_message:
+        sim_live_region.announce(st.session_state.sim_status_message)
+    else:
+        sim_live_region.clear()
+
+    alert_live_region.clear()
+    kpi_live_region.announce(
+        f"Impact metrics updated for tract {st.session_state.selected_geoid}: "
+        f"${tot_capex:,}M capital investment, {int(primary_proj_jobs):,} total local jobs "
+        f"(+{int(primary_jobs_created)} net local lift), +{int(halo_total_jobs)} regional spillover jobs, "
+        f"${tot_tax:,.0f} host municipal tax lift."
+    )
         
     with t3:
         if current_mods:
             core_sectors = ", ".join(list(job_categories)[:6]) if job_categories else "Mixed Commercial Operations"
             c1, c2, c3 = st.columns(3)
             with c1:
-                st.markdown(f"#### Phase 1: Years 0 - {max_build_years} (Development)")
-                st.markdown(f"- **Primary Workforce:** Heavy Civil construction, Trades (Steel, Electrical, Carpentry), Architecture & Engineering.")
-                st.markdown(f"- **Construction Jobs:** {tot_const:,} (Temporary Peak)")
-                st.markdown(f"- **CapEx Deployed:** ${tot_capex}M")
+                render_heading(f"Phase 1: Years 0 - {max_build_years} (Development)", level=3, visual_level=4)
+                render_semantic_list([
+                    "**Primary Workforce:** Heavy Civil construction, Trades (Steel, Electrical, Carpentry), Architecture & Engineering.",
+                    f"**Construction Jobs:** {tot_const:,} (Temporary Peak)",
+                    f"**CapEx Deployed:** ${tot_capex}M",
+                ])
             with c2:
-                st.markdown(f"#### Phase 2: Years {max_build_years + 1} - {max_build_years + 3} (Ramp-Up)")
-                st.markdown(f"- **Emerging Sectors:** Initial facility hiring focusing on **{core_sectors}**.")
-                st.markdown(f"- **Direct Hiring:** {tot_direct:,} jobs")
-                st.markdown(f"- **Tax Base:** 50% realization (${tot_tax * 0.5:,.0f})")
+                render_heading(f"Phase 2: Years {max_build_years + 1} - {max_build_years + 3} (Ramp-Up)", level=3, visual_level=4)
+                render_semantic_list([
+                    f"**Emerging Sectors:** Initial facility hiring focusing on **{core_sectors}**.",
+                    f"**Direct Hiring:** {tot_direct:,} jobs",
+                    f"**Tax Base:** 50% realization (${tot_tax * 0.5:,.0f})",
+                ])
             with c3:
-                st.markdown(f"#### Phase 3: Years {max_build_years + 4}+ (Maturation)")
-                st.markdown(f"- **Dominant Sectors:** Stabilized **{core_sectors}**, supplemented by local services.")
-                st.markdown(f"- **Full Stabilization:** {int(primary_jobs_created + halo_total_jobs):,} total jobs.")
-                st.markdown(f"- **Full Tax Yield:** ${tot_tax + halo_tax:,.0f} annually.")
+                render_heading(f"Phase 3: Years {max_build_years + 4}+ (Maturation)", level=3, visual_level=4)
+                render_semantic_list([
+                    f"**Dominant Sectors:** Stabilized **{core_sectors}**, supplemented by local services.",
+                    f"**Full Stabilization:** {int(primary_jobs_created + halo_total_jobs):,} total jobs.",
+                    f"**Full Tax Yield:** ${tot_tax + halo_tax:,.0f} annually.",
+                ])
+else:
+    alert_live_region.announce(f"No data found for selected tract {st.session_state.selected_geoid}.")
+    kpi_live_region.clear()
