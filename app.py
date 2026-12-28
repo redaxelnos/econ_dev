@@ -1474,6 +1474,7 @@ from a11y_controls import (
     render_map_navigation_controls,
     render_synced_selectbox,
 )
+from lodes_aggregation import aggregate_wac_chunks, build_xwalk_map
 
 # Prevent OpenStreetMap from hanging the cloud server
 ox.settings.timeout = 20
@@ -1675,41 +1676,19 @@ def get_tab1_home_value_label(is_verified: bool, acs_year: str) -> str:
 @st.cache_data(ttl=86400)
 def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger_tract_url: str):
     xwalk = pd.read_csv(xwalk_url, usecols=["tabblk2020", "trct"], dtype=str)
-
-    tract_end, tract_start = pd.DataFrame(), pd.DataFrame()
-    for chunk in pd.read_csv(end_wac_url, usecols=["w_geocode", "C000", "CE03"], dtype={"w_geocode": str}, chunksize=50000):
-        tract_end = (
-            pd.concat(
-                [
-                    tract_end,
-                    chunk.merge(xwalk, left_on="w_geocode", right_on="tabblk2020")
-                    .groupby("trct")[["C000", "CE03"]]
-                    .sum()
-                    .reset_index(),
-                ]
-            )
-            .groupby("trct")
-            .sum()
-            .reset_index()
-        )
-
-    for chunk in pd.read_csv(start_wac_url, usecols=["w_geocode", "C000", "CE03"], dtype={"w_geocode": str}, chunksize=50000):
-        tract_start = (
-            pd.concat(
-                [
-                    tract_start,
-                    chunk.merge(xwalk, left_on="w_geocode", right_on="tabblk2020")
-                    .groupby("trct")[["C000", "CE03"]]
-                    .sum()
-                    .reset_index(),
-                ]
-            )
-            .groupby("trct")
-            .sum()
-            .reset_index()
-        )
-
+    xwalk_map = build_xwalk_map(xwalk)
     del xwalk
+
+    tract_end = aggregate_wac_chunks(
+        pd.read_csv(end_wac_url, usecols=["w_geocode", "C000", "CE03"], dtype={"w_geocode": str}, chunksize=50000),
+        xwalk_map,
+    )
+    tract_start = aggregate_wac_chunks(
+        pd.read_csv(start_wac_url, usecols=["w_geocode", "C000", "CE03"], dtype={"w_geocode": str}, chunksize=50000),
+        xwalk_map,
+    )
+
+    del xwalk_map
     df_jobs = pd.merge(tract_end, tract_start, on="trct", suffixes=("_end", "_start"), how="outer").fillna(0)
     df_jobs["baseline_jobs"] = df_jobs["C000_end"]
     df_jobs["job_growth"] = df_jobs["C000_end"] - df_jobs["C000_start"]
