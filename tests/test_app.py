@@ -293,6 +293,8 @@ def test_requirements_txt_excludes_unused_scikit_learn():
     req_text = req_path.read_text(encoding="utf-8").lower()
     assert "scikit-learn" not in req_text
     assert "sklearn" not in req_text
+
+
 def test_regions_have_county_fips_and_resolve_within_county():
     from shapely.geometry import Polygon
 
