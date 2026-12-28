@@ -234,7 +234,8 @@ try:
         vmin, vmax = min(global_p5, gdf_mapped[metric_col].min()), max(global_p95, gdf_mapped[metric_col].max())
         if vmin == vmax: vmax += 1
         colormap = cm.LinearColormap(colors=['#d73027', '#fee08b', '#1a9850'], vmin=vmin, vmax=vmax)
-        colormap.caption = f'Net Growth: {base_metric} (Absolute Statewide Scale)'
+        short_metric = "Total Job Growth" if metric_col == 'job_growth' else "High-Wage Job Growth"
+        colormap.caption = f'{short_metric} (Statewide)'
 
         def style_job_base(feature):
             geoid = str(feature['properties'].get('GEOID'))
@@ -250,13 +251,13 @@ try:
         # User-Friendly Layer Name 1
         folium.GeoJson(
             filtered_tracts, 
-            name='Job Creation Heatmap (Census LEHD Net Job Growth)', 
+            name='Job Growth Heatmap', 
             style_function=style_job_base, 
             tooltip=folium.features.GeoJsonTooltip(fields=['GEOID', 'job_growth', 'high_wage_growth', 'baseline_home_value', 'Investment_Rating'], aliases=['Tract:', 'Total Growth:', 'High-Wage Growth:', 'Est. Home Value:', 'Rating:'], style="background-color: white; color: #333333; font-family: arial; font-size: 12px; padding: 10px;")
         ).add_to(m)
 
     # User-Friendly Layer Name 2
-    sim_group = folium.FeatureGroup(name="Simulated Interventions (Your Deployed Anchors)")
+    sim_group = folium.FeatureGroup(name="Simulated Interventions")
     for geoid, mods in st.session_state.tract_modifications.items():
         if mods:
             tract_geom = gdf_mapped[gdf_mapped['GEOID'].astype(str) == geoid]
@@ -267,22 +268,37 @@ try:
 
     # User-Friendly Layer Name 3
     if show_permits and not gdf_permits.empty: 
-        HeatMap([[row.geometry.y, row.geometry.x, row['cost']] for idx, row in gdf_permits.iterrows()], name="Capital Investment Density (Recent Commercial Permits)", radius=15, blur=10).add_to(m)
+        HeatMap([[row.geometry.y, row.geometry.x, row['cost']] for idx, row in gdf_permits.iterrows()], name="Capital Investment (WPRDC)", radius=15, blur=10).add_to(m)
         
     # User-Friendly Layer Names 4 - 7
-    if show_high_opp and not gdf_high_opp.empty: folium.GeoJson(gdf_high_opp, name="High Opportunity Hubs (Top 25% Wage Growth Areas)", style_function=lambda x: {'color': '#FFFF00', 'weight': 3.0, 'fillColor': '#FFFF00', 'fillOpacity': 0.3, 'dashArray': '2, 2'}).add_to(m)
-    if show_high_risk and not gdf_high_risk.empty: folium.GeoJson(gdf_high_risk, name="High-Risk / Caution Zones (Declining Distressed Areas)", style_function=lambda x: {'color': '#FF0055', 'weight': 3.5, 'fillColor': '#FF0055', 'fillOpacity': 0.3, 'dashArray': '5, 3'}).add_to(m)
-    if show_qct and not gdf_qct.empty: folium.GeoJson(gdf_qct, name="HUD Qualified Census Tracts (Federal Low-Income Zones)", style_function=lambda x: {'color': '#00FFFF', 'weight': 3.5, 'fillColor': '#00FFFF', 'fillOpacity': 0.25, 'dashArray': '4, 4'}).add_to(m)
-    if show_oz and not gdf_oz.empty: folium.GeoJson(gdf_oz, name="Federal Opportunity Zones (Tax Deferment Eligible)", style_function=lambda x: {'color': '#FFFFFF', 'weight': 3.5, 'fillColor': '#FFFFFF', 'fillOpacity': 0.25}).add_to(m)
+    if show_high_opp and not gdf_high_opp.empty: folium.GeoJson(gdf_high_opp, name="High Opportunity Hubs", style_function=lambda x: {'color': '#FFFF00', 'weight': 3.0, 'fillColor': '#FFFF00', 'fillOpacity': 0.3, 'dashArray': '2, 2'}).add_to(m)
+    if show_high_risk and not gdf_high_risk.empty: folium.GeoJson(gdf_high_risk, name="High-Risk / Caution Zones", style_function=lambda x: {'color': '#FF0055', 'weight': 3.5, 'fillColor': '#FF0055', 'fillOpacity': 0.3, 'dashArray': '5, 3'}).add_to(m)
+    if show_qct and not gdf_qct.empty: folium.GeoJson(gdf_qct, name="Distressed Areas (HUD QCT)", style_function=lambda x: {'color': '#00FFFF', 'weight': 3.5, 'fillColor': '#00FFFF', 'fillOpacity': 0.25, 'dashArray': '4, 4'}).add_to(m)
+    if show_oz and not gdf_oz.empty: folium.GeoJson(gdf_oz, name="Opportunity Zones (OZ)", style_function=lambda x: {'color': '#FFFFFF', 'weight': 3.5, 'fillColor': '#FFFFFF', 'fillOpacity': 0.25}).add_to(m)
 
-    # Generate the Layer Control Checkbox FIRST...
-    folium.LayerControl(collapsed=False).add_to(m)
-    
-    # ...And inject the Colormap Legend LAST so it doesn't show up as 'macro_element_div_4'
-    if colormap:
-        colormap.add_to(m)
+    # Keep layer control collapsed by default so it does not obscure the map at 320px width
+    folium.LayerControl(collapsed=True).add_to(m)
 
     map_output = st_folium(m, use_container_width=True, returned_objects=['last_clicked'], height=500)
+
+    if colormap:
+        vmid = (colormap.vmin + colormap.vmax) / 2
+        with st.expander(f"Map Legend: {colormap.caption}", expanded=False):
+            st.markdown(
+                f"""
+                <div style="width: 100%; max-width: 100%; box-sizing: border-box;">
+                    <div style="font-size: 0.875rem; font-weight: 600; margin-bottom: 6px;">{colormap.caption}</div>
+                    <div role="img" aria-label="{colormap.caption}: {int(round(colormap.vmin)):,} to {int(round(colormap.vmax)):,}"
+                         style="width: 100%; max-width: 100%; height: 14px; border-radius: 4px; border: 1px solid rgba(0, 0, 0, 0.2); background: linear-gradient(to right, #d73027, #fee08b, #1a9850);"></div>
+                    <div style="display: flex; justify-content: space-between; font-size: 0.75rem; margin-top: 4px; width: 100%; max-width: 100%;">
+                        <span>{int(round(colormap.vmin)):,}</span>
+                        <span>{int(round(vmid)):,}</span>
+                        <span>{int(round(colormap.vmax)):,}</span>
+                    </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
 
     if map_output and map_output.get('last_clicked'):
         click_lat, click_lng = map_output['last_clicked']['lat'], map_output['last_clicked']['lng']
