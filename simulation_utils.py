@@ -1,6 +1,6 @@
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, MutableMapping, Optional, Tuple
 
 import geopandas as gpd
 import numpy as np
@@ -806,6 +806,8 @@ def build_scenario_export_records(
     selected_geoid: str,
     selected_region: str,
     scope: str = "active",
+    precomputed_halos: Optional[Dict[str, Dict[str, Any]]] = None,
+    precomputed_projections: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Build exportable scenario records for either the active tract or all simulated tracts."""
     if scope == "all":
@@ -817,15 +819,30 @@ def build_scenario_export_records(
     else:
         target_geoids = [str(selected_geoid)]
 
+    geoid_col = None
     records: List[Dict[str, Any]] = []
     for geoid in target_geoids:
-        row_df = gdf_mapped[gdf_mapped["GEOID"].astype(str) == geoid]
-        if row_df.empty:
-            continue
-        row_data = row_df.iloc[0]
-        anchors = tract_modifications.get(geoid, [])
-        halo_info = compute_spillover_halo(gdf_mapped, geoid, anchors)
-        proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
+        proj = (
+            precomputed_projections.get(geoid)
+            if precomputed_projections is not None
+            else None
+        )
+        if proj is None:
+            if geoid_col is None:
+                geoid_col = gdf_mapped["GEOID"].astype(str)
+            row_df = gdf_mapped[geoid_col == geoid]
+            if row_df.empty:
+                continue
+            row_data = row_df.iloc[0]
+            anchors = tract_modifications.get(geoid, [])
+            halo_info = (
+                precomputed_halos.get(geoid)
+                if precomputed_halos is not None
+                else None
+            )
+            if halo_info is None:
+                halo_info = compute_spillover_halo(gdf_mapped, geoid, anchors)
+            proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
         records.append(
             {
                 "geoid": proj["geoid"],
@@ -909,3 +926,66 @@ def export_scenario_json(
         "tracts": records,
     }
     return json.dumps(payload, indent=2)
+
+
+def _normalize_modifications_key(
+    tract_modifications: Optional[Dict[str, Iterable[str]]],
+) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
+    """Return a canonical hashable representation of tract modifications."""
+    if not isinstance(tract_modifications, dict):
+        return ()
+    items: List[Tuple[str, Tuple[str, ...]]] = []
+    for geoid in sorted(tract_modifications.keys(), key=str):
+        anchors = tract_modifications[geoid]
+        if not anchors:
+            continue
+        cleaned = tuple(str(a) for a in anchors if str(a).strip())
+        if cleaned:
+            items.append((str(geoid), cleaned))
+    return tuple(items)
+
+
+def get_memoized_scenario_exports(
+    session_state: MutableMapping[str, Any],
+    gdf_mapped: gpd.GeoDataFrame,
+    tract_modifications: Dict[str, List[str]],
+    selected_geoid: str,
+    selected_region: str,
+    scope: str = "active",
+    precomputed_halos: Optional[Dict[str, Dict[str, Any]]] = None,
+    precomputed_projections: Optional[Dict[str, Dict[str, Any]]] = None,
+    cache_state_key: str = "_scenario_export_payload_cache",
+) -> Tuple[List[Dict[str, Any]], str, str]:
+    """Return memoized ``(records, csv_payload, json_payload)`` keyed by export inputs."""
+    cache_key = (
+        str(scope),
+        str(selected_region),
+        str(selected_geoid),
+        _normalize_modifications_key(tract_modifications),
+    )
+    cached = session_state.get(cache_state_key)
+    if isinstance(cached, dict) and cached.get("key") == cache_key:
+        return cached["records"], cached["csv_payload"], cached["json_payload"]
+
+    records = build_scenario_export_records(
+        gdf_mapped=gdf_mapped,
+        tract_modifications=tract_modifications,
+        selected_geoid=selected_geoid,
+        selected_region=selected_region,
+        scope=scope,
+        precomputed_halos=precomputed_halos,
+        precomputed_projections=precomputed_projections,
+    )
+    csv_payload = export_scenario_csv(records)
+    json_payload = export_scenario_json(
+        records,
+        selected_region=selected_region,
+        scope=scope,
+    )
+    session_state[cache_state_key] = {
+        "key": cache_key,
+        "records": records,
+        "csv_payload": csv_payload,
+        "json_payload": json_payload,
+    }
+    return records, csv_payload, json_payload
