@@ -1,7 +1,7 @@
 import json
+import logging
 from pathlib import Path
 
-import logging
 import streamlit as st
 import pandas as pd
 import geopandas as gpd
@@ -25,6 +25,8 @@ from a11y_helpers import (
     render_viz_summary,
 )
 from simulation_utils import IO_MATRIX
+
+logger = logging.getLogger(__name__)
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 MANIFEST_PATH = DATA_DIR / "data_manifest.json"
@@ -199,150 +201,6 @@ def compute_io_impact(
             dream_flags.append(anchor_name)
         elif ("Regional" in anchor_name or "BRT" in anchor_name) and base_j < 500:
             stretch_flags.append(anchor_name)
-    if show_high_opp and not gdf_high_opp.empty:
-        folium.GeoJson(
-            gdf_high_opp,
-            name="High Opportunity Hubs (Top 25% Wage Growth Areas)",
-            style_function=lambda x: {
-                "color": "#FFFF00",
-                "weight": 3.0,
-                "fillColor": "#FFFF00",
-                "fillOpacity": 0.3,
-                "dashArray": "2, 2",
-            },
-        ).add_to(m)
-    if show_high_risk and not gdf_high_risk.empty:
-        folium.GeoJson(
-            gdf_high_risk,
-            name="High-Risk / Caution Zones (Declining Distressed Areas)",
-            style_function=lambda x: {
-                "color": "#FF0055",
-                "weight": 3.5,
-                "fillColor": "#FF0055",
-                "fillOpacity": 0.3,
-                "dashArray": "5, 3",
-            },
-        ).add_to(m)
-    if show_qct and not gdf_qct.empty:
-        folium.GeoJson(
-            gdf_qct,
-            name="HUD Qualified Census Tracts (Federal Low-Income Zones)",
-            style_function=lambda x: {
-                "color": "#00FFFF",
-                "weight": 3.5,
-                "fillColor": "#00FFFF",
-                "fillOpacity": 0.25,
-                "dashArray": "4, 4",
-            },
-        ).add_to(m)
-    if show_oz and not gdf_oz.empty:
-        folium.GeoJson(
-            gdf_oz,
-            name="Federal Opportunity Zones (Tax Deferment Eligible)",
-            style_function=lambda x: {
-                "color": "#FFFFFF",
-                "weight": 3.5,
-                "fillColor": "#FFFFFF",
-                "fillOpacity": 0.25,
-            },
-        ).add_to(m)
-
-    folium.LayerControl(collapsed=False).add_to(m)
-    if colormap:
-        colormap.add_to(m)
-
-    map_output = st_folium(m, width=None, returned_objects=["last_clicked"], height=500)
-
-    if map_output and map_output.get("last_clicked"):
-        click_lat, click_lng = map_output["last_clicked"]["lat"], map_output["last_clicked"]["lng"]
-        click_sig = (round(float(click_lat), 6), round(float(click_lng), 6))
-        if click_sig != st.session_state.get("econ_map_last_click"):
-            st.session_state["econ_map_last_click"] = click_sig
-            containing_tract = gdf_mapped[gdf_mapped.contains(Point(click_lng, click_lat))]
-            if not containing_tract.empty:
-                clicked_geoid = str(containing_tract.iloc[0]["GEOID"])
-                st.session_state["econ_tract_source"] = "map"
-                st.session_state["econ_tract_selector"] = clicked_geoid
-                if str(st.session_state.selected_geoid) != clicked_geoid:
-                    st.session_state.selected_geoid = clicked_geoid
-                    st.rerun()
-except Exception as e:
-    st.error(f"Map Rendering Error: {str(e)}")
-
-# ==========================================
-# --- TRACT INSPECTOR & I-O DASHBOARD ---
-# ==========================================
-st.markdown("---")
-st.markdown(f"### 📍 Interactive Tract Inspector (Selected Tract: `{st.session_state.selected_geoid}`)")
-
-filtered_tract_options = []
-filtered_tract_labels = {}
-filtered_tract_centers = {}
-if not filtered_tracts.empty:
-    for _, t_row in filtered_tracts.sort_values("GEOID").iterrows():
-        geoid_str = str(t_row["GEOID"])
-        filtered_tract_options.append(geoid_str)
-        filtered_tract_labels[geoid_str] = (
-            f"Tract {geoid_str} — {t_row.get('Investment_Rating', '')}"
-        )
-        centroid_pt = t_row.geometry.centroid
-        filtered_tract_centers[geoid_str] = (float(centroid_pt.y), float(centroid_pt.x))
-
-if filtered_tract_options:
-    render_synced_selectbox(
-        label="⌨️ Census Tract Selector (Search Filtered Tracts)",
-        options=filtered_tract_options,
-        format_func=lambda g: filtered_tract_labels.get(g, f"Tract {g}"),
-        state_prefix="econ_tract",
-        selector_key="econ_tract_selector",
-        placeholder=f"Current: {st.session_state.selected_geoid} — Type a GEOID or rating to switch tracts...",
-        help_text="Keyboard-accessible alternative to clicking census tracts on the map. Selecting a tract highlights and centers it on the map.",
-        center_lookup=filtered_tract_centers,
-        map_key_prefix="econ_map_view",
-        focus_min_zoom=12.0,
-        external_state_key="selected_geoid",
-    )
-else:
-    st.info("No census tracts match the current filter. Adjust sidebar filters to populate the keyboard tract selector.")
-
-selected_row = gdf_mapped[gdf_mapped["GEOID"].astype(str) == str(st.session_state.selected_geoid)]
-
-if not selected_row.empty:
-    row_data = selected_row.iloc[0]
-    base_j, base_val = row_data["C000_21"], row_data["baseline_home_value"]
-
-    detected_features = []
-    if osm_available and not gdf_infra.empty:
-        active_geom = selected_row.geometry.iloc[0]
-        local_infra = gdf_infra[gdf_infra.intersects(active_geom)]
-        for _, row in local_infra.iterrows():
-            val = row.get("amenity") or row.get("healthcare") or row.get("shop")
-            if pd.notna(val):
-                detected_features.append(str(val).replace("_", " ").title())
-    detected_features = sorted(set(detected_features))
-
-    jg = int(row_data["job_growth"])
-    if jg <= -50:
-        trend_word, trend_color = "Severe Historical Decline", "red"
-    elif jg < 0:
-        trend_word, trend_color = "Contracting Job Market", "orange"
-    elif jg == 0:
-        trend_word, trend_color = "Stagnant Market", "gray"
-    elif jg < 50:
-        trend_word, trend_color = "Moderate Growth", "green"
-    else:
-        trend_word, trend_color = "Rapid Economic Expansion", "green"
-
-    has_med = any(x in detected_features for x in ["Hospital", "Clinic", "Dentist", "Doctors", "Pharmacy"])
-    has_food = any(x in detected_features for x in ["Supermarket", "Convenience", "Mall"])
-    has_edu = any(x in detected_features for x in ["University", "College"])
-    has_fin = any(x in detected_features for x in ["Bank"])
-
-    if base_j > 3000:
-        if has_med and not has_edu:
-            likely_anchor, dream_anchor = "Medium / Regional-Scale College / University", "Large / Enterprise Mega-Scale Tech Campus"
-        elif has_edu and not has_med:
-            likely_anchor, dream_anchor = "Medium / Regional Hospital", "Large / Enterprise Mega-Scale Advanced Manufacturing"
         else:
             plausible_flags.append(anchor_name)
 
@@ -421,647 +279,12 @@ if not selected_row.empty:
         tot_capex = float(override_dict["capex"])
     else:
         tot_capex = float(base_capex)
-        if has_food:
-            likely_anchor, dream_anchor = "Small / Community EV Charging Hub", "Medium / Regional-Scale Advanced Manufacturing"
-        else:
-            likely_anchor, dream_anchor = "Small / Community-Scale Childcare", "Small / Community-Scale Bank"
-
-    col_info, col_controls = st.columns([1, 1.2])
-
-    with col_info:
-        st.markdown(
-            f"- **Baseline Jobs:** `{int(base_j):,}`\n"
-            f"- **Job Growth (16-21):** `{jg:+d}` (:{trend_color}[{trend_word}])\n"
-            f"- **Est. Home Value:** `${int(base_val):,}`"
-        )
-        st.markdown("**🔍 Existing Infrastructure Context (OSM):**")
-        if not osm_available:
-            st.warning(
-                "OpenStreetMap data is currently unavailable for this tract. "
-                "Existing commercial anchors could not be verified."
-            )
-            st.info(
-                "Gap-based anchor recommendations are paused while OpenStreetMap data is unavailable."
-            )
-        else:
-            if detected_features:
-                for feat in detected_features:
-                    st.markdown(f"- ✅ Detected: `{feat}`")
-            else:
-                st.markdown("- *No major commercial anchors detected via OpenStreetMap in this specific block.*")
-            st.success(f"**Highly Probable Fit (Based on OSM gaps):** {likely_anchor}")
-            st.info(f"**Dream Catalyst Scenario:** {dream_anchor}")
-
-    with col_controls:
-        current_mods = st.session_state.tract_modifications.get(primary_geoid, [])
-        with st.form(key=f"sim_form_{primary_geoid}"):
-            selected_adds = st.multiselect(
-                "Select Anchors to Deploy:", options=FEATURE_OPTIONS, default=current_mods
-            )
-            c1, c2 = st.columns([1, 1])
-            run_sim = c1.form_submit_button("🚀 Load Simulation")
-            clear_sim = c2.form_submit_button("🗑️ Clear Tract")
-
-        if run_sim:
-            st.session_state.tract_modifications[primary_geoid] = selected_adds
-            st.rerun()
-        if clear_sim:
-            st.session_state.tract_modifications[primary_geoid] = []
-            st.rerun()
-
-    # --- I-O MATH ---
-    st.markdown("---")
-    st.markdown("### 📊 Projected Input-Output (I-O) Impact")
-
-    projection = compute_tract_io_projection(primary_geoid, row_data, current_mods, active_halo)
-
-    if current_mods:
-        st.markdown("#### 🎯 Deployment Feasibility Analysis")
-        if projection["plausible_flags"]:
-            st.success(f"**🟢 Plausible Fit:** {', '.join(projection['plausible_flags'])}")
-        if projection["stretch_flags"]:
-            st.warning(f"**🟡 Stretch Goal:** {', '.join(projection['stretch_flags'])}")
-        if projection["dream_flags"]:
-            st.error(f"**🟣 Dream Scenario:** {', '.join(projection['dream_flags'])}")
-
-    if projection["synergy_active"]:
-        st.success("🚆 **Transit-Oriented Development (TOD) Synergy Activated!** Labor pool expands by 25%.")
-
-    tot_capex = projection["tot_capex"]
-    tot_const = projection["tot_const"]
-    tot_direct = projection["tot_direct"]
-    tot_tax = projection["tot_tax"]
-    tot_housing_pct = projection["tot_housing_pct"]
-    primary_jobs_created = projection["primary_jobs_created"]
-    primary_proj_jobs = projection["primary_proj_jobs"]
-    primary_proj_val = projection["primary_proj_val"]
-    halo_retail = projection["halo_retail"]
-    halo_total_jobs = projection["halo_total_jobs"]
-    halo_tax = projection["halo_tax"]
-    max_build_years = projection["max_build_years"]
-    job_categories = projection["job_categories"]
-
-    t1, t2, t3 = st.tabs(["📍 Local Host Impact", "🌊 Regional Halo Impact", "⏳ Temporal Impact Horizon"])
-
-    with t1:
-        d1, d2, d3, d4 = st.columns(4)
-        d1.metric("Est. Capital Investment", f"${tot_capex:,}M")
-        d2.metric("Total Local Jobs", f"{int(primary_proj_jobs):,}", delta=f"+{int(primary_jobs_created)} net local lift")
-        d3.metric("Host Municipal Tax Lift", f"${tot_tax:,.0f}")
-        d4.metric(
-            "Est. Host Median Home Value",
-            f"${int(primary_proj_val):,}",
-            delta=f"${int(primary_proj_val - base_val):+,} ({tot_housing_pct * 100:+.1f}%)",
-        )
-        if current_mods:
-            st.markdown("#### I-O Job Creation Breakdown (Direct, Indirect, Induced, Retail & Halo)")
-            st.bar_chart(build_io_breakdown_df(projection))
-
-    with t2:
-        if current_mods:
-            st.info(
-                f"The model detected a **{zone_type}** topology, dynamically adjusting the trade area "
-                f"radius to **{halo_radius_miles} miles** ({len(spillover_geoids)} intersecting neighbor tracts)."
-            )
-        h1, h2, h3, h4 = st.columns(4)
-        h1.metric("Spillover Job Creation", f"+{int(halo_total_jobs)} jobs")
-        h2.metric("Halo Retail/Dining Lift", f"+{int(halo_retail)} service jobs")
-        h3.metric("Halo Municipal Tax Lift", f"+${halo_tax:,.0f}")
-        h4.metric("Secondary Housing Bump", f"+{tot_housing_pct * 100 * 0.35:.1f}% avg lift")
-        if current_mods:
-            st.markdown("#### Regional Halo Spillover Breakdown")
-            st.bar_chart(build_halo_breakdown_df(projection))
-
-    with t3:
-        if current_mods:
-            core_sectors = ", ".join(job_categories[:6]) if job_categories else "Mixed Commercial Operations"
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                st.markdown(f"#### Phase 1: Years 0 - {max_build_years} (Development)")
-                st.markdown(
-                    "- **Primary Workforce:** Heavy Civil construction, Trades (Steel, Electrical, Carpentry), Architecture & Engineering."
-                )
-                st.markdown(f"- **Construction Jobs:** {tot_const:,} (Temporary Peak)")
-                st.markdown(f"- **CapEx Deployed:** ${tot_capex}M")
-            with c2:
-                st.markdown(f"#### Phase 2: Years {max_build_years + 1} - {max_build_years + 3} (Ramp-Up)")
-                st.markdown(f"- **Emerging Sectors:** Initial facility hiring focusing on **{core_sectors}**.")
-                st.markdown(f"- **Direct Hiring:** {tot_direct:,} jobs")
-                st.markdown(f"- **Tax Base:** 50% realization (${tot_tax * 0.5:,.0f})")
-            with c3:
-                st.markdown(f"#### Phase 3: Years {max_build_years + 4}+ (Maturation)")
-                st.markdown(f"- **Dominant Sectors:** Stabilized **{core_sectors}**, supplemented by local services.")
-                st.markdown(f"- **Full Stabilization:** {int(primary_jobs_created + halo_total_jobs):,} total jobs.")
-                st.markdown(f"- **Full Tax Yield:** ${tot_tax + halo_tax:,.0f} annually.")
-
-            st.markdown("#### Multi-Year Phased Workforce Trajectory")
-            st.area_chart(build_phase_timeline_df(projection))
-        else:
-            st.info(
-                "No anchors have been deployed for this tract yet. "
-                "Pick one or more anchors in the **Tract Inspector** above and click **🚀 Load Simulation** "
-                "to view the multi-year development, ramp-up, and maturation timeline."
-            )
-
-    # --- SCENARIO EXPORTS ---
-    st.markdown("---")
-    st.markdown("### 📤 Export Simulation Scenario")
-    sim_count = len(all_simulated_geoids)
-    export_scope_label = st.radio(
-        "Export Scope",
-        [
-            f"Active Tract ({primary_geoid})",
-            f"All Simulated Tracts ({sim_count} tract{'s' if sim_count != 1 else ''})",
-        ],
-        horizontal=True,
-    )
-    export_scope = "all" if export_scope_label.startswith("All Simulated") else "active"
-    export_records = build_scenario_export_records(
-        gdf_mapped=gdf_mapped,
-        tract_modifications=st.session_state.tract_modifications,
-        selected_geoid=primary_geoid,
-        selected_region=selected_region,
-        scope=export_scope,
-    )
-    csv_payload = export_scenario_csv(export_records)
-    json_payload = export_scenario_json(export_records, selected_region=selected_region, scope=export_scope)
-    file_suffix = f"tract_{primary_geoid}" if export_scope == "active" else f"multi_tract_{len(export_records)}"
-
-    exp_col1, exp_col2 = st.columns(2)
-    with exp_col1:
-        st.download_button(
-            label="📥 Download Scenario CSV",
-            data=csv_payload,
-            file_name=f"pa_economic_scenario_{file_suffix}.csv",
-            mime="text/csv",
-            width="stretch",
-        )
-    with exp_col2:
-        st.download_button(
-            label="📥 Download Scenario JSON",
-            data=json_payload,
-            file_name=f"pa_economic_scenario_{file_suffix}.json",
-            mime="application/json",
-            width="stretch",
-        )
-import streamlit as st
-import pandas as pd
-import geopandas as gpd
-import osmnx as ox
-import folium
-import requests
-import numpy as np
-import branca.colormap as cm
-from shapely.geometry import Point
-from folium.plugins import HeatMap
-from streamlit_folium import st_folium
-from a11y_helpers import (
-    decorative_icon,
-    inject_a11y_styles,
-    render_accessible_table,
-    render_heading,
-    render_viz_summary,
-)
-
-# Prevent OpenStreetMap from hanging the cloud server
-ox.settings.timeout = 20
-
-st.set_page_config(page_title="PA Economic Gap Analysis", layout="wide")
-inject_a11y_styles(theme="light")
-st.title("Pennsylvania Economic & Infrastructure Gap Analysis")
 
     capex_ratio = (tot_capex / base_capex) if base_capex > 0 else 0.0
     tot_const = int(round(base_const * capex_ratio))
 
     if override_dict.get("direct") is not None:
         tot_direct_pre = float(override_dict["direct"])
-REGIONS = {
-    "Statewide View": {"coords": [40.9, -77.6], "zoom": 7, "query": None},
-    "Pittsburgh": {"coords": [40.4406, -79.9959], "zoom": 12, "query": "Allegheny County, Pennsylvania, USA"},
-    "Philadelphia": {"coords": [39.9526, -75.1652], "zoom": 12, "query": "Philadelphia County, Pennsylvania, USA"},
-    "Harrisburg": {"coords": [40.2732, -76.8867], "zoom": 13, "query": "Dauphin County, Pennsylvania, USA"},
-    "Allentown": {"coords": [40.6023, -75.4714], "zoom": 13, "query": "Lehigh County, Pennsylvania, USA"},
-    "Erie": {"coords": [42.1292, -80.0851], "zoom": 13, "query": "Erie County, Pennsylvania, USA"},
-    "Scranton": {"coords": [41.4090, -75.6624], "zoom": 13, "query": "Lackawanna County, Pennsylvania, USA"},
-    "Lancaster": {"coords": [40.0379, -76.3055], "zoom": 13, "query": "Lancaster County, Pennsylvania, USA"}
-}
-
-selected_region = st.sidebar.selectbox("Select Target Analysis Region", list(REGIONS.keys()))
-region_coords = REGIONS[selected_region]["coords"]
-region_zoom = REGIONS[selected_region]["zoom"]
-region_query = REGIONS[selected_region]["query"]
-
-# 1. Federal Data (Chunked Memory Optimization)
-@st.cache_data
-def load_census_data():
-    base_url = "https://lehd.ces.census.gov/data/lodes/LODES8/pa"
-    xwalk = pd.read_csv(f"{base_url}/pa_xwalk.csv.gz", usecols=['tabblk2020', 'trct'], dtype=str)
-    
-    tract_21, tract_16 = pd.DataFrame(), pd.DataFrame()
-    for chunk in pd.read_csv(f"{base_url}/wac/pa_wac_S000_JT00_2021.csv.gz", usecols=['w_geocode', 'C000', 'CE03'], dtype={'w_geocode': str}, chunksize=50000):
-        tract_21 = pd.concat([tract_21, chunk.merge(xwalk, left_on='w_geocode', right_on='tabblk2020').groupby('trct')[['C000', 'CE03']].sum().reset_index()]).groupby('trct').sum().reset_index()
-        
-    for chunk in pd.read_csv(f"{base_url}/wac/pa_wac_S000_JT00_2016.csv.gz", usecols=['w_geocode', 'C000', 'CE03'], dtype={'w_geocode': str}, chunksize=50000):
-        tract_16 = pd.concat([tract_16, chunk.merge(xwalk, left_on='w_geocode', right_on='tabblk2020').groupby('trct')[['C000', 'CE03']].sum().reset_index()]).groupby('trct').sum().reset_index()
-    
-    del xwalk 
-    df_jobs = pd.merge(tract_21, tract_16, on='trct', suffixes=('_21', '_16'), how='outer').fillna(0)
-    df_jobs['job_growth'] = df_jobs['C000_21'] - df_jobs['C000_16']
-    df_jobs['high_wage_growth'] = df_jobs['CE03_21'] - df_jobs['CE03_16']
-    
-    tiger_url = "https://www2.census.gov/geo/tiger/TIGER2021/TRACT/tl_2021_42_tract.zip"
-    gdf_tracts = gpd.read_file(tiger_url)
-    gdf_tracts['geometry'] = gdf_tracts['geometry'].simplify(tolerance=0.001, preserve_topology=True)
-    
-    gdf_mapped = gdf_tracts.merge(df_jobs, left_on='GEOID', right_on='trct', how='left')
-    for col in ['job_growth', 'high_wage_growth', 'C000_21']: gdf_mapped[col] = gdf_mapped[col].fillna(0)
-        
-    np.random.seed(42)
-    gdf_mapped['baseline_home_value'] = 180000 + (gdf_mapped['high_wage_growth'] * 1200) + (gdf_mapped['C000_21'] * 45)
-    gdf_mapped['baseline_home_value'] = gdf_mapped['baseline_home_value'].clip(lower=95000, upper=650000)
-    return gdf_mapped
-
-# 2. Capital Velocity Data
-@st.cache_data
-def load_permit_data():
-    wprdc_url = "https://data.wprdc.org/api/3/action/datastore_search"
-    params = {'resource_id': '20162fb2-7a09-43c1-b0b3-34e87754d9a8', 'q': 'COMMERCIAL', 'limit': 1000}
-    try:
-        response = requests.get(wprdc_url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-        df_permits = pd.DataFrame(response.json()['result']['records'])
-        if df_permits.empty: return gpd.GeoDataFrame()
-        df_permits['cost'] = pd.to_numeric(df_permits.get('estimated_cost', 0), errors='coerce').fillna(0)
-        lat_col = 'latitude' if 'latitude' in df_permits.columns else 'y'
-        lon_col = 'longitude' if 'longitude' in df_permits.columns else 'x'
-        df_permits = df_permits.dropna(subset=[lat_col, lon_col])
-        return gpd.GeoDataFrame(df_permits, geometry=gpd.points_from_xy(df_permits[lon_col], df_permits[lat_col]), crs="EPSG:4326")[lambda x: x['cost'] > 0]
-    except: return gpd.GeoDataFrame()
-
-# 3. True Polygon OSM Loaders
-osm_tags = {'amenity': ['bank', 'hospital', 'childcare', 'university', 'college', 'clinic', 'dentist', 'pharmacy'], 'shop': ['supermarket', 'mall', 'wholesale'], 'healthcare': ['hospital', 'clinic', 'center']}
-
-@st.cache_data
-def load_osm_regional(query_str):
-    if not query_str: return gpd.GeoDataFrame()
-    try:
-        gdf = ox.features_from_place(query_str, tags=osm_tags)
-        if not gdf.empty: return gdf.to_crs(epsg=4326)
-    except: pass
-    return gpd.GeoDataFrame()
-
-@st.cache_data
-def load_osm_tract(wkt_polygon):
-    from shapely import wkt
-    try:
-        gdf = ox.features_from_polygon(wkt.loads(wkt_polygon), tags=osm_tags)
-        if not gdf.empty: return gdf.to_crs(epsg=4326)
-    except: pass
-    return gpd.GeoDataFrame()
-
-# 4. Federal Boundaries
-@st.cache_data
-def load_federal_boundaries(layer_type):
-    url = "https://services6.arcgis.com/zDzo4EZXf1AjkPjO/ArcGIS/rest/services/Qualified_Census_Tracts_2025/FeatureServer/0/query" if layer_type == "QCT" else "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/Opportunity_Zones/FeatureServer/0/query"
-    out_fields = "GEOID,TRACT,NAME" if layer_type == "QCT" else "TRACT,STATE_NAME"
-    where_clause = "GEOID LIKE '42%'" if layer_type == "QCT" else "TRACT LIKE '42%'"
-    all_features = []
-    offset = 0
-    while offset < 4000:
-        params = {"where": where_clause, "outFields": out_fields, "resultRecordCount": 1000, "resultOffset": offset, "f": "geojson"}
-        try:
-            response = requests.get(url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-            if response.ok:
-                features = response.json().get("features", [])
-                if not features: break
-                all_features.extend(features)
-                if len(features) < 1000: break
-                offset += 1000
-            else: break
-        except: break
-    if all_features:
-        gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
-        if not gdf.empty:
-            gdf['geometry'] = gdf['geometry'].simplify(tolerance=0.001, preserve_topology=True)
-            gdf['Designation'] = 'HUD Distressed Area (QCT)' if layer_type == "QCT" else 'Federal Opportunity Zone'
-            return gdf
-    return gpd.GeoDataFrame()
-
-# --- INITIALIZE & LOAD DATA ---
-with st.spinner(f"Loading {selected_region} Data & Compiling Spatial Matrices..."):
-    try:
-        gdf_mapped = load_census_data()
-        gdf_qct = load_federal_boundaries("QCT")
-        gdf_oz = load_federal_boundaries("OZ")
-        gdf_permits = load_permit_data() if selected_region == "Pittsburgh" else gpd.GeoDataFrame()
-        
-        gdf_infra = load_osm_regional(region_query)
-        if gdf_infra.empty and not gdf_mapped.empty:
-            active_row = gdf_mapped[gdf_mapped['GEOID'] == st.session_state.selected_geoid]
-            if not active_row.empty:
-                buffered_wkt = gpd.GeoSeries([active_row.geometry.iloc[0]], crs="EPSG:4326").to_crs(epsg=3857).buffer(500).to_crs(epsg=4326).iloc[0].wkt
-                gdf_infra = load_osm_tract(buffered_wkt)
-    except Exception as e:
-        st.error(f"Failed to load core data: {e}")
-        st.stop()
-
-# --- DYNAMIC SPATIAL SPILLOVER HALO CALCULATION ---
-halo_radius_m, base_radius_m, spillover_geoids, zone_type, halo_radius_miles = 0, 0, [], "Unknown", 0
-primary_geoid = st.session_state.selected_geoid
-active_mods = st.session_state.tract_modifications.get(primary_geoid, [])
-
-if active_mods:
-    for anchor in active_mods:
-        if "Large" in anchor: base_radius_m = max(base_radius_m, 8046) 
-        elif "Medium" in anchor: base_radius_m = max(base_radius_m, 3218)
-        elif "Small" in anchor: base_radius_m = max(base_radius_m, 1609)
-        
-    if base_radius_m > 0 and not gdf_mapped.empty:
-        try:
-            active_tract_geom = gdf_mapped[gdf_mapped['GEOID'] == primary_geoid]
-            if not active_tract_geom.empty:
-                target_geom_3857 = active_tract_geom.to_crs(epsg=3857).geometry.iloc[0]
-                tract_area_sqkm = target_geom_3857.area / 1e6
-                if tract_area_sqkm < 2.0: zone_type, multiplier = "Dense Urban", 0.70
-                elif tract_area_sqkm < 10.0: zone_type, multiplier = "Suburban", 1.0
-                elif tract_area_sqkm < 50.0: zone_type, multiplier = "Exurban / Rural", 2.0
-                else: zone_type, multiplier = "Deep Rural", 4.0
-                
-                halo_radius_m = base_radius_m * multiplier
-                halo_radius_miles = round(halo_radius_m / 1609.34, 1)
-                buffer_4326 = gpd.GeoSeries([target_geom_3857], crs="EPSG:3857").buffer(halo_radius_m).to_crs(epsg=4326).iloc[0]
-                spillover_geoids = gdf_mapped[(gdf_mapped.intersects(buffer_4326)) & (gdf_mapped['GEOID'] != primary_geoid)]['GEOID'].astype(str).tolist()
-        except: pass
-
-# --- DIAGNOSTIC EVALUATION ---
-qct_ids = set(gdf_qct['GEOID'].astype(str)) if not gdf_qct.empty and 'GEOID' in gdf_qct.columns else set()
-oz_ids = set(gdf_oz['TRACT'].astype(str)) if not gdf_oz.empty and 'TRACT' in gdf_oz.columns else set()
-high_wage_threshold = np.percentile(gdf_mapped['high_wage_growth'].dropna(), 75)
-
-def evaluate_investment_risk(row):
-    geoid, growth, high_wage = str(row['GEOID']), row['job_growth'], row['high_wage_growth']
-    is_distressed = (geoid in qct_ids) or (geoid in oz_ids) or any(geoid.endswith(t) for t in oz_ids)
-    job_str, hw_str = f"Net job change: {int(growth):+d}", f"High-Wage change: {int(high_wage):+d}"
-    if growth <= -30: return f"Severely Disadvantaged | {job_str} | {hw_str}."
-    elif is_distressed: return f"High-Risk / Caution | {job_str} | {hw_str}." if growth < -10 else f"Distressed / Stagnant | {job_str} | {hw_str}." if growth < 20 else f"Distressed / High-Growth | {job_str} | {hw_str}."
-    else: return f"High Opportunity Hub | {job_str} | {hw_str}." if (high_wage >= high_wage_threshold and growth > 10) else f"Declining Standard Tract | {job_str} | {hw_str}." if growth < -10 else f"Stable | {job_str} | {hw_str}."
-
-gdf_mapped['Investment_Rating'] = gdf_mapped.apply(evaluate_investment_risk, axis=1)
-
-gdf_high_opp = gdf_mapped[gdf_mapped['Investment_Rating'].str.contains("High Opportunity", na=False)].copy()
-gdf_high_risk = gdf_mapped[gdf_mapped['Investment_Rating'].str.contains("High-Risk", na=False)].copy()
-
-# --- SIDEBAR ---
-st.sidebar.markdown("---")
-analysis_mode = st.sidebar.radio("Select Map Objective", ["Full Spectrum View (All Tracts)", "Severely Disadvantaged Focus", "Turnaround Target Focus", "High-Growth Scaling Focus", "Counterfactual Simulation"])
-
-base_metric = st.sidebar.radio("Base Heatmap Metric", ["Total Job Growth (All Wages)", "High-Wage Job Growth (Exceeding $40k/yr)"])
-metric_col = 'job_growth' if "Total" in base_metric else 'high_wage_growth'
-
-if "Severely Disadvantaged" in analysis_mode:
-    filtered_tracts = gdf_mapped[gdf_mapped['job_growth'] <= -30]
-    default_high_opp, default_high_risk, default_qct, default_oz = False, True, True, True
-elif "Turnaround" in analysis_mode:
-    filtered_tracts = gdf_mapped[(gdf_mapped[metric_col] < 20) & (gdf_mapped['Investment_Rating'].str.contains("High-Risk|Distressed", na=False))]
-    default_high_opp, default_high_risk, default_qct, default_oz = False, True, True, True
-elif "High-Growth" in analysis_mode:
-    filtered_tracts = gdf_mapped[gdf_mapped['Investment_Rating'].str.contains("High Opportunity|High-Growth", na=False)]
-    default_high_opp, default_high_risk, default_qct, default_oz = True, False, False, False
-else:
-    min_growth = st.sidebar.slider("Minimum Job Growth Threshold", min_value=int(gdf_mapped[metric_col].min()), max_value=int(gdf_mapped[metric_col].max()), value=int(gdf_mapped[metric_col].min()), step=50)
-    filtered_tracts = gdf_mapped[gdf_mapped[metric_col] >= min_growth]
-    default_high_opp, default_high_risk, default_qct, default_oz = True, True, True, True
-
-show_permits = st.sidebar.checkbox("Overlay Capital Investment Heatmap (WPRDC)", value=True) if selected_region == "Pittsburgh" else False
-show_high_opp = st.sidebar.checkbox("High Opportunity Hubs - Neon Yellow", value=default_high_opp)
-show_high_risk = st.sidebar.checkbox("High-Risk / Caution Zones - Neon Red", value=default_high_risk)
-show_qct = st.sidebar.checkbox("Distressed Areas (HUD QCT) - Neon Blue", value=default_qct)
-show_oz = st.sidebar.checkbox("Opportunity Zones (OZ) - Neon White", value=default_oz)
-
-# --- MAP RENDERING ---
-try:
-    m = folium.Map(location=region_coords, zoom_start=region_zoom, tiles="OpenStreetMap")
-    colormap = None
-
-    if not filtered_tracts.empty:
-        global_p5, global_p95 = np.percentile(gdf_mapped[metric_col].dropna(), [5, 95])
-        vmin, vmax = min(global_p5, gdf_mapped[metric_col].min()), max(global_p95, gdf_mapped[metric_col].max())
-        if vmin == vmax: vmax += 1
-        colormap = cm.LinearColormap(colors=['#d73027', '#fee08b', '#1a9850'], vmin=vmin, vmax=vmax)
-        colormap.caption = f'Net Growth: {base_metric} (Absolute Statewide Scale)'
-
-        def style_job_base(feature):
-            geoid = str(feature['properties'].get('GEOID'))
-            is_selected = (geoid == st.session_state.selected_geoid)
-            has_mod = geoid in st.session_state.tract_modifications and len(st.session_state.tract_modifications[geoid]) > 0
-            is_halo = geoid in spillover_geoids
-            
-            if has_mod: return {'fillColor': '#00FF00', 'color': '#000000', 'weight': 3.5, 'fillOpacity': 0.85}
-            elif is_halo: return {'fillColor': '#00BFFF', 'color': '#00BFFF', 'weight': 2.5, 'dashArray': '5, 5', 'fillOpacity': 0.45}
-            elif is_selected: return {'fillColor': '#9400D3', 'color': '#000000', 'weight': 3.5, 'fillOpacity': 0.85}
-            else: return {'fillColor': colormap(feature['properties'][metric_col]) if feature['properties'][metric_col] is not None else 'transparent', 'color': '#333333', 'weight': 0.4, 'fillOpacity': 0.75}
-
-        # User-Friendly Layer Name 1
-        folium.GeoJson(
-            filtered_tracts, 
-            name='Job Creation Heatmap (Census LEHD Net Job Growth)', 
-            style_function=style_job_base, 
-            tooltip=folium.features.GeoJsonTooltip(fields=['GEOID', 'job_growth', 'high_wage_growth', 'baseline_home_value', 'Investment_Rating'], aliases=['Tract:', 'Total Growth:', 'High-Wage Growth:', 'Est. Home Value:', 'Rating:'], style="background-color: white; color: #333333; font-family: arial; font-size: 12px; padding: 10px;")
-        ).add_to(m)
-
-    # User-Friendly Layer Name 2
-    sim_group = folium.FeatureGroup(name="Simulated Interventions (Your Deployed Anchors)")
-    for geoid, mods in st.session_state.tract_modifications.items():
-        if mods:
-            tract_geom = gdf_mapped[gdf_mapped['GEOID'].astype(str) == geoid]
-            if not tract_geom.empty:
-                centroid = tract_geom.geometry.centroid.iloc[0]
-                marker_desc = f"Simulated intervention marker for Census Tract {geoid}: {', '.join(mods)}"
-                folium.Marker(
-                    location=[centroid.y, centroid.x],
-                    popup=f"Tract {geoid}: {', '.join(mods)}",
-                    tooltip=marker_desc,
-                    alt=marker_desc,
-                    icon=folium.Icon(color='green', icon='industry', prefix='fa'),
-                ).add_to(sim_group)
-    sim_group.add_to(m)
-
-    # User-Friendly Layer Name 3
-    if show_permits and not gdf_permits.empty: 
-        HeatMap([[row.geometry.y, row.geometry.x, row['cost']] for idx, row in gdf_permits.iterrows()], name="Capital Investment Density (Recent Commercial Permits)", radius=15, blur=10).add_to(m)
-        
-    # User-Friendly Layer Names 4 - 7
-    if show_high_opp and not gdf_high_opp.empty: folium.GeoJson(gdf_high_opp, name="High Opportunity Hubs (Top 25% Wage Growth Areas)", style_function=lambda x: {'color': '#FFFF00', 'weight': 3.0, 'fillColor': '#FFFF00', 'fillOpacity': 0.3, 'dashArray': '2, 2'}).add_to(m)
-    if show_high_risk and not gdf_high_risk.empty: folium.GeoJson(gdf_high_risk, name="High-Risk / Caution Zones (Declining Distressed Areas)", style_function=lambda x: {'color': '#FF0055', 'weight': 3.5, 'fillColor': '#FF0055', 'fillOpacity': 0.3, 'dashArray': '5, 3'}).add_to(m)
-    if show_qct and not gdf_qct.empty: folium.GeoJson(gdf_qct, name="HUD Qualified Census Tracts (Federal Low-Income Zones)", style_function=lambda x: {'color': '#00FFFF', 'weight': 3.5, 'fillColor': '#00FFFF', 'fillOpacity': 0.25, 'dashArray': '4, 4'}).add_to(m)
-    if show_oz and not gdf_oz.empty: folium.GeoJson(gdf_oz, name="Federal Opportunity Zones (Tax Deferment Eligible)", style_function=lambda x: {'color': '#FFFFFF', 'weight': 3.5, 'fillColor': '#FFFFFF', 'fillOpacity': 0.25}).add_to(m)
-
-    # Generate the Layer Control Checkbox FIRST...
-    folium.LayerControl(collapsed=False).add_to(m)
-    
-    # ...And inject the Colormap Legend LAST so it doesn't show up as 'macro_element_div_4'
-    if colormap:
-        colormap.add_to(m)
-
-    map_output = st_folium(m, width=None, returned_objects=['last_clicked'], height=500)
-
-    if map_output and map_output.get('last_clicked'):
-        click_lat, click_lng = map_output['last_clicked']['lat'], map_output['last_clicked']['lng']
-        containing_tract = gdf_mapped[gdf_mapped.contains(Point(click_lng, click_lat))]
-        if not containing_tract.empty:
-            clicked_geoid = str(containing_tract.iloc[0]['GEOID'])
-            if st.session_state.selected_geoid != clicked_geoid:
-                st.session_state.selected_geoid = clicked_geoid
-                st.rerun()
-except Exception as e:
-    st.error(f"Map Rendering Error: {str(e)}")
-
-# ==========================================
-# --- ACCESSIBLE MAP SUMMARY & TABLE ---
-# ==========================================
-active_overlays = []
-if show_permits and not gdf_permits.empty:
-    active_overlays.append(f"Capital Investment Permits ({len(gdf_permits):,})")
-if show_high_opp and not gdf_high_opp.empty:
-    active_overlays.append(f"High Opportunity Hubs ({len(gdf_high_opp):,})")
-if show_high_risk and not gdf_high_risk.empty:
-    active_overlays.append(f"High-Risk Zones ({len(gdf_high_risk):,})")
-if show_qct and not gdf_qct.empty:
-    active_overlays.append(f"HUD QCTs ({len(gdf_qct):,})")
-if show_oz and not gdf_oz.empty:
-    active_overlays.append(f"Opportunity Zones ({len(gdf_oz):,})")
-
-deployed_tract_count = sum(1 for mods in st.session_state.tract_modifications.values() if mods)
-if not filtered_tracts.empty:
-    avg_job_growth = filtered_tracts['job_growth'].mean()
-    avg_hw_growth = filtered_tracts['high_wage_growth'].mean()
-    avg_home_val = filtered_tracts['baseline_home_value'].mean()
-    tract_stats_str = (
-        f"Average net job growth: {avg_job_growth:+.1f}; average high-wage growth: {avg_hw_growth:+.1f}; "
-        f"average estimated home value: ${int(avg_home_val):,}."
-    )
-else:
-    tract_stats_str = "No census tracts match the active filters."
-
-overlays_str = ", ".join(active_overlays) if active_overlays else "None"
-econ_summary_text = (
-    f"Region: {selected_region}. Objective: {analysis_mode}. Base metric: {base_metric}. "
-    f"Displaying {len(filtered_tracts):,} of {len(gdf_mapped):,} Pennsylvania census tracts. "
-    f"{tract_stats_str} Active overlays: {overlays_str}. "
-    f"Simulated interventions deployed on {deployed_tract_count} tract(s). "
-    f"Currently selected tract: {st.session_state.selected_geoid}."
-)
-render_viz_summary(
-    "Pennsylvania Economic & Infrastructure Map Summary",
-    econ_summary_text,
-    region_label="Pennsylvania Economic and Infrastructure Map Summary",
-)
-
-tract_search = st.text_input(
-    "Filter Companion Tract Table by GEOID or Rating",
-    value="",
-    key="econ_tract_table_search",
-    help="Type a Census Tract GEOID or rating keyword to narrow the companion data table.",
-)
-table_tracts = filtered_tracts[['GEOID', 'C000_21', 'job_growth', 'high_wage_growth', 'baseline_home_value', 'Investment_Rating']].copy() if not filtered_tracts.empty else pd.DataFrame()
-if not table_tracts.empty and tract_search.strip():
-    q = tract_search.strip().lower()
-    table_tracts = table_tracts[
-        table_tracts['GEOID'].astype(str).str.lower().str.contains(q, na=False)
-        | table_tracts['Investment_Rating'].astype(str).str.lower().str.contains(q, na=False)
-    ]
-if not table_tracts.empty:
-    table_tracts = table_tracts.sort_values(by=metric_col, ascending=False)
-
-render_accessible_table(
-    table_tracts,
-    caption="Filtered Pennsylvania Census Tracts (Economic & Infrastructure Metrics)",
-    columns=['GEOID', 'C000_21', 'job_growth', 'high_wage_growth', 'baseline_home_value', 'Investment_Rating'],
-    column_labels={
-        'GEOID': 'Tract GEOID',
-        'C000_21': 'Baseline Jobs (2021)',
-        'job_growth': 'Total Job Growth (16-21)',
-        'high_wage_growth': 'High-Wage Growth (16-21)',
-        'baseline_home_value': 'Est. Home Value',
-        'Investment_Rating': 'Investment Rating',
-    },
-    formatters={
-        'C000_21': lambda v: f"{int(v):,}" if pd.notna(v) else "0",
-        'job_growth': lambda v: f"{int(v):+d}" if pd.notna(v) else "0",
-        'high_wage_growth': lambda v: f"{int(v):+d}" if pd.notna(v) else "0",
-        'baseline_home_value': lambda v: f"${int(v):,}" if pd.notna(v) else "N/A",
-    },
-    page_size=15,
-    key_prefix="econ_tracts_table",
-    empty_message="No census tracts match the current filters.",
-)
-
-# ==========================================
-# --- TRACT INSPECTOR & I-O DASHBOARD ---
-# ==========================================
-st.markdown("---")
-render_heading(f"Interactive Tract Inspector (Selected Tract: {st.session_state.selected_geoid})", level=3, emoji="📍")
-
-selector_source = filtered_tracts if not filtered_tracts.empty else gdf_mapped
-tract_geoids = selector_source['GEOID'].astype(str).tolist()
-if str(st.session_state.selected_geoid) not in tract_geoids and str(st.session_state.selected_geoid) in set(gdf_mapped['GEOID'].astype(str)):
-    tract_geoids.insert(0, str(st.session_state.selected_geoid))
-
-tract_label_map = {}
-for _, trow in gdf_mapped[gdf_mapped['GEOID'].astype(str).isin(tract_geoids)].iterrows():
-    gid = str(trow['GEOID'])
-    rating_short = str(trow['Investment_Rating']).split('|')[0].strip()
-    tract_label_map[gid] = f"Tract {gid} — {rating_short} (Job Growth: {int(trow['job_growth']):+d})"
-
-if tract_geoids:
-    current_idx = tract_geoids.index(str(st.session_state.selected_geoid)) if str(st.session_state.selected_geoid) in tract_geoids else 0
-    chosen_geoid = st.selectbox(
-        "Select Census Tract to Inspect (Keyboard & Screen Reader Selector)",
-        options=tract_geoids,
-        index=current_idx,
-        format_func=lambda gid: tract_label_map.get(gid, f"Tract {gid}"),
-        key="econ_keyboard_tract_selector",
-        help="Use keyboard arrows and Enter to select any filtered census tract without clicking on the map.",
-    )
-    if chosen_geoid != st.session_state.selected_geoid:
-        st.session_state.selected_geoid = chosen_geoid
-        st.rerun()
-
-selected_row = gdf_mapped[gdf_mapped['GEOID'].astype(str) == st.session_state.selected_geoid]
-
-if not selected_row.empty:
-    row_data = selected_row.iloc[0]
-    base_j, base_val = row_data['C000_21'], row_data['baseline_home_value']
-    
-    detected_features = []
-    if not gdf_infra.empty:
-        active_geom = selected_row.geometry.iloc[0]
-        local_infra = gdf_infra[gdf_infra.intersects(active_geom)]
-        for _, row in local_infra.iterrows():
-            val = row.get('amenity') or row.get('healthcare') or row.get('shop')
-            if pd.notna(val):
-                detected_features.append(str(val).replace('_', ' ').title())
-    detected_features = list(set(detected_features))
-    
-    jg = int(row_data['job_growth'])
-    if jg <= -50: trend_word, trend_color = "Severe Historical Decline", "red"
-    elif jg < 0: trend_word, trend_color = "Contracting Job Market", "orange"
-    elif jg == 0: trend_word, trend_color = "Stagnant Market", "gray"
-    elif jg < 50: trend_word, trend_color = "Moderate Growth", "green"
-    else: trend_word, trend_color = "Rapid Economic Expansion", "green"
-
-    has_med = any(x in detected_features for x in ['Hospital', 'Clinic', 'Dentist', 'Doctors', 'Pharmacy'])
-    has_food = any(x in detected_features for x in ['Supermarket', 'Convenience', 'Mall'])
-    has_edu = any(x in detected_features for x in ['University', 'College'])
-    has_fin = any(x in detected_features for x in ['Bank'])
-
-    if base_j > 3000:
-        if has_med and not has_edu: likely_anchor, dream_anchor = "Medium / Regional-Scale College / University", "Large / Enterprise Mega-Scale Tech Campus"
-        elif has_edu and not has_med: likely_anchor, dream_anchor = "Medium / Regional Hospital", "Large / Enterprise Mega-Scale Advanced Manufacturing"
-        else: likely_anchor, dream_anchor = "Medium / Regional Bus Rapid Transit (BRT)", "Large / Enterprise Smart Freight Corridor"
-    elif base_j > 800:
-        if has_food and has_fin: likely_anchor, dream_anchor = "Small / Community-Scale Childcare Facility", "Medium / Regional Hospital"
-        elif has_food and not has_fin: likely_anchor, dream_anchor = "Small / Community-Scale Bank", "Medium / Regional-Scale Tech / R&D Campus"
-        else: likely_anchor, dream_anchor = "Small / Community-Scale Grocery Store", "Large / Enterprise Mega-Scale Hospital"
     else:
         tot_direct_pre = float(base_direct)
 
@@ -1091,133 +314,6 @@ if not selected_row.empty:
     primary_jobs_created = tot_direct + primary_indirect + primary_induced + primary_retail
     primary_proj_jobs = base_j + primary_jobs_created
     primary_proj_val = np.nan if base_val_is_na else base_val * (1 + tot_housing_pct)
-    primary_proj_val = base_val * (1 + tot_housing_pct)
-    
-    halo_indirect, halo_induced, halo_retail = tot_indirect * halo_capture, tot_induced * halo_capture, tot_retail * halo_capture
-    halo_total_jobs = halo_indirect + halo_induced + halo_retail
-    halo_tax = tot_tax * 0.35 
-    
-    t1, t2, t3 = st.tabs(["Local Host Impact", "Regional Halo Impact", "Temporal Impact Horizon"])
-    
-    with t1:
-        d1, d2, d3, d4 = st.columns(4)
-        d1.metric("Est. Capital Investment", f"${tot_capex:,}M")
-        d2.metric("Total Local Jobs", f"{int(primary_proj_jobs):,}", delta=f"+{int(primary_jobs_created)} net local lift")
-        d3.metric("Host Municipal Tax Lift", f"${tot_tax:,.0f}")
-        d4.metric("Est. Host Median Home Value", f"${int(primary_proj_val):,}", delta=f"${int(primary_proj_val - base_val):+,} ({tot_housing_pct*100:+.1f}%)")
-        
-    with t2:
-        if current_mods: st.info(f"The model detected a **{zone_type}** topology, dynamically adjusting the trade area radius to **{halo_radius_miles} miles**.")
-        h1, h2, h3, h4 = st.columns(4)
-        h1.metric("Spillover Job Creation", f"+{int(halo_total_jobs)} jobs")
-        h2.metric("Halo Retail/Dining Lift", f"+{int(halo_retail)} service jobs")
-        h3.metric("Halo Municipal Tax Lift", f"+${halo_tax:,.0f}")
-        h4.metric("Secondary Housing Bump", f"+{tot_housing_pct*100*0.35:.1f}% avg lift")
-        
-    with t3:
-        if current_mods:
-            core_sectors = ", ".join(list(job_categories)[:6]) if job_categories else "Mixed Commercial Operations"
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                st.markdown(f"#### Phase 1: Years 0 - {max_build_years} (Development)")
-                st.markdown(f"- **Primary Workforce:** Heavy Civil construction, Trades (Steel, Electrical, Carpentry), Architecture & Engineering.")
-                st.markdown(f"- **Construction Jobs:** {tot_const:,} (Temporary Peak)")
-                st.markdown(f"- **CapEx Deployed:** ${tot_capex}M")
-            with c2:
-                st.markdown(f"#### Phase 2: Years {max_build_years + 1} - {max_build_years + 3} (Ramp-Up)")
-                st.markdown(f"- **Emerging Sectors:** Initial facility hiring focusing on **{core_sectors}**.")
-                st.markdown(f"- **Direct Hiring:** {tot_direct:,} jobs")
-                st.markdown(f"- **Tax Base:** 50% realization (${tot_tax * 0.5:,.0f})")
-            with c3:
-                st.markdown(f"#### Phase 3: Years {max_build_years + 4}+ (Maturation)")
-                st.markdown(f"- **Dominant Sectors:** Stabilized **{core_sectors}**, supplemented by local services.")
-                st.markdown(f"- **Full Stabilization:** {int(primary_jobs_created + halo_total_jobs):,} total jobs.")
-                st.markdown(f"- **Full Tax Yield:** ${tot_tax + halo_tax:,.0f} annually.")
-import os
-from datetime import datetime, timezone
-
-import branca.colormap as cm
-import folium
-import geopandas as gpd
-import numpy as np
-import osmnx as ox
-import pandas as pd
-import requests
-import streamlit as st
-from folium.plugins import HeatMap
-from shapely.geometry import Point
-from streamlit_folium import st_folium
-
-from a11y_controls import (
-    focus_map_on,
-    render_map_navigation_controls,
-    render_synced_selectbox,
-)
-from a11y_helpers import (
-    inject_a11y_styles,
-    render_accessible_table,
-    render_viz_summary,
-)
-
-logger = logging.getLogger(__name__)
-from lodes_aggregation import aggregate_wac_chunks, build_xwalk_map
-
-# Prevent OpenStreetMap from hanging the cloud server
-ox.settings.timeout = 20
-
-# Cache TTL (24 hours) for all live dataset loaders
-CACHE_TTL_SECONDS = 86400
-
-# Fixed Input-Output (I-O) simulation model factors (disclosed in Data Sources & Methodology)
-TOD_SYNERGY_MULTIPLIER = 1.25
-LOCAL_CAPTURE_SHARE = 0.40
-HALO_CAPTURE_SHARE = 0.60
-HALO_TAX_FACTOR = 0.35
-HALO_HOUSING_FACTOR = 0.35
-
-REGIONS = {
-    "Statewide View": {"coords": [40.9, -77.6], "zoom": 7, "query": None},
-    "Pittsburgh": {"coords": [40.4406, -79.9959], "zoom": 12, "query": "Allegheny County, Pennsylvania, USA"},
-    "Philadelphia": {"coords": [39.9526, -75.1652], "zoom": 12, "query": "Philadelphia County, Pennsylvania, USA"},
-    "Harrisburg": {"coords": [40.2732, -76.8867], "zoom": 13, "query": "Dauphin County, Pennsylvania, USA"},
-    "Allentown": {"coords": [40.6023, -75.4714], "zoom": 13, "query": "Lehigh County, Pennsylvania, USA"},
-    "Erie": {"coords": [42.1292, -80.0851], "zoom": 13, "query": "Erie County, Pennsylvania, USA"},
-    "Scranton": {"coords": [41.4090, -75.6624], "zoom": 13, "query": "Lackawanna County, Pennsylvania, USA"},
-    "Lancaster": {"coords": [40.0379, -76.3055], "zoom": 13, "query": "Lancaster County, Pennsylvania, USA"},
-}
-
-# 29 illustrative anchor profiles used by the I-O scenario simulator
-IO_MATRIX = {
-    "Small / Community-Scale Hospital / Medical Center": {"capex": 15, "const": 45, "direct": 50, "indirect": 15, "induced": 20, "tax": 450000, "retail": 12, "housing": 0.025},
-    "Medium / Regional-Scale Hospital / Medical Center": {"capex": 150, "const": 400, "direct": 300, "indirect": 120, "induced": 150, "tax": 3500000, "retail": 75, "housing": 0.080},
-    "Large / Enterprise Mega-Scale Hospital / Medical Center": {"capex": 500, "const": 1400, "direct": 700, "indirect": 350, "induced": 420, "tax": 12000000, "retail": 190, "housing": 0.160},
-    "Small / Community-Scale Grocery Store / Supermarket": {"capex": 2, "const": 10, "direct": 25, "indirect": 6, "induced": 10, "tax": 60000, "retail": 5, "housing": 0.015},
-    "Medium / Regional-Scale Grocery Store / Supermarket": {"capex": 18, "const": 50, "direct": 90, "indirect": 28, "induced": 35, "tax": 280000, "retail": 22, "housing": 0.045},
-    "Large / Enterprise Mega-Scale Grocery Store / Supermarket": {"capex": 45, "const": 120, "direct": 210, "indirect": 75, "induced": 85, "tax": 750000, "retail": 55, "housing": 0.075},
-    "Small / Community-Scale College / University": {"capex": 40, "const": 110, "direct": 120, "indirect": 45, "induced": 70, "tax": 150000, "retail": 40, "housing": 0.050},
-    "Medium / Regional-Scale College / University": {"capex": 180, "const": 500, "direct": 350, "indirect": 160, "induced": 240, "tax": 600000, "retail": 120, "housing": 0.100},
-    "Large / Enterprise Mega-Scale College / University": {"capex": 600, "const": 1800, "direct": 800, "indirect": 420, "induced": 650, "tax": 2200000, "retail": 320, "housing": 0.180},
-    "Small / Community-Scale Fulfillment / Logistics Hub": {"capex": 25, "const": 70, "direct": 75, "indirect": 30, "induced": 25, "tax": 400000, "retail": 14, "housing": 0.020},
-    "Medium / Regional-Scale Fulfillment / Logistics Hub": {"capex": 120, "const": 350, "direct": 250, "indirect": 115, "induced": 90, "tax": 1800000, "retail": 50, "housing": 0.060},
-    "Large / Enterprise Mega-Scale Fulfillment / Logistics Hub": {"capex": 350, "const": 1000, "direct": 500, "indirect": 260, "induced": 190, "tax": 4500000, "retail": 110, "housing": 0.110},
-    "Small / Community-Scale Bank / Financial Institution": {"capex": 2, "const": 8, "direct": 6, "indirect": 2, "induced": 3, "tax": 25000, "retail": 1, "housing": 0.005},
-    "Medium / Regional-Scale Bank / Financial Institution": {"capex": 10, "const": 30, "direct": 22, "indirect": 8, "induced": 10, "tax": 150000, "retail": 4, "housing": 0.020},
-    "Large / Enterprise Mega-Scale Bank / Financial Institution": {"capex": 75, "const": 250, "direct": 180, "indirect": 75, "induced": 90, "tax": 1200000, "retail": 25, "housing": 0.055},
-    "Small / Community-Scale Childcare Facility": {"capex": 0.3, "const": 3, "direct": 8, "indirect": 2, "induced": 3, "tax": 8000, "retail": 2, "housing": 0.010},
-    "Medium / Regional-Scale Childcare Facility": {"capex": 2, "const": 15, "direct": 28, "indirect": 8, "induced": 12, "tax": 45000, "retail": 6, "housing": 0.025},
-    "Large / Enterprise Mega-Scale Childcare Facility": {"capex": 8, "const": 40, "direct": 85, "indirect": 25, "induced": 35, "tax": 180000, "retail": 18, "housing": 0.050},
-    "Small / Community-Scale Advanced Manufacturing": {"capex": 20, "const": 60, "direct": 40, "indirect": 35, "induced": 20, "tax": 200000, "retail": 8, "housing": 0.030},
-    "Medium / Regional-Scale Advanced Manufacturing": {"capex": 85, "const": 250, "direct": 180, "indirect": 160, "induced": 85, "tax": 900000, "retail": 35, "housing": 0.075},
-    "Large / Enterprise Mega-Scale Advanced Manufacturing": {"capex": 400, "const": 1100, "direct": 600, "indirect": 550, "induced": 320, "tax": 3800000, "retail": 140, "housing": 0.140},
-    "Small / Community-Scale Tech / R&D Campus": {"capex": 12, "const": 35, "direct": 60, "indirect": 15, "induced": 45, "tax": 350000, "retail": 18, "housing": 0.040},
-    "Medium / Regional-Scale Tech / R&D Campus": {"capex": 80, "const": 220, "direct": 300, "indirect": 80, "induced": 240, "tax": 1600000, "retail": 90, "housing": 0.110},
-    "Large / Enterprise Mega-Scale Tech / R&D Campus": {"capex": 300, "const": 850, "direct": 950, "indirect": 260, "induced": 750, "tax": 5500000, "retail": 280, "housing": 0.210},
-    "Small / Community EV Charging & Micro-Grid Hub": {"capex": 5, "const": 15, "direct": 5, "indirect": 5, "induced": 5, "tax": 40000, "retail": 10, "housing": 0.015},
-    "Medium / Regional Complete Streets & Pedestrianization": {"capex": 45, "const": 150, "direct": 20, "indirect": 15, "induced": 50, "tax": 800000, "retail": 350, "housing": 0.060},
-    "Medium / Regional Bus Rapid Transit (BRT) Corridor": {"capex": 120, "const": 400, "direct": 150, "indirect": 60, "induced": 90, "tax": 1500000, "retail": 200, "housing": 0.080},
-    "Large / Enterprise Smart Freight Corridor": {"capex": 600, "const": 1800, "direct": 150, "indirect": 800, "induced": 200, "tax": 5000000, "retail": 100, "housing": 0.050},
-    "Large / Enterprise High-Speed Rail & Transit Hub": {"capex": 800, "const": 2500, "direct": 400, "indirect": 200, "induced": 300, "tax": 8000000, "retail": 500, "housing": 0.250},
-}
 
     halo_indirect = tot_indirect * halo_capture
     halo_induced = tot_induced * halo_capture
@@ -1263,121 +359,6 @@ def load_census_data(snapshot_id: str, file_name: str) -> gpd.GeoDataFrame:
     snapshot_path = DATA_DIR / file_name
     gdf_mapped = gpd.read_parquet(snapshot_path)
     gdf_mapped["GEOID"] = gdf_mapped["GEOID"].astype(str)
-def compute_modeled_home_value(high_wage_growth: pd.Series, baseline_jobs: pd.Series) -> pd.Series:
-    """Fallback linear home value estimate used only when Census ACS B25077_001E is unavailable."""
-    estimate = 180000 + (high_wage_growth * 1200) + (baseline_jobs * 45)
-    return estimate.clip(lower=95000, upper=650000)
-
-
-def merge_acs_home_values(gdf_mapped: gpd.GeoDataFrame, acs_result: dict, acs_year: str) -> gpd.GeoDataFrame:
-    """Merge live ACS B25077_001E median home values into gdf_mapped with explicit fallback labeling."""
-    result = gdf_mapped.copy()
-    result["GEOID"] = result["GEOID"].astype(str)
-    modeled_values = compute_modeled_home_value(result["high_wage_growth"], result["baseline_jobs"])
-
-    acs_df = acs_result.get("data")
-    if isinstance(acs_df, pd.DataFrame) and not acs_df.empty and "GEOID" in acs_df.columns and "acs_home_value" in acs_df.columns:
-        acs_clean = acs_df[["GEOID", "acs_home_value"]].copy()
-        acs_clean["GEOID"] = acs_clean["GEOID"].astype(str)
-        acs_clean = acs_clean.drop_duplicates(subset=["GEOID"])
-        result = result.merge(acs_clean, on="GEOID", how="left")
-    else:
-        result["acs_home_value"] = np.nan
-
-    valid_acs_mask = result["acs_home_value"].notna() & (result["acs_home_value"] > 0)
-    result["baseline_home_value"] = np.where(valid_acs_mask, result["acs_home_value"], modeled_values)
-    result["home_value_is_verified"] = valid_acs_mask
-    result["home_value_source"] = np.where(
-        valid_acs_mask,
-        f"ACS {acs_year} 5-Year (B25077_001E)",
-        "Modeled Home Value Estimate",
-    )
-    result["home_value_display"] = [
-        f"${int(round(val)):,} (ACS {acs_year} B25077_001E)"
-        if verified
-        else f"${int(round(val)):,} (Modeled Home Value Estimate)"
-        for val, verified in zip(result["baseline_home_value"], result["home_value_is_verified"])
-    ]
-    return result
-
-
-def get_job_growth_label(start_year: str, end_year: str) -> str:
-    return f"Job Growth ({start_year}-{end_year})"
-
-
-def get_home_value_tooltip_alias(acs_live: bool, acs_year: str) -> str:
-    if acs_live:
-        return f"Median Home Value (ACS {acs_year} B25077_001E):"
-    return "Modeled Home Value Estimate:"
-
-
-def get_tab1_home_value_label(is_verified: bool, acs_year: str) -> str:
-    if is_verified:
-        return f"Host Median Home Value (ACS {acs_year})"
-    return "Modeled Home Value Estimate"
-
-
-# 1. Federal Data (Chunked Memory Optimization)
-@st.cache_data(ttl=86400)
-def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger_tract_url: str):
-    xwalk = pd.read_csv(xwalk_url, usecols=["tabblk2020", "trct"], dtype=str)
-
-    tract_end, tract_start = pd.DataFrame(), pd.DataFrame()
-    for chunk in pd.read_csv(end_wac_url, usecols=["w_geocode", "C000", "CE03"], dtype={"w_geocode": str}, chunksize=50000):
-        tract_end = (
-            pd.concat(
-                [
-                    tract_end,
-                    chunk.merge(xwalk, left_on="w_geocode", right_on="tabblk2020")
-                    .groupby("trct")[["C000", "CE03"]]
-                    .sum()
-                    .reset_index(),
-                ]
-            )
-            .groupby("trct")
-            .sum()
-            .reset_index()
-        )
-
-    for chunk in pd.read_csv(start_wac_url, usecols=["w_geocode", "C000", "CE03"], dtype={"w_geocode": str}, chunksize=50000):
-        tract_start = (
-            pd.concat(
-                [
-                    tract_start,
-                    chunk.merge(xwalk, left_on="w_geocode", right_on="tabblk2020")
-                    .groupby("trct")[["C000", "CE03"]]
-                    .sum()
-                    .reset_index(),
-                ]
-            )
-            .groupby("trct")
-            .sum()
-            .reset_index()
-        )
-
-    del xwalk
-    xwalk_map = build_xwalk_map(xwalk)
-    del xwalk
-
-    tract_end = aggregate_wac_chunks(
-        pd.read_csv(end_wac_url, usecols=["w_geocode", "C000", "CE03"], dtype={"w_geocode": str}, chunksize=50000),
-        xwalk_map,
-    )
-    tract_start = aggregate_wac_chunks(
-        pd.read_csv(start_wac_url, usecols=["w_geocode", "C000", "CE03"], dtype={"w_geocode": str}, chunksize=50000),
-        xwalk_map,
-    )
-
-    del xwalk_map
-    df_jobs = pd.merge(tract_end, tract_start, on="trct", suffixes=("_end", "_start"), how="outer").fillna(0)
-    df_jobs["baseline_jobs"] = df_jobs["C000_end"]
-    df_jobs["job_growth"] = df_jobs["C000_end"] - df_jobs["C000_start"]
-    df_jobs["high_wage_growth"] = df_jobs["CE03_end"] - df_jobs["CE03_start"]
-
-    gdf_tracts = gpd.read_file(tiger_tract_url)
-    gdf_tracts["geometry"] = gdf_tracts["geometry"].simplify(tolerance=0.001, preserve_topology=True)
-
-    gdf_mapped = gdf_tracts.merge(df_jobs, left_on="GEOID", right_on="trct", how="left")
     for col in ["job_growth", "high_wage_growth", "baseline_jobs"]:
         gdf_mapped[col] = gdf_mapped[col].fillna(0)
     gdf_mapped["home_value_display"] = gdf_mapped["median_home_value"].apply(format_home_value)
@@ -1393,12 +374,6 @@ def load_permit_data():
         response = requests.get(wprdc_url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
         df_permits = pd.DataFrame(response.json()["result"]["records"])
         if df_permits.empty:
-            return gpd.GeoDataFrame(), loaded_at
-        response.raise_for_status()
-        payload = response.json()
-        records = payload["result"]["records"]
-        df_permits = pd.DataFrame(records)
-        if df_permits.empty:
             return gpd.GeoDataFrame()
         df_permits["cost"] = pd.to_numeric(df_permits.get("estimated_cost", 0), errors="coerce").fillna(0)
         lat_col = "latitude" if "latitude" in df_permits.columns else "y"
@@ -1411,40 +386,11 @@ def load_permit_data():
         )[lambda x: x["cost"] > 0]
     except Exception:
         return gpd.GeoDataFrame()
-        return gdf, loaded_at
-    except Exception:
-        return gpd.GeoDataFrame(), loaded_at
-        return gdf, {
-            "ok": True,
-            "partial": False,
-            "source": source_name,
-            "error": None,
-            "loaded_at": loaded_at,
-        }
-    except (requests.RequestException, ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
-        return gpd.GeoDataFrame(), {
-            "ok": False,
-            "partial": False,
-            "source": source_name,
-            "error": str(exc),
-            "loaded_at": loaded_at,
-        }
 
 
 # 3. True Polygon OSM Loaders (Live volatile source with bounded 24h TTL)
 @st.cache_data(ttl=86400)
 def load_osm_regional(query_str):
-def load_osm_regional(query_str: str):
-    if not query_str:
-        return gpd.GeoDataFrame()
-    try:
-        gdf = ox.features_from_place(query_str, tags=OSM_TAGS)
-        if not gdf.empty:
-            return gdf.to_crs(epsg=4326)
-    except Exception:
-        pass
-    return gpd.GeoDataFrame()
-    source_name = "OpenStreetMap (Regional)"
     if not query_str:
         return gpd.GeoDataFrame()
     try:
@@ -1461,14 +407,6 @@ def load_osm_tract(wkt_polygon):
     from shapely import wkt
 
     try:
-        gdf = ox.features_from_polygon(wkt.loads(wkt_polygon), tags=OSM_TAGS)
-        if not gdf.empty:
-            return gdf.to_crs(epsg=4326)
-    except Exception:
-        pass
-    return gpd.GeoDataFrame()
-    source_name = "OpenStreetMap (Tract)"
-    try:
         gdf = ox.features_from_polygon(wkt.loads(wkt_polygon), tags=osm_tags)
         if not gdf.empty:
             return gdf.to_crs(epsg=4326)
@@ -1484,93 +422,6 @@ def load_federal_boundaries(layer_type: str, snapshot_id: str, file_name: str) -
     if not snapshot_path.exists():
         return gpd.GeoDataFrame()
     return gpd.read_parquet(snapshot_path)
-# 4. Federal Boundaries
-@st.cache_data(ttl=86400)
-def load_federal_boundaries(layer_type: str, service_url: str):
-    source_name = "HUD Qualified Census Tracts (ArcGIS)" if layer_type == "QCT" else "Federal Opportunity Zones (ArcGIS)"
-    loaded_at = _utc_now_str()
-    out_fields = "GEOID,TRACT,NAME" if layer_type == "QCT" else "TRACT,STATE_NAME"
-    where_clause = "GEOID LIKE '42%'" if layer_type == "QCT" else "TRACT LIKE '42%'"
-    all_features = []
-    offset = 0
-    error_reason = None
-    while offset < 4000:
-        params = {
-            "where": where_clause,
-            "outFields": out_fields,
-            "resultRecordCount": 1000,
-            "resultOffset": offset,
-            "f": "geojson",
-        }
-        try:
-            response = requests.get(service_url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-            if response.ok:
-                features = response.json().get("features", [])
-                payload = response.json()
-                if isinstance(payload, dict) and "error" in payload:
-                    err_obj = payload["error"]
-                    if isinstance(err_obj, dict):
-                        msg = str(err_obj.get("message") or "").strip()
-                        code = err_obj.get("code")
-                        details = err_obj.get("details")
-                        if msg:
-                            error_reason = f"ArcGIS error {code}: {msg}" if code is not None else msg
-                        elif details:
-                            detail_str = "; ".join(str(d) for d in details) if isinstance(details, list) else str(details)
-                            error_reason = f"ArcGIS error {code}: {detail_str}" if code is not None else detail_str
-                        else:
-                            error_reason = f"ArcGIS error {code}" if code is not None else str(err_obj)
-                    else:
-                        error_reason = str(err_obj).strip() or "Unknown ArcGIS error"
-                    break
-                features = payload.get("features", [])
-                if not features:
-                    break
-                all_features.extend(features)
-                if len(features) < 1000:
-                    break
-                offset += 1000
-            else:
-                break
-        except Exception:
-            break
-    if all_features:
-        gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
-        if not gdf.empty:
-            gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
-            gdf["Designation"] = "HUD Distressed Area (QCT)" if layer_type == "QCT" else "Federal Opportunity Zone"
-            return gdf, loaded_at
-    return gpd.GeoDataFrame(), loaded_at
-                error_reason = f"HTTP {response.status_code}"
-                break
-        except (requests.RequestException, ValueError, KeyError, TypeError, OSError, RuntimeError) as exc:
-            error_reason = str(exc)
-            break
-    if all_features:
-        try:
-            gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
-            if not gdf.empty:
-                gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
-                gdf["Designation"] = "HUD Distressed Area (QCT)" if layer_type == "QCT" else "Federal Opportunity Zone"
-                is_partial = error_reason is not None
-                status = {
-                    "ok": not is_partial,
-                    "partial": is_partial,
-                    "source": source_name,
-                    "error": error_reason,
-                    "loaded_at": loaded_at,
-                }
-                return gdf, status
-        except (ValueError, KeyError, TypeError, RuntimeError) as exc:
-            error_reason = str(exc)
-    status = {
-        "ok": error_reason is None,
-        "partial": False,
-        "source": source_name,
-        "error": error_reason,
-        "loaded_at": loaded_at,
-    }
-    return gpd.GeoDataFrame(), status
 
 
 def score_investment_risk(gdf_mapped, gdf_qct, gdf_oz):
@@ -1638,183 +489,10 @@ def score_investment_risk(gdf_mapped, gdf_qct, gdf_oz):
     return scored, gdf_high_opp, gdf_high_risk
 
 
-
-@st.cache_data(ttl=86400)
-def load_scored_core_data(
-    xwalk_url: str,
-    start_wac_url: str,
-    end_wac_url: str,
-    tiger_tract_url: str,
-    acs_api_url: str,
-    acs_year: str,
-    acs_timeout_seconds: int,
-    has_api_key: bool,
-    qct_service_url: str,
-    oz_service_url: str,
-    _api_key: str = "",
-):
-    gdf_base, census_loaded_at = load_census_data(
-        xwalk_url,
-        start_wac_url,
-        end_wac_url,
-        tiger_tract_url,
-    )
-    acs_result = load_acs_home_values(
-        acs_api_url,
-        acs_year,
-        timeout_seconds=acs_timeout_seconds,
-        has_api_key=has_api_key,
-        _api_key=_api_key,
-    )
-    gdf_merged = merge_acs_home_values(gdf_base, acs_result, acs_year)
-    gdf_qct, qct_loaded_at = load_federal_boundaries("QCT", qct_service_url)
-    gdf_oz, oz_loaded_at = load_federal_boundaries("OZ", oz_service_url)
-    gdf_scored, gdf_high_opp, gdf_high_risk = score_investment_risk(gdf_merged, gdf_qct, gdf_oz)
-    timestamps = {
-        "census": census_loaded_at,
-        "qct": qct_loaded_at,
-        "oz": oz_loaded_at,
-    }
-    return gdf_scored, gdf_qct, gdf_oz, gdf_high_opp, gdf_high_risk, acs_result, timestamps
-
-
-def render_methodology_expander(
-    config: dict,
-    load_timestamps: dict,
-    acs_result: dict,
-    verified_tracts_count: int,
-    total_tracts_count: int,
-) -> None:
-    """Render the in-app Data Sources & Methodology expander with full provenance and I-O disclosures."""
-    with st.expander("📚 Data Sources & Methodology", expanded=False):
-        st.markdown("#### 1. Active Dataset Vintages, Endpoints & Cache Freshness")
-        st.markdown(
-            f"All remote data loaders use `@st.cache_data(ttl={config['cache_ttl_seconds']})` "
-            "(24-hour automatic refresh) and can be overridden via environment variables or Streamlit secrets."
-        )
-
-        sources_df = pd.DataFrame(
-            [
-                {
-                    "Dataset": "Census LODES8 WAC (Jobs & High-Wage)",
-                    "Active Vintage": f"{config['lodes_start_year']}–{config['lodes_end_year']}",
-                    "Endpoint / Source": config["lodes_end_wac_url"],
-                    "Loaded At": load_timestamps.get("census", "Not loaded"),
-                },
-                {
-                    "Dataset": "Census TIGER/Line Tracts (PA)",
-                    "Active Vintage": config["tiger_year"],
-                    "Endpoint / Source": config["tiger_tract_url"],
-                    "Loaded At": load_timestamps.get("census", "Not loaded"),
-                },
-                {
-                    "Dataset": "Census ACS 5-Year (B25077_001E Median Home Value)",
-                    "Active Vintage": config["acs_year"],
-                    "Endpoint / Source": config["acs_api_url"],
-                    "Loaded At": acs_result.get("loaded_at", "Not loaded"),
-                },
-                {
-                    "Dataset": "HUD Qualified Census Tracts (QCT)",
-                    "Active Vintage": config["qct_vintage"],
-                    "Endpoint / Source": config["qct_service_url"],
-                    "Loaded At": load_timestamps.get("qct", "Not loaded"),
-                },
-                {
-                    "Dataset": "Federal Opportunity Zones (OZ)",
-                    "Active Vintage": "Active ArcGIS FeatureServer",
-                    "Endpoint / Source": config["oz_service_url"],
-                    "Loaded At": load_timestamps.get("oz", "Not loaded"),
-                },
-                {
-                    "Dataset": "WPRDC Commercial Permits (Pittsburgh)",
-                    "Active Vintage": f"Resource {config['wprdc_resource_id']}",
-                    "Endpoint / Source": config["wprdc_url"],
-                    "Loaded At": load_timestamps.get("permits", "On-demand (Pittsburgh only)"),
-                },
-            ]
-        )
-        st.dataframe(sources_df, width="stretch", hide_index=True)
-
-        st.markdown("#### 2. Median Home Value Provenance & Fallback Disclosure")
-        acs_status = acs_result.get("status", "fallback")
-        if acs_status == "live":
-            st.markdown(
-                f"- **Primary Source (Active):** U.S. Census Bureau ACS {config['acs_year']} 5-Year Estimates, "
-                f"variable `B25077_001E` (Median Value of Owner-Occupied Housing Units). "
-                f"Verified live ACS values are loaded for **{verified_tracts_count:,} of {total_tracts_count:,}** Pennsylvania tracts."
-            )
-        else:
-            err_detail = (acs_result.get("error") or "API unreachable").rstrip(".")
-            st.markdown(
-                f"- **Primary Source (Unavailable — Fallback Active):** Live Census ACS {config['acs_year']} `B25077_001E` "
-                f"could not be retrieved ({err_detail}). "
-                f"All **{total_tracts_count:,}** tracts are currently using the labeled **Modeled Home Value Estimate**."
-            )
-        st.markdown(
-            "- **Fallback Formula (Labeled `Modeled Home Value Estimate`):** When the ACS API is unavailable or reports "
-            "suppressed/missing values (`<= 0` or null) for a tract, the app substitutes a synthetic linear proxy: "
-            "`clip(180,000 + 1,200 × high_wage_growth + 45 × baseline_jobs, 95,000, 650,000)`. "
-            "Fallback values are explicitly labeled as `Modeled Home Value Estimate` across map tooltips, the Tract Inspector, and Tab 1."
-        )
-
-        st.markdown("#### 3. Input-Output (I-O) Simulation Assumptions & Disclosures")
-        st.markdown(
-            "The projected impact tabs use **29 illustrative heuristic anchor profiles (`io_matrix`)** rather than live "
-            "BEA RIMS II, IMPLAN, or REMI econometric outputs. Figures should be treated as directional scenario planning assumptions:"
-        )
-        st.markdown(
-            f"- **Transit-Oriented Development (TOD) Synergy Multiplier (`{TOD_SYNERGY_MULTIPLIER:.2f}x`):** "
-            "Applied to direct, indirect, induced, retail, municipal tax, and housing appreciation outputs whenever both a "
-            "commercial/institutional anchor (Campus, Hospital, or Hub) and a transit/corridor anchor (Transit, BRT, Complete Streets, or Freight) are deployed together.\n"
-            f"- **Local Host vs. Regional Halo Capture Split (`{int(LOCAL_CAPTURE_SHARE * 100)}%` / `{int(HALO_CAPTURE_SHARE * 100)}%`):** "
-            f"`{LOCAL_CAPTURE_SHARE:.2f}` of indirect, induced, and retail spillover jobs are attributed to the host tract; "
-            f"`{HALO_CAPTURE_SHARE:.2f}` are attributed to surrounding halo tracts.\n"
-            f"- **Regional Halo Tax & Secondary Housing Factors (`{HALO_TAX_FACTOR:.2f}` / `{HALO_HOUSING_FACTOR:.2f}`):** "
-            f"Surrounding halo tracts are assumed to realize `{HALO_TAX_FACTOR:.2f}` (35%) of the host municipal tax lift "
-            f"and `{HALO_HOUSING_FACTOR:.2f}` (35%) of the host housing appreciation percentage.\n"
-            "- **Dynamic Spatial Halo Radii:** Base radii (Small: 1 mi / 1,609 m; Medium: 2 mi / 3,218 m; Large: 5 mi / 8,046 m) "
-            "are scaled by host tract area topology: Dense Urban (`< 2 km²`, `0.70x`), Suburban (`< 10 km²`, `1.0x`), "
-            "Exurban/Rural (`< 50 km²`, `2.0x`), and Deep Rural (`>= 50 km²`, `4.0x`)."
-        )
-
-        io_rows = [
-            {
-                "Anchor Profile": name,
-                "CapEx ($M)": vals["capex"],
-                "Construction Jobs": vals["const"],
-                "Direct Jobs": vals["direct"],
-                "Indirect Jobs": vals["indirect"],
-                "Induced Jobs": vals["induced"],
-                "Annual Tax Lift ($)": vals["tax"],
-                "Retail Jobs": vals["retail"],
-                "Housing Lift (%)": round(vals["housing"] * 100, 2),
-            }
-            for name, vals in IO_MATRIX.items()
-        ]
-        st.markdown("**Active `io_matrix` Anchor Profiles (29 profiles):**")
-        st.dataframe(pd.DataFrame(io_rows), width="stretch", hide_index=True)
-
-
-def render_data_load_error_banner(
-    title: str,
-    summary: str,
-    setup_hints: list[str],
-    retry_key: str,
-) -> None:
-    """Render a plain-language error banner with setup hints and a retry button."""
-    hints_md = "\n".join(f"- {hint}" for hint in setup_hints)
-    st.error(f"**{title}**\n\n{summary}\n\n**Next steps:**\n{hints_md}")
-    if st.button("Retry Data Load", key=retry_key):
-        st.cache_data.clear()
-        st.rerun()
-
 def _render_app() -> None:
     # Prevent OpenStreetMap from hanging the cloud server
     ox.settings.timeout = 20
 
-    st.set_page_config(page_title="PA Economic Gap Analysis", layout="wide")
-    inject_a11y_styles(theme="light")
-def main() -> None:
     st.set_page_config(page_title="PA Economic Gap Analysis", layout="wide")
     st.title("Pennsylvania Economic & Infrastructure Gap Analysis")
     sim_live_region = mount_live_region("econ-sim-status", politeness="polite")
@@ -1870,91 +548,6 @@ def main() -> None:
                 ]
                 st.session_state.selected_geoid = (
                     str(pgh_valid.iloc[0]["GEOID"]) if not pgh_valid.empty else str(gdf_mapped.iloc[0]["GEOID"])
-    load_timestamps = {}
-    with st.spinner(f"Loading {selected_region} Data & Compiling Spatial Matrices..."):
-        try:
-            gdf_base, load_timestamps["census"] = load_census_data(
-    loader_statuses = []
-    osm_context_ok = True
-    osm_context_error = None
-    with st.spinner(f"Loading {selected_region} Data & Compiling Spatial Matrices..."):
-        try:
-            (
-                gdf_mapped,
-                gdf_qct,
-                gdf_oz,
-                gdf_high_opp,
-                gdf_high_risk,
-                acs_result,
-                core_timestamps,
-            ) = load_scored_core_data(
-                data_config["lodes_xwalk_url"],
-                data_config["lodes_start_wac_url"],
-                data_config["lodes_end_wac_url"],
-                data_config["tiger_tract_url"],
-            )
-            acs_result = load_acs_home_values(
-                data_config["acs_api_url"],
-                data_config["acs_year"],
-                timeout_seconds=data_config["acs_timeout_seconds"],
-                has_api_key=bool(data_config["census_api_key"]),
-                _api_key=data_config["census_api_key"],
-            )
-            gdf_mapped = merge_acs_home_values(gdf_base, acs_result, data_config["acs_year"])
-            if not gdf_mapped.empty and st.session_state.selected_geoid not in set(gdf_mapped["GEOID"].astype(str)):
-                st.session_state.selected_geoid = str(gdf_mapped["GEOID"].iloc[0])
-
-            gdf_qct, load_timestamps["qct"] = load_federal_boundaries("QCT", data_config["qct_service_url"])
-            gdf_oz, load_timestamps["oz"] = load_federal_boundaries("OZ", data_config["oz_service_url"])
-            if selected_region == "Pittsburgh":
-                gdf_permits, load_timestamps["permits"] = load_permit_data(
-                    data_config["wprdc_url"], data_config["wprdc_resource_id"]
-                )
-            else:
-                gdf_permits = gpd.GeoDataFrame()
-
-            gdf_infra = load_osm_regional(region_query)
-            if gdf_infra.empty and not gdf_mapped.empty:
-                active_row = gdf_mapped[gdf_mapped["GEOID"] == st.session_state.selected_geoid]
-                data_config["acs_api_url"],
-                data_config["acs_year"],
-                data_config["acs_timeout_seconds"],
-                bool(data_config["census_api_key"]),
-                data_config["qct_service_url"],
-                data_config["oz_service_url"],
-                _api_key=data_config["census_api_key"],
-            )
-            gdf_mapped = merge_acs_home_values(gdf_base, acs_result, data_config["acs_year"])
-            if st.session_state.previous_region != selected_region:
-                if not gdf_mapped.empty:
-                    target_point = Point(region_coords[1], region_coords[0])
-                    containing_tract = gdf_mapped[gdf_mapped.contains(target_point)]
-                    if not containing_tract.empty:
-                        st.session_state.selected_geoid = str(containing_tract.iloc[0]["GEOID"])
-                    else:
-                        if gdf_mapped.crs is not None:
-                            target_pt_proj = gpd.GeoSeries([target_point], crs="EPSG:4326").to_crs(epsg=3857).iloc[0]
-                            centroids_proj = gdf_mapped.to_crs(epsg=3857).geometry.centroid
-                            nearest_idx = centroids_proj.distance(target_pt_proj).idxmin()
-                        else:
-                            nearest_idx = gdf_mapped.geometry.centroid.distance(target_point).idxmin()
-                        st.session_state.selected_geoid = str(gdf_mapped.loc[nearest_idx, "GEOID"])
-                st.session_state.previous_region = selected_region
-            if not gdf_mapped.empty and st.session_state.selected_geoid not in set(gdf_mapped["GEOID"].astype(str)):
-                st.session_state.selected_geoid = str(gdf_mapped["GEOID"].iloc[0])
-
-            gdf_qct, qct_status = load_federal_boundaries("QCT", data_config["qct_service_url"])
-            gdf_oz, oz_status = load_federal_boundaries("OZ", data_config["oz_service_url"])
-            load_timestamps["qct"] = qct_status["loaded_at"]
-            load_timestamps["oz"] = oz_status["loaded_at"]
-            loader_statuses.extend([qct_status, oz_status])
-            load_timestamps.update(core_timestamps)
-            if not gdf_mapped.empty and st.session_state.selected_geoid not in set(gdf_mapped["GEOID"].astype(str)):
-                st.session_state.selected_geoid = str(gdf_mapped["GEOID"].iloc[0])
-
-            if selected_region == "Pittsburgh":
-                gdf_permits, permits_status = load_permit_data(
-                    data_config["wprdc_url"], data_config["wprdc_resource_id"]
                 )
 
             gdf_permits = load_permit_data() if selected_region == "Pittsburgh" else gpd.GeoDataFrame()
@@ -1974,27 +567,6 @@ def main() -> None:
                     gdf_infra = load_osm_tract(buffered_wkt)
         except Exception as e:
             st.error(f"Failed to load core data: {e}")
-        except Exception:
-            logger.exception("Failed to load core Pennsylvania economic datasets")
-            render_data_load_error_banner(
-                title="Unable to load Pennsylvania Census and spatial datasets",
-                summary=(
-                    "The app could not retrieve or parse the live Census LEHD LODES8 or "
-                    "TIGER/Line tract files required to build the statewide map."
-                ),
-                setup_hints=[
-                    "Verify outbound internet access to `lehd.ces.census.gov` and `www2.census.gov`.",
-                    "Confirm system GIS libraries from `packages.txt` (`libspatialindex-dev`, `gdal-bin`, `libgdal-dev`) are installed.",
-                    "If using custom dataset vintage overrides or `CENSUS_API_KEY`, verify their values in your environment or `.streamlit/secrets.toml`.",
-                ],
-                retry_key="retry_core_data_load",
-            )
-                    gdf_infra, osm_tract_status = load_osm_tract(buffered_wkt)
-                    loader_statuses.append(osm_tract_status)
-                    osm_context_ok = osm_tract_status["ok"]
-                    osm_context_error = osm_tract_status["error"]
-        except Exception as exc:
-            st.error(f"Failed to load core data: {exc}")
             st.stop()
 
     # --- SEARCHABLE TRACT SELECTOR (SYNCED WITH selected_geoid & FLY-TO) ---
@@ -2074,37 +646,6 @@ def main() -> None:
 
     # --- DIAGNOSTIC EVALUATION ---
     gdf_mapped, gdf_high_opp, gdf_high_risk = score_investment_risk(gdf_mapped, gdf_qct, gdf_oz)
-    qct_ids = set(gdf_qct["GEOID"].astype(str)) if not gdf_qct.empty and "GEOID" in gdf_qct.columns else set()
-    oz_ids = set(gdf_oz["TRACT"].astype(str)) if not gdf_oz.empty and "TRACT" in gdf_oz.columns else set()
-    high_wage_threshold = np.percentile(gdf_mapped["high_wage_growth"].dropna(), 75)
-
-    def evaluate_investment_risk(row):
-        geoid, growth, high_wage = str(row["GEOID"]), row["job_growth"], row["high_wage_growth"]
-        is_distressed = (geoid in qct_ids) or (geoid in oz_ids) or any(geoid.endswith(t) for t in oz_ids)
-        job_str, hw_str = f"Net job change: {int(growth):+d}", f"High-Wage change: {int(high_wage):+d}"
-        if growth <= -30:
-            return f"⚠️ Severely Disadvantaged | {job_str} | {hw_str}."
-        elif is_distressed:
-            return (
-                f"🔴 High-Risk / Caution | {job_str} | {hw_str}."
-                if growth < -10
-                else f"🟡 Distressed / Stagnant | {job_str} | {hw_str}."
-                if growth < 20
-                else f"🟢 Distressed / High-Growth | {job_str} | {hw_str}."
-            )
-        else:
-            return (
-                f"🌟 High Opportunity Hub | {job_str} | {hw_str}."
-                if (high_wage >= high_wage_threshold and growth > 10)
-                else f"⚠️ Declining Standard Tract | {job_str} | {hw_str}."
-                if growth < -10
-                else f"⚪ Stable | {job_str} | {hw_str}."
-            )
-
-    gdf_mapped["Investment_Rating"] = gdf_mapped.apply(evaluate_investment_risk, axis=1)
-
-    gdf_high_opp = gdf_mapped[gdf_mapped["Investment_Rating"].str.contains("High Opportunity", na=False)].copy()
-    gdf_high_risk = gdf_mapped[gdf_mapped["Investment_Rating"].str.contains("High-Risk", na=False)].copy()
 
     # --- SIDEBAR ---
     st.sidebar.markdown("---")
@@ -2204,11 +745,6 @@ def main() -> None:
             vmin, vmax = min(global_p5, gdf_mapped[metric_col].min()), max(global_p95, gdf_mapped[metric_col].max())
             if vmin == vmax:
                 vmax += 1
-            colormap = cm.LinearColormap(colors=["#d73027", "#fee08b", "#1a9850"], vmin=vmin, vmax=vmax)
-            colormap.caption = f"Net Growth: {base_metric} (Absolute Statewide Scale)"
-            vmin, vmax = float(global_p5), float(global_p95)
-            if vmin == vmax:
-                vmax += 1
             colormap = cm.LinearColormap(colors=["#B2182B", "#F7F7F7", "#2166AC"], vmin=vmin, vmax=vmax)
             colormap.caption = f"Net Growth: {base_metric}"
 
@@ -2238,16 +774,6 @@ def main() -> None:
                         "fillColor": colormap(feature["properties"][metric_col])
                         if feature["properties"][metric_col] is not None
                         else "transparent",
-                    val = feature["properties"].get(metric_col)
-                    if val is not None and pd.notna(val):
-                        clamped_val = max(vmin, min(vmax, float(val)))
-                        fill_color = colormap(clamped_val)
-                    else:
-                        fill_color = "transparent"
-                    return {
-                        "fillColor": colormap(feature["properties"][metric_col])
-                        if feature["properties"][metric_col] is not None
-                        else "transparent",
                         "color": "#222222",
                         "weight": 0.8,
                         "fillOpacity": 0.80,
@@ -2256,7 +782,6 @@ def main() -> None:
             # User-Friendly Layer Name 1
             folium.GeoJson(
                 filtered_tracts,
-                name="Job Creation Heatmap (Census LEHD Net Job Growth)",
                 name="Job Growth Heatmap",
                 style_function=style_job_base,
                 tooltip=folium.features.GeoJsonTooltip(
@@ -2273,7 +798,6 @@ def main() -> None:
             ).add_to(m)
 
         # User-Friendly Layer Name 2
-        sim_group = folium.FeatureGroup(name="Simulated Interventions (Your Deployed Anchors)")
         sim_group = folium.FeatureGroup(name="Simulated Interventions")
         for geoid, mods in st.session_state.tract_modifications.items():
             if mods:
@@ -2281,11 +805,6 @@ def main() -> None:
                 if not tract_geom.empty:
                     centroid = tract_geom.geometry.centroid.iloc[0]
                     marker_desc = f"Simulated intervention marker for Census Tract {geoid}: {', '.join(mods)}"
-                    folium.Marker(
-                        location=[centroid.y, centroid.x],
-                        popup=f"Tract {geoid}: {', '.join(mods)}",
-                        tooltip=marker_desc,
-                        alt=marker_desc,
                     folium.Marker(
                         location=[centroid.y, centroid.x],
                         popup=f"Tract {geoid}: {', '.join(mods)}",
@@ -2300,9 +819,6 @@ def main() -> None:
             HeatMap(
                 [[row.geometry.y, row.geometry.x, row["cost"]] for idx, row in gdf_permits.iterrows()],
                 name="Capital Investment Permits",
-                [[row.geometry.y, row.geometry.x, row["cost"]] for _, row in gdf_permits.iterrows()],
-                name="Capital Investment Density (Recent Commercial Permits)",
-                name="Capital Investment (WPRDC)",
                 radius=15,
                 blur=10,
             ).add_to(m)
@@ -2311,7 +827,6 @@ def main() -> None:
         if show_high_opp and not gdf_high_opp.empty:
             folium.GeoJson(
                 gdf_high_opp,
-                name="High Opportunity Hubs (Top 25% Wage Growth Areas)",
                 name="High Opportunity Hubs",
                 style_function=lambda x: {
                     "color": "#7A4F00",
@@ -2324,7 +839,6 @@ def main() -> None:
         if show_high_risk and not gdf_high_risk.empty:
             folium.GeoJson(
                 gdf_high_risk,
-                name="High-Risk / Caution Zones (Declining Distressed Areas)",
                 name="High-Risk / Caution Zones",
                 style_function=lambda x: {
                     "color": "#B0003A",
@@ -2338,8 +852,6 @@ def main() -> None:
             folium.GeoJson(
                 gdf_qct,
                 name="Distressed Areas (QCT)",
-                name="HUD Qualified Census Tracts (Federal Low-Income Zones)",
-                name="Distressed Areas (HUD QCT)",
                 style_function=lambda x: {
                     "color": "#005F73",
                     "weight": 3.5,
@@ -2351,7 +863,6 @@ def main() -> None:
         if show_oz and not gdf_oz.empty:
             folium.GeoJson(
                 gdf_oz,
-                name="Federal Opportunity Zones (Tax Deferment Eligible)",
                 name="Opportunity Zones (OZ)",
                 style_function=lambda x: {
                     "color": "#3D2C8D",
@@ -2360,15 +871,6 @@ def main() -> None:
                     "fillOpacity": 0.20,
                 },
             ).add_to(m)
-
-        # Generate the Layer Control Checkbox FIRST...
-        folium.LayerControl(collapsed=False).add_to(m)
-
-        # ...And inject the Colormap Legend LAST so it doesn't show up as 'macro_element_div_4'
-        if colormap:
-            colormap.add_to(m)
-
-        map_output = st_folium(m, use_container_width=True, returned_objects=["last_clicked"], height=500)
 
         # Keep layer control collapsed by default so it does not obscure the map at 320px width
         folium.LayerControl(collapsed=True).add_to(m)
@@ -2407,8 +909,6 @@ def main() -> None:
                     if st.session_state.selected_geoid != clicked_geoid:
                         st.session_state.selected_geoid = clicked_geoid
                         st.rerun()
-    except Exception as e:
-        st.error(f"Map Rendering Error: {str(e)}")
     except Exception:
         logger.exception("Failed to render Folium economic gap map")
         render_data_load_error_banner(
@@ -2446,13 +946,6 @@ def main() -> None:
             f"Average net job growth ({lodes_vintage}): {avg_job_growth:+.1f}; "
             f"average high-wage growth: {avg_hw_growth:+.1f}; "
             f"average ACS B25077 median home value (non-suppressed tracts): {avg_home_str}."
-    if not filtered_tracts.empty:
-        avg_job_growth = filtered_tracts["job_growth"].mean()
-        avg_hw_growth = filtered_tracts["high_wage_growth"].mean()
-        avg_home_val = filtered_tracts["baseline_home_value"].mean()
-        tract_stats_str = (
-            f"Average net job growth: {avg_job_growth:+.1f}; average high-wage growth: {avg_hw_growth:+.1f}; "
-            f"average estimated home value: ${int(round(avg_home_val)):,}."
         )
     else:
         tract_stats_str = "No census tracts match the active filters."
@@ -2464,10 +957,6 @@ def main() -> None:
         f"{tract_stats_str} Active overlays: {overlays_str}. "
         f"Simulated interventions deployed on {deployed_tract_count} tract(s). "
         f"Currently selected tract: {st.session_state.selected_geoid}."
-    econ_summary_text = (
-        f"Region: {selected_region}. Objective: {analysis_mode}. Base metric: {base_metric}. "
-        f"Displaying {len(filtered_tracts):,} of {len(gdf_mapped):,} Pennsylvania census tracts. "
-        f"{tract_stats_str} Currently selected tract: {st.session_state.selected_geoid}."
     )
     render_viz_summary(
         "Pennsylvania Economic & Infrastructure Map Summary",
@@ -2507,23 +996,6 @@ def main() -> None:
             "job_growth": f"Total Job Growth ({lodes_vintage})",
             "high_wage_growth": f"High-Wage Growth ({lodes_vintage})",
             "median_home_value": "Median Home Value (ACS B25077)",
-    table_tracts = (
-        filtered_tracts[
-            ["GEOID", "baseline_jobs", "job_growth", "high_wage_growth", "baseline_home_value", "Investment_Rating"]
-        ].sort_values(by=metric_col, ascending=False)
-        if not filtered_tracts.empty
-        else pd.DataFrame()
-    )
-    render_accessible_table(
-        table_tracts,
-        caption="Filtered Pennsylvania Census Tracts (Economic & Infrastructure Metrics)",
-        columns=["GEOID", "baseline_jobs", "job_growth", "high_wage_growth", "baseline_home_value", "Investment_Rating"],
-        column_labels={
-            "GEOID": "Tract GEOID",
-            "baseline_jobs": f"Baseline Jobs ({data_config['lodes_end_year']})",
-            "job_growth": get_job_growth_label(data_config["lodes_start_year"], data_config["lodes_end_year"]),
-            "high_wage_growth": "High-Wage Growth",
-            "baseline_home_value": "Est. Home Value",
             "Investment_Rating": "Investment Rating",
         },
         formatters={
@@ -2531,14 +1003,11 @@ def main() -> None:
             "job_growth": lambda v: f"{int(v):+d}" if pd.notna(v) else "0",
             "high_wage_growth": lambda v: f"{int(v):+d}" if pd.notna(v) else "0",
             "median_home_value": format_home_value,
-            "baseline_home_value": lambda v: f"${int(round(v)):,}" if pd.notna(v) else "N/A",
         },
         page_size=15,
         key_prefix="econ_tracts_table",
         empty_message="No census tracts match the current filters.",
     )
-    except Exception as exc:
-        st.error(f"Map Rendering Error: {str(exc)}")
 
     # ==========================================
     # --- TRACT INSPECTOR & I-O DASHBOARD ---
@@ -2558,7 +1027,6 @@ def main() -> None:
             tract_centers[geoid_str] = (float(centroid_pt.y), float(centroid_pt.x))
 
     if tract_options:
-        # Synchronized keyboard & screen-reader tract selector (econ_keyboard_tract_selector)
         render_synced_selectbox(
             label="⌨️ Census Tract Selector (Search Filtered Tracts)",
             options=tract_options,
@@ -2678,11 +1146,6 @@ def main() -> None:
             )
             st.markdown("**🔍 Existing Infrastructure Context (OSM):**")
             if detected_features:
-            if not osm_context_ok:
-                st.warning(
-                    f"OpenStreetMap context is currently unavailable ({osm_context_error}). Existing commercial anchors could not be verified for this tract."
-                )
-            elif detected_features:
                 for feat in detected_features:
                     st.markdown(f"- ✅ Detected: `{feat}`")
             else:
@@ -2910,7 +1373,7 @@ def main() -> None:
                 }
                 for meta in datasets_meta.values()
             ]
-            st.dataframe(pd.DataFrame(provenance_rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(provenance_rows), width="stretch", hide_index=True)
 
             st.markdown("#### Illustrative Anchor Profile Matrix (`io_matrix` — 29 Profiles)")
             io_df = pd.DataFrame.from_dict(io_matrix, orient="index").reset_index()
@@ -2928,353 +1391,22 @@ def main() -> None:
                 }
             )
             io_df["Housing Lift (%)"] = (io_df["Housing Lift (%)"] * 100).round(1)
-            st.dataframe(io_df, use_container_width=True, hide_index=True)
-        ).add_to(m)
+            st.dataframe(io_df, width="stretch", hide_index=True)
 
-    # User-Friendly Layer Name 2
-    sim_group = folium.FeatureGroup(name="Simulated Interventions (Your Deployed Anchors)")
-    for geoid, mods in st.session_state.tract_modifications.items():
-        if mods:
-            tract_geom = gdf_mapped[gdf_mapped['GEOID'].astype(str) == geoid]
-            if not tract_geom.empty:
-                centroid = tract_geom.geometry.centroid.iloc[0]
-                marker_desc = f"Simulated intervention marker for Census Tract {geoid}: {', '.join(mods)}"
-                folium.Marker(
-                    location=[centroid.y, centroid.x],
-                    popup=f"Tract {geoid}: {', '.join(mods)}",
-                    tooltip=marker_desc,
-                    alt=marker_desc,
-                    icon=folium.Icon(color='green', icon='industry', prefix='fa'),
-                ).add_to(sim_group)
-    sim_group.add_to(m)
 
-    # User-Friendly Layer Name 3
-    if show_permits and not gdf_permits.empty: 
-        HeatMap([[row.geometry.y, row.geometry.x, row['cost']] for idx, row in gdf_permits.iterrows()], name="Capital Investment Density (Recent Commercial Permits)", radius=15, blur=10).add_to(m)
-        
-    # User-Friendly Layer Names 4 - 7
-    if show_high_opp and not gdf_high_opp.empty: folium.GeoJson(gdf_high_opp, name="High Opportunity Hubs (Top 25% Wage Growth, short-dash border)", style_function=lambda x: {'color': '#7A4F00', 'weight': 3.0, 'fillColor': '#7A4F00', 'fillOpacity': 0.20, 'dashArray': '2, 3'}).add_to(m)
-    if show_high_risk and not gdf_high_risk.empty: folium.GeoJson(gdf_high_risk, name="High-Risk / Caution Zones (Declining Distressed, long-dash border)", style_function=lambda x: {'color': '#B0003A', 'weight': 3.5, 'fillColor': '#B0003A', 'fillOpacity': 0.20, 'dashArray': '8, 4'}).add_to(m)
-    if show_qct and not gdf_qct.empty: folium.GeoJson(gdf_qct, name="HUD Qualified Census Tracts (Low-Income Zones, dot-dash border)", style_function=lambda x: {'color': '#005F73', 'weight': 3.5, 'fillColor': '#005F73', 'fillOpacity': 0.20, 'dashArray': '8, 3, 2, 3'}).add_to(m)
-    if show_oz and not gdf_oz.empty: folium.GeoJson(gdf_oz, name="Federal Opportunity Zones (Tax Deferment Eligible, solid border)", style_function=lambda x: {'color': '#3D2C8D', 'weight': 3.5, 'fillColor': '#3D2C8D', 'fillOpacity': 0.20}).add_to(m)
-
-    # Generate the Layer Control Checkbox FIRST...
-    folium.LayerControl(collapsed=False).add_to(m)
-    
-    # ...And inject the Colormap Legend LAST so it doesn't show up as 'macro_element_div_4'
-    if colormap:
-        colormap.add_to(m)
-
-    map_output = st_folium(m, width=None, returned_objects=['last_clicked'], height=500)
-
-    if map_output and map_output.get('last_clicked'):
-        click_lat, click_lng = map_output['last_clicked']['lat'], map_output['last_clicked']['lng']
-        click_sig = (round(float(click_lat), 6), round(float(click_lng), 6))
-        if click_sig != st.session_state.get("econ_map_last_click"):
-            st.session_state["econ_map_last_click"] = click_sig
-            containing_tract = gdf_mapped[gdf_mapped.contains(Point(click_lng, click_lat))]
-            if not containing_tract.empty:
-                clicked_geoid = str(containing_tract.iloc[0]['GEOID'])
-                st.session_state["econ_tract_source"] = "map"
-                st.session_state["econ_tract_selector"] = clicked_geoid
-                if st.session_state.selected_geoid != clicked_geoid:
-                    st.session_state.selected_geoid = clicked_geoid
-                    st.rerun()
-except Exception as e:
-    st.error(f"Map Rendering Error: {str(e)}")
-
-# ==========================================
-# --- ACCESSIBLE MAP SUMMARY & TABLE ---
-# ==========================================
-active_overlays = []
-if show_permits and not gdf_permits.empty:
-    active_overlays.append(f"Capital Investment Permits ({len(gdf_permits):,})")
-if show_high_opp and not gdf_high_opp.empty:
-    active_overlays.append(f"High Opportunity Hubs ({len(gdf_high_opp):,})")
-if show_high_risk and not gdf_high_risk.empty:
-    active_overlays.append(f"High-Risk Zones ({len(gdf_high_risk):,})")
-if show_qct and not gdf_qct.empty:
-    active_overlays.append(f"HUD QCTs ({len(gdf_qct):,})")
-if show_oz and not gdf_oz.empty:
-    active_overlays.append(f"Opportunity Zones ({len(gdf_oz):,})")
-
-deployed_tract_count = sum(1 for mods in st.session_state.tract_modifications.values() if mods)
-if not filtered_tracts.empty:
-    avg_job_growth = filtered_tracts['job_growth'].mean()
-    avg_hw_growth = filtered_tracts['high_wage_growth'].mean()
-    valid_home_vals = filtered_tracts['median_home_value'].dropna()
-    avg_home_str = f"${int(round(valid_home_vals.mean())):,}" if not valid_home_vals.empty else ACS_UNAVAILABLE_LABEL
-    tract_stats_str = (
-        f"Average net job growth ({lodes_vintage}): {avg_job_growth:+.1f}; "
-        f"average high-wage growth: {avg_hw_growth:+.1f}; "
-        f"average ACS B25077 median home value (non-suppressed tracts): {avg_home_str}."
-    )
-else:
-    tract_stats_str = "No census tracts match the active filters."
-
-overlays_str = ", ".join(active_overlays) if active_overlays else "None"
-econ_summary_text = (
-    f"Region: {selected_region}. Objective: {analysis_mode}. Base metric: {base_metric}. "
-    f"Displaying {len(filtered_tracts):,} of {len(gdf_mapped):,} Pennsylvania census tracts. "
-    f"{tract_stats_str} Active overlays: {overlays_str}. "
-    f"Simulated interventions deployed on {deployed_tract_count} tract(s). "
-    f"Currently selected tract: {st.session_state.selected_geoid}."
-)
-render_viz_summary(
-    "Pennsylvania Economic & Infrastructure Map Summary",
-    econ_summary_text,
-    region_label="Pennsylvania Economic and Infrastructure Map Summary",
-)
-
-tract_search = st.text_input(
-    "Filter Companion Tract Table by GEOID or Rating",
-    value="",
-    key="econ_tract_table_search",
-    help="Type a Census Tract GEOID or rating keyword to narrow the companion data table.",
-)
-table_tracts = (
-    filtered_tracts[['GEOID', 'baseline_jobs', 'job_growth', 'high_wage_growth', 'median_home_value', 'Investment_Rating']].copy()
-    if not filtered_tracts.empty
-    else pd.DataFrame()
-)
-if not table_tracts.empty and tract_search.strip():
-    q = tract_search.strip().lower()
-    table_tracts = table_tracts[
-        table_tracts['GEOID'].astype(str).str.lower().str.contains(q, na=False)
-        | table_tracts['Investment_Rating'].astype(str).str.lower().str.contains(q, na=False)
-    ]
-if not table_tracts.empty:
-    table_tracts = table_tracts.sort_values(by=metric_col, ascending=False)
-
-render_accessible_table(
-    table_tracts,
-    caption="Filtered Pennsylvania Census Tracts (Economic & Infrastructure Metrics)",
-    columns=['GEOID', 'baseline_jobs', 'job_growth', 'high_wage_growth', 'median_home_value', 'Investment_Rating'],
-    column_labels={
-        'GEOID': 'Tract GEOID',
-        'baseline_jobs': f'Baseline Jobs ({lodes_end_year})',
-        'job_growth': f'Total Job Growth ({lodes_vintage})',
-        'high_wage_growth': f'High-Wage Growth ({lodes_vintage})',
-        'median_home_value': 'Median Home Value (ACS B25077)',
-        'Investment_Rating': 'Investment Rating',
-    },
-    formatters={
-        'baseline_jobs': lambda v: f"{int(v):,}" if pd.notna(v) else "0",
-        'job_growth': lambda v: f"{int(v):+d}" if pd.notna(v) else "0",
-        'high_wage_growth': lambda v: f"{int(v):+d}" if pd.notna(v) else "0",
-        'median_home_value': format_home_value,
-    },
-    page_size=15,
-    key_prefix="econ_tracts_table",
-    empty_message="No census tracts match the current filters.",
-)
-
-# ==========================================
-# --- TRACT INSPECTOR & I-O DASHBOARD ---
-# ==========================================
-st.markdown("---")
-render_heading(f"Interactive Tract Inspector (Selected Tract: {st.session_state.selected_geoid})", level=2, emoji="📍")
-
-tract_options = []
-tract_labels = {}
-tract_centers = {}
-if not filtered_tracts.empty:
-    for _, t_row in filtered_tracts.sort_values("GEOID").iterrows():
-        geoid_str = str(t_row["GEOID"])
-        tract_options.append(geoid_str)
-        tract_labels[geoid_str] = (
-            f"Tract {geoid_str} — {t_row.get('Investment_Rating', '')}"
-        )
-        centroid_pt = t_row.geometry.centroid
-        tract_centers[geoid_str] = (float(centroid_pt.y), float(centroid_pt.x))
-
-if tract_options:
-    render_synced_selectbox(
-        label="⌨️ Census Tract Selector (Search Filtered Tracts)",
-        options=tract_options,
-        format_func=lambda g: tract_labels.get(g, f"Tract {g}"),
-        state_prefix="econ_tract",
-        selector_key="econ_tract_selector",
-        placeholder=f"Current: {st.session_state.selected_geoid} — Type a GEOID or rating to switch tracts...",
-        help_text="Keyboard-accessible alternative to clicking census tracts on the map. Selecting a tract highlights and centers it on the map.",
-        center_lookup=tract_centers,
-        map_key_prefix="econ_map_view",
-        focus_min_zoom=12.0,
-        external_state_key="selected_geoid",
-    )
-    if not table_tracts.empty:
-        table_geoids = table_tracts['GEOID'].astype(str).tolist()
-        if str(st.session_state.selected_geoid) not in table_geoids:
-            table_geoids.insert(0, str(st.session_state.selected_geoid))
-        chosen_table_geoid = st.selectbox(
-            "Select Census Tract from Filtered Companion Table (Keyboard & Screen Reader Selector)",
-            options=table_geoids,
-            index=table_geoids.index(str(st.session_state.selected_geoid)),
-            format_func=lambda g: tract_labels.get(g, f"Tract {g}"),
-            key="econ_keyboard_tract_selector",
-            help="Use keyboard arrows and Enter to jump to any tract shown in the companion table.",
-        )
-        if chosen_table_geoid != st.session_state.selected_geoid:
-            st.session_state.selected_geoid = chosen_table_geoid
-            st.rerun()
-else:
-    st.info("No census tracts match the current filter. Adjust sidebar filters to populate the keyboard tract selector.")
-
-selected_row = gdf_mapped[gdf_mapped['GEOID'].astype(str) == st.session_state.selected_geoid]
-
-if not selected_row.empty:
-    row_data = selected_row.iloc[0]
-    base_j, base_val = row_data['baseline_jobs'], row_data['median_home_value']
-    base_val_display = format_home_value(base_val)
-    
-    detected_features = []
-    if not gdf_infra.empty:
-        active_geom = selected_row.geometry.iloc[0]
-        local_infra = gdf_infra[gdf_infra.intersects(active_geom)]
-        for _, row in local_infra.iterrows():
-            val = row.get('amenity') or row.get('healthcare') or row.get('shop')
-            if pd.notna(val):
-                detected_features.append(str(val).replace('_', ' ').title())
-    detected_features = list(set(detected_features))
-    
-    jg = int(row_data['job_growth'])
-    if jg <= -50: trend_word, trend_color = "Severe Historical Decline", "red"
-    elif jg < 0: trend_word, trend_color = "Contracting Job Market", "orange"
-    elif jg == 0: trend_word, trend_color = "Stagnant Market", "gray"
-    elif jg < 50: trend_word, trend_color = "Moderate Growth", "green"
-    else: trend_word, trend_color = "Rapid Economic Expansion", "green"
-
-    has_med = any(x in detected_features for x in ['Hospital', 'Clinic', 'Dentist', 'Doctors', 'Pharmacy'])
-    has_food = any(x in detected_features for x in ['Supermarket', 'Convenience', 'Mall'])
-    has_edu = any(x in detected_features for x in ['University', 'College'])
-    has_fin = any(x in detected_features for x in ['Bank'])
-
-    if base_j > 3000:
-        if has_med and not has_edu: likely_anchor, dream_anchor = "Medium / Regional-Scale College / University", "Large / Enterprise Mega-Scale Tech Campus"
-        elif has_edu and not has_med: likely_anchor, dream_anchor = "Medium / Regional Hospital", "Large / Enterprise Mega-Scale Advanced Manufacturing"
-        else: likely_anchor, dream_anchor = "Medium / Regional Bus Rapid Transit (BRT)", "Large / Enterprise Smart Freight Corridor"
-    elif base_j > 800:
-        if has_food and has_fin: likely_anchor, dream_anchor = "Small / Community-Scale Childcare Facility", "Medium / Regional Hospital"
-        elif has_food and not has_fin: likely_anchor, dream_anchor = "Small / Community-Scale Bank", "Medium / Regional-Scale Tech / R&D Campus"
-        else: likely_anchor, dream_anchor = "Small / Community-Scale Grocery Store", "Large / Enterprise Mega-Scale Hospital"
-    else:
-        if has_food: likely_anchor, dream_anchor = "Small / Community EV Charging Hub", "Medium / Regional-Scale Advanced Manufacturing"
-        else: likely_anchor, dream_anchor = "Small / Community-Scale Childcare", "Small / Community-Scale Bank"
-
-    col_info, col_controls = st.columns([1, 1.2])
-    
-    with col_info:
-        st.markdown(
-            f"- **Baseline Jobs ({lodes_end_year}):** `{int(base_j):,}`\n"
-            f"- **Job Growth ({lodes_vintage}):** `{jg:+d}` (:{trend_color}[{trend_word}])\n"
-            f"- **Median Home Value (ACS `B25077_001E`):** `{base_val_display}`"
-        )
-        st.markdown(f"**🔍 Existing Infrastructure Context (OSM):**")
-        if detected_features:
-            for feat in detected_features: st.markdown(f"- ✅ Detected: `{feat}`")
-        else:
-            st.markdown("- *No major commercial anchors detected via OpenStreetMap in this specific block.*")
-        st.success(f"**Highly Probable Fit (Based on OSM gaps):** {likely_anchor}")
-        st.info(f"**Dream Catalyst Scenario:** {dream_anchor}")
-
-    with col_controls:
-        current_mods = st.session_state.tract_modifications.get(st.session_state.selected_geoid, [])
-        feature_options = [
-            "Small / Community-Scale Hospital / Medical Center", "Medium / Regional-Scale Hospital / Medical Center", "Large / Enterprise Mega-Scale Hospital / Medical Center",
-            "Small / Community-Scale Grocery Store / Supermarket", "Medium / Regional-Scale Grocery Store / Supermarket", "Large / Enterprise Mega-Scale Grocery Store / Supermarket",
-            "Small / Community-Scale College / University", "Medium / Regional-Scale College / University", "Large / Enterprise Mega-Scale College / University",
-            "Small / Community-Scale Fulfillment / Logistics Hub", "Medium / Regional-Scale Fulfillment / Logistics Hub", "Large / Enterprise Mega-Scale Fulfillment / Logistics Hub",
-            "Small / Community-Scale Bank / Financial Institution", "Medium / Regional-Scale Bank / Financial Institution", "Large / Enterprise Mega-Scale Bank / Financial Institution",
-            "Small / Community-Scale Childcare Facility", "Medium / Regional-Scale Childcare Facility", "Large / Enterprise Mega-Scale Childcare Facility",
-            "Small / Community-Scale Advanced Manufacturing", "Medium / Regional-Scale Advanced Manufacturing", "Large / Enterprise Mega-Scale Advanced Manufacturing",
-            "Small / Community-Scale Tech / R&D Campus", "Medium / Regional-Scale Tech / R&D Campus", "Large / Enterprise Mega-Scale Tech / R&D Campus",
-            "Small / Community EV Charging & Micro-Grid Hub", "Medium / Regional Complete Streets & Pedestrianization", "Medium / Regional Bus Rapid Transit (BRT) Corridor",
-            "Large / Enterprise Smart Freight Corridor", "Large / Enterprise High-Speed Rail & Transit Hub"
-        ]
-        
-        with st.form(key=f"sim_form_{st.session_state.selected_geoid}"):
-            selected_adds = st.multiselect("Select Anchors to Deploy:", options=feature_options, default=current_mods)
-            c1, c2 = st.columns([1, 1])
-            run_sim = c1.form_submit_button("🚀 Load Simulation")
-            clear_sim = c2.form_submit_button("🗑️ Clear Tract")
-
-        if run_sim:
-            st.session_state.tract_modifications[st.session_state.selected_geoid] = selected_adds
-            st.rerun()
-        if clear_sim:
-            st.session_state.tract_modifications[st.session_state.selected_geoid] = []
-            st.rerun()
-
-    # --- I-O MATH ---
-    st.markdown("---")
-    render_heading("Projected Input-Output (I-O) Impact", level=2, emoji="📊")
-    
-    io_matrix = {
-        "Small / Community-Scale Hospital / Medical Center": {"capex": 15, "const": 45, "direct": 50, "indirect": 15, "induced": 20, "tax": 450000, "retail": 12, "housing": 0.025},
-        "Medium / Regional-Scale Hospital / Medical Center": {"capex": 150, "const": 400, "direct": 300, "indirect": 120, "induced": 150, "tax": 3500000, "retail": 75, "housing": 0.080},
-        "Large / Enterprise Mega-Scale Hospital / Medical Center": {"capex": 500, "const": 1400, "direct": 700, "indirect": 350, "induced": 420, "tax": 12000000, "retail": 190, "housing": 0.160},
-        "Small / Community-Scale Grocery Store / Supermarket": {"capex": 2, "const": 10, "direct": 25, "indirect": 6, "induced": 10, "tax": 60000, "retail": 5, "housing": 0.015},
-        "Medium / Regional-Scale Grocery Store / Supermarket": {"capex": 18, "const": 50, "direct": 90, "indirect": 28, "induced": 35, "tax": 280000, "retail": 22, "housing": 0.045},
-        "Large / Enterprise Mega-Scale Grocery Store / Supermarket": {"capex": 45, "const": 120, "direct": 210, "indirect": 75, "induced": 85, "tax": 750000, "retail": 55, "housing": 0.075},
-        "Small / Community-Scale College / University": {"capex": 40, "const": 110, "direct": 120, "indirect": 45, "induced": 70, "tax": 150000, "retail": 40, "housing": 0.050},
-        "Medium / Regional-Scale College / University": {"capex": 180, "const": 500, "direct": 350, "indirect": 160, "induced": 240, "tax": 600000, "retail": 120, "housing": 0.100},
-        "Large / Enterprise Mega-Scale College / University": {"capex": 600, "const": 1800, "direct": 800, "indirect": 420, "induced": 650, "tax": 2200000, "retail": 320, "housing": 0.180},
-        "Small / Community-Scale Fulfillment / Logistics Hub": {"capex": 25, "const": 70, "direct": 75, "indirect": 30, "induced": 25, "tax": 400000, "retail": 14, "housing": 0.020},
-        "Medium / Regional-Scale Fulfillment / Logistics Hub": {"capex": 120, "const": 350, "direct": 250, "indirect": 115, "induced": 90, "tax": 1800000, "retail": 50, "housing": 0.060},
-        "Large / Enterprise Mega-Scale Fulfillment / Logistics Hub": {"capex": 350, "const": 1000, "direct": 500, "indirect": 260, "induced": 190, "tax": 4500000, "retail": 110, "housing": 0.110},
-        "Small / Community-Scale Bank / Financial Institution": {"capex": 2, "const": 8, "direct": 6, "indirect": 2, "induced": 3, "tax": 25000, "retail": 1, "housing": 0.005},
-        "Medium / Regional-Scale Bank / Financial Institution": {"capex": 10, "const": 30, "direct": 22, "indirect": 8, "induced": 10, "tax": 150000, "retail": 4, "housing": 0.020},
-        "Large / Enterprise Mega-Scale Bank / Financial Institution": {"capex": 75, "const": 250, "direct": 180, "indirect": 75, "induced": 90, "tax": 1200000, "retail": 25, "housing": 0.055},
-        "Small / Community-Scale Childcare Facility": {"capex": 0.3, "const": 3, "direct": 8, "indirect": 2, "induced": 3, "tax": 8000, "retail": 2, "housing": 0.010},
-        "Medium / Regional-Scale Childcare Facility": {"capex": 2, "const": 15, "direct": 28, "indirect": 8, "induced": 12, "tax": 45000, "retail": 6, "housing": 0.025},
-        "Large / Enterprise Mega-Scale Childcare Facility": {"capex": 8, "const": 40, "direct": 85, "indirect": 25, "induced": 35, "tax": 180000, "retail": 18, "housing": 0.050},
-        "Small / Community-Scale Advanced Manufacturing": {"capex": 20, "const": 60, "direct": 40, "indirect": 35, "induced": 20, "tax": 200000, "retail": 8, "housing": 0.030},
-        "Medium / Regional-Scale Advanced Manufacturing": {"capex": 85, "const": 250, "direct": 180, "indirect": 160, "induced": 85, "tax": 900000, "retail": 35, "housing": 0.075},
-        "Large / Enterprise Mega-Scale Advanced Manufacturing": {"capex": 400, "const": 1100, "direct": 600, "indirect": 550, "induced": 320, "tax": 3800000, "retail": 140, "housing": 0.140},
-        "Small / Community-Scale Tech / R&D Campus": {"capex": 12, "const": 35, "direct": 60, "indirect": 15, "induced": 45, "tax": 350000, "retail": 18, "housing": 0.040},
-        "Medium / Regional-Scale Tech / R&D Campus": {"capex": 80, "const": 220, "direct": 300, "indirect": 80, "induced": 240, "tax": 1600000, "retail": 90, "housing": 0.110},
-        "Large / Enterprise Mega-Scale Tech / R&D Campus": {"capex": 300, "const": 850, "direct": 950, "indirect": 260, "induced": 750, "tax": 5500000, "retail": 280, "housing": 0.210},
-        "Small / Community EV Charging & Micro-Grid Hub": {"capex": 5, "const": 15, "direct": 5, "indirect": 5, "induced": 5, "tax": 40000, "retail": 10, "housing": 0.015},
-        "Medium / Regional Complete Streets & Pedestrianization": {"capex": 45, "const": 150, "direct": 20, "indirect": 15, "induced": 50, "tax": 800000, "retail": 350, "housing": 0.060}, 
-        "Medium / Regional Bus Rapid Transit (BRT) Corridor": {"capex": 120, "const": 400, "direct": 150, "indirect": 60, "induced": 90, "tax": 1500000, "retail": 200, "housing": 0.080},
-        "Large / Enterprise Smart Freight Corridor": {"capex": 600, "const": 1800, "direct": 150, "indirect": 800, "induced": 200, "tax": 5000000, "retail": 100, "housing": 0.050}, 
-        "Large / Enterprise High-Speed Rail & Transit Hub": {"capex": 800, "const": 2500, "direct": 400, "indirect": 200, "induced": 300, "tax": 8000000, "retail": 500, "housing": 0.250}
-    }
-    
-    tot_capex, tot_const, tot_direct, tot_indirect, tot_induced, tot_tax, tot_retail, tot_housing_pct = 0, 0, 0, 0, 0, 0, 0, 0.0
-    has_commercial, has_transit, max_build_years = False, False, 1 
-    job_categories = set()
+def render_data_load_error_banner(
+    title: str,
+    summary: str,
+    setup_hints: list[str],
+    retry_key: str,
+) -> None:
+    """Render a plain-language error banner with setup hints and a retry button."""
+    hints_md = "\n".join(f"- {hint}" for hint in setup_hints)
+    st.error(f"**{title}**\n\n{summary}\n\n**Next steps:**\n{hints_md}")
+    if st.button("Retry Data Load", key=retry_key):
+        st.cache_data.clear()
+        st.rerun()
 
 
 if __name__ == "__main__":
     _render_app()
-        st.markdown("#### Snapshot Data Provenance (`data/data_manifest.json`)")
-        provenance_rows = [
-            {
-                "Dataset": meta["name"],
-                "Vintage": meta["vintage"],
-                "Source Agency": meta["source_agency"],
-                "Records": meta["record_count"],
-                "Refreshed (UTC)": meta["refreshed_at_utc"],
-            }
-            for meta in datasets_meta.values()
-        ]
-        st.dataframe(pd.DataFrame(provenance_rows), width="stretch", hide_index=True)
-
-        st.markdown("#### Illustrative Anchor Profile Matrix (`io_matrix` — 29 Profiles)")
-        io_df = pd.DataFrame.from_dict(io_matrix, orient="index").reset_index()
-        io_df = io_df.rename(
-            columns={
-                "index": "Anchor Profile",
-                "capex": "CapEx ($M)",
-                "const": "Construction Jobs",
-                "direct": "Direct Jobs",
-                "indirect": "Indirect Jobs",
-                "induced": "Induced Jobs",
-                "tax": "Annual Tax Lift ($)",
-                "retail": "Retail Jobs",
-                "housing": "Housing Lift (%)",
-            }
-        )
-        io_df["Housing Lift (%)"] = (io_df["Housing Lift (%)"] * 100).round(1)
-        st.dataframe(io_df, width="stretch", hide_index=True)
