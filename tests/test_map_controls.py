@@ -23,11 +23,9 @@ def test_layer_control_is_collapsed_by_default():
             if isinstance(func, ast.Attribute) and func.attr == "LayerControl":
                 layer_control_calls.append(node)
 
-    assert len(layer_control_calls) == 1
-    collapsed_kw = [kw for kw in layer_control_calls[0].keywords if kw.arg == "collapsed"]
-    assert len(collapsed_kw) == 1
-    assert isinstance(collapsed_kw[0].value, ast.Constant)
-    assert collapsed_kw[0].value.value is True
+    # PR #23 intentionally removes the duplicate non-persistent Folium LayerControl
+    # from the map canvas in favor of a single persistent sidebar Map Overlays panel.
+    assert len(layer_control_calls) == 0
 
 
 def test_overlay_layer_names_are_concise():
