@@ -9,6 +9,7 @@ import branca.colormap as cm
 from shapely.geometry import Point
 from folium.plugins import HeatMap
 from streamlit_folium import st_folium
+from lodes_aggregation import aggregate_wac_chunks, build_xwalk_map
 
 # Prevent OpenStreetMap from hanging the cloud server
 ox.settings.timeout = 20
@@ -43,15 +44,19 @@ region_query = REGIONS[selected_region]["query"]
 def load_census_data():
     base_url = "https://lehd.ces.census.gov/data/lodes/LODES8/pa"
     xwalk = pd.read_csv(f"{base_url}/pa_xwalk.csv.gz", usecols=['tabblk2020', 'trct'], dtype=str)
-    
-    tract_21, tract_16 = pd.DataFrame(), pd.DataFrame()
-    for chunk in pd.read_csv(f"{base_url}/wac/pa_wac_S000_JT00_2021.csv.gz", usecols=['w_geocode', 'C000', 'CE03'], dtype={'w_geocode': str}, chunksize=50000):
-        tract_21 = pd.concat([tract_21, chunk.merge(xwalk, left_on='w_geocode', right_on='tabblk2020').groupby('trct')[['C000', 'CE03']].sum().reset_index()]).groupby('trct').sum().reset_index()
-        
-    for chunk in pd.read_csv(f"{base_url}/wac/pa_wac_S000_JT00_2016.csv.gz", usecols=['w_geocode', 'C000', 'CE03'], dtype={'w_geocode': str}, chunksize=50000):
-        tract_16 = pd.concat([tract_16, chunk.merge(xwalk, left_on='w_geocode', right_on='tabblk2020').groupby('trct')[['C000', 'CE03']].sum().reset_index()]).groupby('trct').sum().reset_index()
-    
-    del xwalk 
+    xwalk_map = build_xwalk_map(xwalk)
+    del xwalk
+
+    tract_21 = aggregate_wac_chunks(
+        pd.read_csv(f"{base_url}/wac/pa_wac_S000_JT00_2021.csv.gz", usecols=['w_geocode', 'C000', 'CE03'], dtype={'w_geocode': str}, chunksize=50000),
+        xwalk_map,
+    )
+    tract_16 = aggregate_wac_chunks(
+        pd.read_csv(f"{base_url}/wac/pa_wac_S000_JT00_2016.csv.gz", usecols=['w_geocode', 'C000', 'CE03'], dtype={'w_geocode': str}, chunksize=50000),
+        xwalk_map,
+    )
+
+    del xwalk_map
     df_jobs = pd.merge(tract_21, tract_16, on='trct', suffixes=('_21', '_16'), how='outer').fillna(0)
     df_jobs['job_growth'] = df_jobs['C000_21'] - df_jobs['C000_16']
     df_jobs['high_wage_growth'] = df_jobs['CE03_21'] - df_jobs['CE03_16']
