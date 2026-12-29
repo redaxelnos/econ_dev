@@ -2,7 +2,6 @@ import sys
 from pathlib import Path
 
 import geopandas as gpd
-import numpy as np
 import pytest
 from shapely.geometry import Polygon
 
@@ -98,9 +97,7 @@ class TestComputeIOImpact:
             + res["tot_retail"] * 0.40
         )
         expected_halo_jobs = (
-            res["tot_indirect"] * 0.60
-            + res["tot_induced"] * 0.60
-            + res["tot_retail"] * 0.60
+            res["tot_indirect"] * 0.60 + res["tot_induced"] * 0.60 + res["tot_retail"] * 0.60
         )
         assert res["primary_jobs_created"] == pytest.approx(expected_primary_jobs)
         assert res["primary_proj_jobs"] == pytest.approx(1000 + expected_primary_jobs)

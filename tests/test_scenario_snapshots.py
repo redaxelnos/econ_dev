@@ -48,7 +48,11 @@ def _make_sample_gdf() -> gpd.GeoDataFrame:
 class TestSnapshotCRUDAndIsolation:
     def test_save_rejects_empty_and_duplicate_names_without_overwriting(self):
         snapshots = {}
-        ok_empty, msg_empty = save_scenario_snapshot(snapshots, "   ", {"42003010301": ["Small / Community-Scale Bank / Financial Institution"]})
+        ok_empty, msg_empty = save_scenario_snapshot(
+            snapshots,
+            "   ",
+            {"42003010301": ["Small / Community-Scale Bank / Financial Institution"]},
+        )
         assert ok_empty is False
         assert "non-empty" in msg_empty.lower()
         assert snapshots == {}
@@ -99,7 +103,11 @@ class TestSnapshotCRUDAndIsolation:
 
     def test_delete_snapshot(self):
         snapshots = {}
-        save_scenario_snapshot(snapshots, "Temp", {"42003010301": ["Small / Community-Scale Bank / Financial Institution"]})
+        save_scenario_snapshot(
+            snapshots,
+            "Temp",
+            {"42003010301": ["Small / Community-Scale Bank / Financial Institution"]},
+        )
         ok_del, _ = delete_scenario_snapshot(snapshots, "Temp")
         assert ok_del is True
         assert "Temp" not in snapshots
@@ -437,9 +445,7 @@ class TestAnchorAllowlistAndMarkerEscaping:
                 "tract_modifications": {"42003010301": [marker, valid_anchor]},
             }
         }
-        assert load_scenario_snapshot(raw_snapshots, "Tampered") == {
-            "42003010301": [valid_anchor]
-        }
+        assert load_scenario_snapshot(raw_snapshots, "Tampered") == {"42003010301": [valid_anchor]}
 
     def test_folium_marker_labels_escape_html_without_double_escaping(self):
         xss_marker = '<span data-test="xss-marker">INERT</span>'
