@@ -1,6 +1,8 @@
 import csv
 import io
 import json
+import tomllib
+from pathlib import Path
 from unittest.mock import patch
 
 import folium
@@ -10,6 +12,11 @@ from shapely.geometry import Polygon
 
 from scenario_snapshots import (
     COMPARISON_METRIC_SPECS,
+    MAX_ANCHORS_PER_TRACT,
+    MAX_IMPORT_BYTES,
+    MAX_SCENARIO_NAME_LEN,
+    MAX_SCENARIOS,
+    MAX_TRACTS_PER_SCENARIO,
     SCENARIO_SCHEMA_VERSION,
     build_intervention_marker_labels,
     build_scenario_comparison,
@@ -22,7 +29,7 @@ from scenario_snapshots import (
     normalize_tract_modifications,
     save_scenario_snapshot,
 )
-from simulation_utils import compute_spillover_halo, compute_tract_io_projection
+from simulation_utils import IO_MATRIX, compute_spillover_halo, compute_tract_io_projection
 
 
 def _make_sample_gdf() -> gpd.GeoDataFrame:
@@ -630,3 +637,169 @@ class TestPortfolioOverridesAndSensitivity:
         assert restored["Calibrated Hospital"]["tract_input_overrides"]["42003010301"][
             "capex"
         ] == pytest.approx(42.0)
+
+
+class TestScenarioImportBounds:
+    def test_import_rejects_oversized_payload_before_json_loads(self):
+        valid_anchor = next(iter(IO_MATRIX.keys()))
+        payload_large = json.dumps(
+            {
+                "schema_version": SCENARIO_SCHEMA_VERSION,
+                "scenarios": [
+                    {
+                        "name": f"Scenario {i}",
+                        "tract_modifications": {"42003010300": [valid_anchor] * 50},
+                    }
+                    for i in range(1500)
+                ],
+            }
+        )
+        assert len(payload_large.encode("utf-8")) > MAX_IMPORT_BYTES
+
+        with patch("scenario_snapshots.json.loads") as mock_loads:
+            with pytest.raises(ValueError, match="maximum allowed size"):
+                import_scenarios_json(payload_large, {})
+            mock_loads.assert_not_called()
+
+    def test_import_measures_utf8_byte_length_not_char_length(self):
+        # 4-byte UTF-8 character: char count < MAX_IMPORT_BYTES, byte count > MAX_IMPORT_BYTES.
+        filler = "\U0001f680" * (MAX_IMPORT_BYTES // 4 + 10)
+        assert len(filler) < MAX_IMPORT_BYTES
+        assert len(filler.encode("utf-8")) > MAX_IMPORT_BYTES
+
+        with patch("scenario_snapshots.json.loads") as mock_loads:
+            with pytest.raises(ValueError, match="maximum allowed size"):
+                import_scenarios_json(filler, {})
+            mock_loads.assert_not_called()
+
+    def test_import_rejects_bundle_with_too_many_scenarios(self):
+        payload = json.dumps(
+            {
+                "schema_version": SCENARIO_SCHEMA_VERSION,
+                "scenarios": [
+                    {"name": f"Scenario {i}", "tract_modifications": {}}
+                    for i in range(MAX_SCENARIOS + 1)
+                ],
+            }
+        )
+        assert len(payload.encode("utf-8")) <= MAX_IMPORT_BYTES
+
+        with pytest.raises(ValueError, match="exceeding the maximum allowed"):
+            import_scenarios_json(payload, {})
+
+    def test_import_enforces_combined_max_scenarios_across_repeated_uploads(self):
+        existing = {}
+        for i in range(MAX_SCENARIOS - 2):
+            ok, _ = save_scenario_snapshot(existing, f"Existing {i}", {})
+            assert ok is True
+
+        bundle = json.dumps(
+            {
+                "schema_version": SCENARIO_SCHEMA_VERSION,
+                "scenarios": [
+                    {"name": f"Imported {i}", "tract_modifications": {}} for i in range(5)
+                ],
+            }
+        )
+        updated, imported_names, warnings = import_scenarios_json(bundle, existing)
+        assert len(updated) == MAX_SCENARIOS
+        assert imported_names == ["Imported 0", "Imported 1"]
+        assert any("maximum" in w.lower() for w in warnings)
+
+        # A subsequent upload when already at capacity imports nothing.
+        updated2, imported2, warnings2 = import_scenarios_json(
+            json.dumps(
+                {
+                    "schema_version": SCENARIO_SCHEMA_VERSION,
+                    "scenarios": [{"name": "Overflow", "tract_modifications": {}}],
+                }
+            ),
+            updated,
+        )
+        assert len(updated2) == MAX_SCENARIOS
+        assert imported2 == []
+        assert any("maximum" in w.lower() for w in warnings2)
+
+    def test_save_scenario_snapshot_enforces_max_scenarios_and_name_length(self):
+        snapshots = {}
+        ok_long, msg_long = save_scenario_snapshot(snapshots, "A" * (MAX_SCENARIO_NAME_LEN + 1), {})
+        assert ok_long is False
+        assert str(MAX_SCENARIO_NAME_LEN) in msg_long
+        assert snapshots == {}
+
+        for i in range(MAX_SCENARIOS):
+            ok, _ = save_scenario_snapshot(snapshots, f"Snap {i}", {})
+            assert ok is True
+
+        ok_extra, msg_extra = save_scenario_snapshot(snapshots, "One Too Many", {})
+        assert ok_extra is False
+        assert str(MAX_SCENARIOS) in msg_extra
+        assert len(snapshots) == MAX_SCENARIOS
+
+    def test_import_skips_overlong_scenario_name(self):
+        bundle = json.dumps(
+            {
+                "schema_version": SCENARIO_SCHEMA_VERSION,
+                "scenarios": [
+                    {"name": "X" * (MAX_SCENARIO_NAME_LEN + 1), "tract_modifications": {}},
+                    {"name": "Valid Name", "tract_modifications": {}},
+                ],
+            }
+        )
+        updated, imported_names, warnings = import_scenarios_json(bundle, {})
+        assert imported_names == ["Valid Name"]
+        assert len(updated) == 1
+        assert any(str(MAX_SCENARIO_NAME_LEN) in w for w in warnings)
+
+    def test_import_caps_tracts_per_scenario(self):
+        valid_anchor = next(iter(IO_MATRIX.keys()))
+        tract_mods = {
+            f"4200301{i:04d}": [valid_anchor] for i in range(MAX_TRACTS_PER_SCENARIO + 25)
+        }
+        bundle = json.dumps(
+            {
+                "schema_version": SCENARIO_SCHEMA_VERSION,
+                "scenarios": [{"name": "Many Tracts", "tract_modifications": tract_mods}],
+            }
+        )
+        updated, imported_names, warnings = import_scenarios_json(bundle, {})
+        assert imported_names == ["Many Tracts"]
+        assert len(updated["Many Tracts"]["tract_modifications"]) == MAX_TRACTS_PER_SCENARIO
+        assert any("modified tracts" in w.lower() for w in warnings)
+
+    def test_import_deduplicates_and_caps_anchors_per_tract(self):
+        all_anchors = list(IO_MATRIX.keys())
+        assert len(all_anchors) > MAX_ANCHORS_PER_TRACT
+
+        bundle = json.dumps(
+            {
+                "schema_version": SCENARIO_SCHEMA_VERSION,
+                "scenarios": [
+                    {
+                        "name": "Duplicate Anchors",
+                        "tract_modifications": {"42003010301": [all_anchors[0]] * 50},
+                    },
+                    {
+                        "name": "Too Many Distinct Anchors",
+                        "tract_modifications": {"42003010301": all_anchors},
+                    },
+                ],
+            }
+        )
+        updated, imported_names, warnings = import_scenarios_json(bundle, {})
+        assert imported_names == ["Duplicate Anchors", "Too Many Distinct Anchors"]
+        assert updated["Duplicate Anchors"]["tract_modifications"]["42003010301"] == [
+            all_anchors[0]
+        ]
+        assert (
+            len(updated["Too Many Distinct Anchors"]["tract_modifications"]["42003010301"])
+            == MAX_ANCHORS_PER_TRACT
+        )
+        assert any("duplicate anchor" in w.lower() for w in warnings)
+        assert any(f"at {MAX_ANCHORS_PER_TRACT} anchors" in w.lower() for w in warnings)
+
+    def test_streamlit_config_sets_max_upload_size(self):
+        config_path = Path(__file__).resolve().parent.parent / ".streamlit" / "config.toml"
+        with config_path.open("rb") as fh:
+            config = tomllib.load(fh)
+        assert config.get("server", {}).get("maxUploadSize") == 2
