@@ -254,14 +254,16 @@ def get_a11y_css(theme: str = "dark") -> str:
             .a11y-table-region {{
                 overflow-x: auto;
                 max-height: 420px;
-                border: 1px solid #d1d5db;
+                border: 1px solid #6c757d;
                 border-radius: 6px;
                 background-color: #ffffff;
                 margin-bottom: 12px;
             }}
-            .a11y-table-region:focus {{
-                outline: 2px solid #0d6efd;
+            .a11y-table-region:focus,
+            .a11y-table-region:focus-visible {{
+                outline: 2px solid #1f6feb;
                 outline-offset: 2px;
+                box-shadow: 0 0 0 2px #ffffff, 0 0 0 4px #1f6feb;
             }}
             table.a11y-data-table {{
                 width: 100%;
@@ -276,7 +278,7 @@ def get_a11y_css(theme: str = "dark") -> str:
                 padding: 10px 12px;
                 color: #111827;
                 background-color: #f3f4f6;
-                border-bottom: 1px solid #d1d5db;
+                border-bottom: 1px solid #6c757d;
             }}
             table.a11y-data-table th {{
                 position: sticky;
@@ -285,7 +287,7 @@ def get_a11y_css(theme: str = "dark") -> str:
                 color: #111827;
                 text-align: left;
                 padding: 8px 12px;
-                border-bottom: 2px solid #d1d5db;
+                border-bottom: 2px solid #6c757d;
                 font-weight: 600;
                 white-space: nowrap;
             }}
@@ -313,7 +315,7 @@ def get_a11y_css(theme: str = "dark") -> str:
         .a11y-viz-summary {{
             background-color: #161b22;
             color: #e6edf3;
-            border: 1px solid #30363d;
+            border: 1px solid #6e7681;
             border-left: 4px solid #58a6ff;
             border-radius: 6px;
             padding: 12px 16px;
@@ -329,14 +331,16 @@ def get_a11y_css(theme: str = "dark") -> str:
         .a11y-table-region {{
             overflow-x: auto;
             max-height: 420px;
-            border: 1px solid #30363d;
+            border: 1px solid #6e7681;
             border-radius: 6px;
             background-color: #0d1117;
             margin-bottom: 12px;
         }}
-        .a11y-table-region:focus {{
+        .a11y-table-region:focus,
+        .a11y-table-region:focus-visible {{
             outline: 2px solid #58a6ff;
             outline-offset: 2px;
+            box-shadow: 0 0 0 2px #0d1117, 0 0 0 4px #58a6ff;
         }}
         table.a11y-data-table {{
             width: 100%;
@@ -351,7 +355,7 @@ def get_a11y_css(theme: str = "dark") -> str:
             padding: 10px 12px;
             color: #f0f6fc;
             background-color: #161b22;
-            border-bottom: 1px solid #30363d;
+            border-bottom: 1px solid #6e7681;
         }}
         table.a11y-data-table th {{
             position: sticky;
@@ -360,7 +364,7 @@ def get_a11y_css(theme: str = "dark") -> str:
             color: #f0f6fc;
             text-align: left;
             padding: 8px 12px;
-            border-bottom: 2px solid #30363d;
+            border-bottom: 2px solid #6e7681;
             font-weight: 600;
             white-space: nowrap;
         }}
