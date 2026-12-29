@@ -1,7 +1,12 @@
+import base64
+import binascii
+import html
 import json
 import re
+import urllib.parse
+import zlib
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, MutableMapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional, Set, Tuple
 
 import geopandas as gpd
 import numpy as np
@@ -350,6 +355,92 @@ IO_MATRIX = {
         "housing": 0.250,
     },
 }
+
+_MEDICAL_AMENITIES = frozenset({"Hospital", "Clinic", "Dentist", "Doctors", "Pharmacy"})
+_FOOD_AMENITIES = frozenset({"Supermarket", "Convenience", "Mall"})
+_EDUCATION_AMENITIES = frozenset({"University", "College"})
+_FINANCIAL_AMENITIES = frozenset({"Bank"})
+
+
+def recommend_tract_anchors(
+    baseline_jobs: Optional[float],
+    detected_features: Optional[Iterable[str]],
+) -> Tuple[str, str]:
+    """Return canonical ``(likely_anchor, dream_anchor)`` keys from ``FEATURE_OPTIONS``.
+
+    Both returned strings are guaranteed to exist in ``FEATURE_OPTIONS`` and ``IO_MATRIX``.
+    """
+    jobs = float(baseline_jobs) if baseline_jobs is not None and not pd.isna(baseline_jobs) else 0.0
+    features = set(detected_features or ())
+
+    has_med = bool(features & _MEDICAL_AMENITIES)
+    has_food = bool(features & _FOOD_AMENITIES)
+    has_edu = bool(features & _EDUCATION_AMENITIES)
+    has_fin = bool(features & _FINANCIAL_AMENITIES)
+
+    if jobs > 3000:
+        if has_med and not has_edu:
+            return (
+                "Medium / Regional-Scale College / University",
+                "Large / Enterprise Mega-Scale Tech / R&D Campus",
+            )
+        if has_edu and not has_med:
+            return (
+                "Medium / Regional-Scale Hospital / Medical Center",
+                "Large / Enterprise Mega-Scale Advanced Manufacturing",
+            )
+        return (
+            "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+            "Large / Enterprise Smart Freight Corridor",
+        )
+
+    if jobs > 800:
+        if has_food and has_fin:
+            return (
+                "Small / Community-Scale Childcare Facility",
+                "Medium / Regional-Scale Hospital / Medical Center",
+            )
+        if has_food and not has_fin:
+            return (
+                "Small / Community-Scale Bank / Financial Institution",
+                "Medium / Regional-Scale Tech / R&D Campus",
+            )
+        return (
+            "Small / Community-Scale Grocery Store / Supermarket",
+            "Large / Enterprise Mega-Scale Hospital / Medical Center",
+        )
+
+    if has_food:
+        return (
+            "Small / Community EV Charging & Micro-Grid Hub",
+            "Medium / Regional-Scale Advanced Manufacturing",
+        )
+    return (
+        "Small / Community-Scale Childcare Facility",
+        "Small / Community-Scale Bank / Financial Institution",
+    )
+
+
+def apply_recommended_anchor(
+    tract_modifications: MutableMapping[str, List[str]],
+    geoid: str,
+    anchor: str,
+) -> Tuple[List[str], bool]:
+    """Idempotently deploy a canonical anchor onto a tract in ``tract_modifications``.
+
+    Returns ``(updated_anchors, was_added)``. Raises ``ValueError`` if ``anchor`` is not
+    present in ``IO_MATRIX``.
+    """
+    if anchor not in IO_MATRIX:
+        raise ValueError(f"Anchor '{anchor}' is not in the canonical IO_MATRIX catalog.")
+    geoid_key = str(geoid)
+    existing = list(tract_modifications.get(geoid_key, []))
+    if anchor in existing:
+        tract_modifications[geoid_key] = existing
+        return existing, False
+    existing.append(anchor)
+    tract_modifications[geoid_key] = existing
+    return existing, True
 
 
 def make_loader_status(
@@ -858,10 +949,11 @@ def compute_tract_io_projection(
     )
     raw_home_val = (
         row_data["median_home_value"]
-        if "median_home_value" in row_data and pd.notna(row_data["median_home_value"])
+        if "median_home_value" in row_data
         else row_data.get("baseline_home_value", 0.0)
     )
     base_val = float(raw_home_val) if pd.notna(raw_home_val) and float(raw_home_val) > 0 else 0.0
+    base_val = float(row_data["baseline_home_value"])
     job_growth = int(row_data["job_growth"])
     high_wage_growth = int(row_data["high_wage_growth"])
 
@@ -1132,8 +1224,8 @@ def build_scenario_export_records(
     else:
         target_geoids = [str(selected_geoid)]
 
-    spatial_lookup = None
-    geoid_to_pos: Dict[str, int] = {}
+    spatial_lookup: Optional[Dict[str, Any]] = None
+    geoid_to_pos: Optional[Dict[str, int]] = None
     records: List[Dict[str, Any]] = []
     for geoid in target_geoids:
         proj = precomputed_projections.get(geoid) if precomputed_projections is not None else None
@@ -1141,7 +1233,7 @@ def build_scenario_export_records(
             if spatial_lookup is None:
                 spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
                 geoid_to_pos = spatial_lookup["geoid_to_pos"]
-            row_pos = geoid_to_pos.get(geoid)
+            row_pos = geoid_to_pos.get(geoid) if geoid_to_pos is not None else None
             if row_pos is None:
                 continue
             row_data = gdf_mapped.iloc[row_pos]
@@ -1307,16 +1399,52 @@ def get_memoized_scenario_exports(
     precomputed_halos: Optional[Dict[str, Dict[str, Any]]] = None,
     precomputed_projections: Optional[Dict[str, Dict[str, Any]]] = None,
     cache_state_key: str = "_scenario_export_payload_cache",
-) -> Tuple[List[Dict[str, Any]], str, str]:
-    """Return memoized ``(records, csv_payload, json_payload)`` keyed by export inputs."""
+    tract_display_names: Optional[Dict[str, str]] = None,
+    data_provenance: Optional[Dict[str, Any]] = None,
+    include_html: bool = False,
+) -> Tuple[Any, ...]:
+    """Return memoized scenario export payloads keyed by export inputs.
+
+    Returns ``(records, csv_payload, json_payload)`` by default for backwards
+    compatibility, or ``(records, csv_payload, json_payload, html_payload)``
+    when ``include_html=True``. The HTML executive brief payload is always
+    memoized inside ``session_state[cache_state_key]``.
+    """
+    display_names_key = (
+        tuple(sorted((str(k), str(v)) for k, v in tract_display_names.items()))
+        if isinstance(tract_display_names, dict)
+        else ()
+    )
+    provenance_key = (
+        tuple(sorted((str(k), str(v)) for k, v in data_provenance.items()))
+        if isinstance(data_provenance, dict)
+        else ()
+    )
     cache_key = (
         str(scope),
         str(selected_region),
         str(selected_geoid),
         _normalize_modifications_key(tract_modifications),
+        display_names_key,
+        provenance_key,
     )
     cached = session_state.get(cache_state_key)
     if isinstance(cached, dict) and cached.get("key") == cache_key:
+        if include_html:
+            if "html_payload" not in cached:
+                cached["html_payload"] = export_scenario_html_brief(
+                    cached["records"],
+                    selected_region=selected_region,
+                    scope=scope,
+                    tract_display_names=tract_display_names,
+                    data_provenance=data_provenance,
+                )
+            return (
+                cached["records"],
+                cached["csv_payload"],
+                cached["json_payload"],
+                cached["html_payload"],
+            )
         return cached["records"], cached["csv_payload"], cached["json_payload"]
 
     records = build_scenario_export_records(
@@ -1334,10 +1462,1148 @@ def get_memoized_scenario_exports(
         selected_region=selected_region,
         scope=scope,
     )
+    html_payload = export_scenario_html_brief(
+        records,
+        selected_region=selected_region,
+        scope=scope,
+        tract_display_names=tract_display_names,
+        data_provenance=data_provenance,
+    )
     session_state[cache_state_key] = {
         "key": cache_key,
         "records": records,
         "csv_payload": csv_payload,
         "json_payload": json_payload,
+        "html_payload": html_payload,
     }
+    if include_html:
+        return records, csv_payload, json_payload, html_payload
     return records, csv_payload, json_payload
+
+
+# ---------------------------------------------------------------------------
+# Compact URL State Codec & Validation
+# ---------------------------------------------------------------------------
+
+MAX_URL_QUERY_LENGTH = 1800
+
+ANALYSIS_MODE_OPTIONS: Tuple[str, ...] = (
+    "Full Spectrum View (All Tracts)",
+    "Severely Disadvantaged Focus",
+    "Turnaround Target Focus",
+    "High-Growth Scaling Focus",
+    "Counterfactual Simulation",
+)
+
+ANALYSIS_MODE_SLUGS: Dict[str, str] = {
+    "Full Spectrum View (All Tracts)": "full",
+    "Severely Disadvantaged Focus": "disadvantaged",
+    "Turnaround Target Focus": "turnaround",
+    "High-Growth Scaling Focus": "growth",
+    "Counterfactual Simulation": "simulation",
+}
+_SLUG_TO_ANALYSIS_MODE: Dict[str, str] = {v: k for k, v in ANALYSIS_MODE_SLUGS.items()}
+
+BASE_METRIC_OPTIONS: Tuple[str, ...] = (
+    "Total Job Growth (All Wages)",
+    "High-Wage Job Growth (Exceeding $40k/yr)",
+)
+
+BASE_METRIC_SLUGS: Dict[str, str] = {
+    "Total Job Growth (All Wages)": "total",
+    "High-Wage Job Growth (Exceeding $40k/yr)": "high_wage",
+}
+_SLUG_TO_BASE_METRIC: Dict[str, str] = {v: k for k, v in BASE_METRIC_SLUGS.items()}
+
+FEATURE_INDEX_BY_NAME: Dict[str, int] = {name: idx for idx, name in enumerate(FEATURE_OPTIONS)}
+
+URL_STATE_PARAM_KEYS: Tuple[str, ...] = (
+    "region",
+    "tract",
+    "mode",
+    "metric",
+    "anchors",
+    "mods",
+)
+
+
+def _first_query_value(query_params: Mapping[str, Any], key: str) -> Optional[str]:
+    """Extract a single stripped string value from a query parameter mapping."""
+    if key not in query_params:
+        return None
+    raw = query_params[key]
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            return None
+        raw = raw[0]
+    val = str(raw).strip()
+    return val if val else None
+
+
+def _encode_anchor_indices(anchors: Iterable[str]) -> List[int]:
+    """Map valid IO_MATRIX anchor names to unique stable indices in FEATURE_OPTIONS."""
+    indices: List[int] = []
+    seen: Set[int] = set()
+    for anchor in anchors:
+        name = str(anchor).strip()
+        if name not in IO_MATRIX:
+            continue
+        idx = FEATURE_INDEX_BY_NAME.get(name)
+        if idx is not None and idx not in seen:
+            indices.append(idx)
+            seen.add(idx)
+    return indices
+
+
+def _decode_anchor_tokens(tokens: Iterable[str]) -> Tuple[List[str], List[str]]:
+    """Decode anchor index tokens or full names, validating against IO_MATRIX."""
+    valid: List[str] = []
+    seen: Set[str] = set()
+    invalid: List[str] = []
+    for raw_token in tokens:
+        token = str(raw_token).strip()
+        if not token:
+            continue
+        resolved: Optional[str] = None
+        if token.isdigit():
+            idx = int(token)
+            if 0 <= idx < len(FEATURE_OPTIONS):
+                candidate = FEATURE_OPTIONS[idx]
+                if candidate in IO_MATRIX:
+                    resolved = candidate
+        elif token in IO_MATRIX:
+            resolved = token
+
+        if resolved is None:
+            invalid.append(token)
+        elif resolved not in seen:
+            valid.append(resolved)
+            seen.add(resolved)
+    return valid, invalid
+
+
+def _compress_mods_payload(compact_text: str) -> str:
+    """Compress a compact multi-tract string using zlib + URL-safe base64."""
+    compressed = zlib.compress(compact_text.encode("utf-8"), level=9)
+    b64 = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+    return f"z:{b64}"
+
+
+def _decompress_mods_payload(encoded: str) -> str:
+    """Decompress a ``z:``-prefixed URL-safe base64 zlib payload."""
+    body = encoded[2:]
+    padding = "=" * (-len(body) % 4)
+    raw_bytes = base64.urlsafe_b64decode((body + padding).encode("ascii"))
+    return zlib.decompress(raw_bytes).decode("utf-8")
+
+
+def encode_scenario_url_state(
+    selected_region: str,
+    selected_geoid: str,
+    analysis_mode: str = ANALYSIS_MODE_OPTIONS[0],
+    base_metric: str = BASE_METRIC_OPTIONS[0],
+    tract_modifications: Optional[Dict[str, List[str]]] = None,
+    max_length: int = MAX_URL_QUERY_LENGTH,
+) -> Dict[str, Any]:
+    """Encode active scenario state into compact URL query parameters.
+
+    Single-tract modifications on ``selected_geoid`` use ``anchors=1,26``;
+    multi-tract portfolios use URL-safe compressed ``mods=z:...``.
+    If the encoded query string exceeds ``max_length`` (default 1,800 chars),
+    modifications are omitted from the URL and a warning advising JSON export
+    is returned.
+    """
+    params: Dict[str, str] = {}
+    region_str = str(selected_region).strip()
+    geoid_str = str(selected_geoid).strip()
+    if region_str:
+        params["region"] = region_str
+    if geoid_str:
+        params["tract"] = geoid_str
+
+    mode_slug = ANALYSIS_MODE_SLUGS.get(str(analysis_mode).strip())
+    if mode_slug and mode_slug != ANALYSIS_MODE_SLUGS[ANALYSIS_MODE_OPTIONS[0]]:
+        params["mode"] = mode_slug
+
+    metric_slug = BASE_METRIC_SLUGS.get(str(base_metric).strip())
+    if metric_slug and metric_slug != BASE_METRIC_SLUGS[BASE_METRIC_OPTIONS[0]]:
+        params["metric"] = metric_slug
+
+    normalized_mods: Dict[str, List[int]] = {}
+    if isinstance(tract_modifications, dict):
+        for g in sorted(tract_modifications.keys(), key=str):
+            g_str = str(g).strip()
+            if not g_str:
+                continue
+            idxs = _encode_anchor_indices(tract_modifications.get(g) or [])
+            if idxs:
+                normalized_mods[g_str] = idxs
+
+    if len(normalized_mods) == 1 and geoid_str in normalized_mods:
+        params["anchors"] = ",".join(str(i) for i in normalized_mods[geoid_str])
+    elif normalized_mods:
+        compact_parts = [
+            f"{g}:{','.join(str(i) for i in idxs)}" for g, idxs in normalized_mods.items()
+        ]
+        compact_text = ";".join(compact_parts)
+        compressed_val = _compress_mods_payload(compact_text)
+        params["mods"] = (
+            compressed_val if len(compressed_val) <= len(compact_text) else compact_text
+        )
+
+    def _build_qs(p: Dict[str, str]) -> str:
+        encoded = urllib.parse.urlencode(p, safe=",:")
+        return f"?{encoded}" if encoded else ""
+
+    query_string = _build_qs(params)
+    truncated = False
+    warning: Optional[str] = None
+
+    if len(query_string) > max_length:
+        truncated = True
+        params.pop("mods", None)
+        params.pop("anchors", None)
+        query_string = _build_qs(params)
+        warning = (
+            f"The current multi-tract simulation portfolio exceeds the {max_length:,}-character "
+            "shareable URL limit. Use **Download Scenario JSON** to share the full portfolio."
+        )
+
+    return {
+        "params": params,
+        "query_string": query_string,
+        "truncated": truncated,
+        "warning": warning,
+    }
+
+
+def decode_scenario_url_state(
+    query_params: Mapping[str, Any],
+    valid_regions: Iterable[str],
+    valid_geoids: Optional[Iterable[str]] = None,
+    default_region: str = "Pittsburgh",
+    default_geoid: str = "42003020100",
+) -> Dict[str, Any]:
+    """Decode and validate scenario state from URL query parameters.
+
+    Malformed, unknown, or truncated values are ignored safely and reported in
+    the returned ``warnings`` list without raising exceptions.
+    """
+    valid_region_list = [str(r) for r in valid_regions]
+    valid_region_set = set(valid_region_list)
+    valid_geoid_set = {str(g) for g in valid_geoids} if valid_geoids is not None else None
+
+    fallback_region = (
+        default_region
+        if default_region in valid_region_set
+        else (valid_region_list[0] if valid_region_list else default_region)
+    )
+
+    warnings: List[str] = []
+    has_params = any(k in query_params for k in URL_STATE_PARAM_KEYS)
+
+    # 1. Region
+    selected_region = fallback_region
+    raw_region = _first_query_value(query_params, "region")
+    if raw_region is not None:
+        if raw_region in valid_region_set:
+            selected_region = raw_region
+        else:
+            warnings.append(f"Ignored unrecognized region '{raw_region}'.")
+
+    # 2. Active tract GEOID
+    selected_geoid = str(default_geoid)
+    geoid_from_url = False
+    raw_tract = _first_query_value(query_params, "tract")
+    if raw_tract is not None:
+        if valid_geoid_set is not None and raw_tract not in valid_geoid_set:
+            warnings.append(f"Ignored unknown tract GEOID '{raw_tract}'.")
+        else:
+            selected_geoid = raw_tract
+            geoid_from_url = True
+
+    # 3. Map objective (analysis_mode)
+    analysis_mode = ANALYSIS_MODE_OPTIONS[0]
+    raw_mode = _first_query_value(query_params, "mode")
+    if raw_mode is not None:
+        if raw_mode in _SLUG_TO_ANALYSIS_MODE:
+            analysis_mode = _SLUG_TO_ANALYSIS_MODE[raw_mode]
+        elif raw_mode in ANALYSIS_MODE_SLUGS:
+            analysis_mode = raw_mode
+        else:
+            warnings.append(f"Ignored unrecognized map objective '{raw_mode}'.")
+
+    # 4. Base heatmap metric
+    base_metric = BASE_METRIC_OPTIONS[0]
+    raw_metric = _first_query_value(query_params, "metric")
+    if raw_metric is not None:
+        if raw_metric in _SLUG_TO_BASE_METRIC:
+            base_metric = _SLUG_TO_BASE_METRIC[raw_metric]
+        elif raw_metric in BASE_METRIC_SLUGS:
+            base_metric = raw_metric
+        else:
+            warnings.append(f"Ignored unrecognized base metric '{raw_metric}'.")
+
+    # 5. Simulated anchors (single-tract `anchors` and/or multi-tract `mods`)
+    tract_modifications: Dict[str, List[str]] = {}
+    raw_mods = _first_query_value(query_params, "mods")
+    if raw_mods is not None:
+        decoded_mods_text: Optional[str] = None
+        if raw_mods.startswith("z:"):
+            try:
+                decoded_mods_text = _decompress_mods_payload(raw_mods)
+            except (binascii.Error, zlib.error, UnicodeDecodeError, ValueError):
+                warnings.append("Ignored malformed or truncated multi-tract 'mods' parameter.")
+        else:
+            decoded_mods_text = raw_mods
+
+        if decoded_mods_text:
+            for entry in decoded_mods_text.split(";"):
+                entry = entry.strip()
+                if not entry:
+                    continue
+                if ":" not in entry:
+                    warnings.append(f"Ignored malformed tract entry '{entry}'.")
+                    continue
+                g_part, anchors_part = entry.split(":", 1)
+                g_str = g_part.strip()
+                if not g_str:
+                    warnings.append(f"Ignored malformed tract entry '{entry}'.")
+                    continue
+                if valid_geoid_set is not None and g_str not in valid_geoid_set:
+                    warnings.append(f"Ignored unknown tract GEOID '{g_str}'.")
+                    continue
+                valid_anchors, invalid_anchors = _decode_anchor_tokens(anchors_part.split(","))
+                warnings.extend(
+                    f"Ignored unrecognized anchor '{bad}' for tract '{g_str}'."
+                    for bad in invalid_anchors
+                )
+                if valid_anchors:
+                    tract_modifications[g_str] = valid_anchors
+
+    raw_anchors = _first_query_value(query_params, "anchors")
+    if raw_anchors is not None:
+        valid_anchors, invalid_anchors = _decode_anchor_tokens(raw_anchors.split(","))
+        warnings.extend(f"Ignored unrecognized anchor '{bad}'." for bad in invalid_anchors)
+        if valid_anchors:
+            if valid_geoid_set is not None and selected_geoid not in valid_geoid_set:
+                warnings.append(f"Ignored anchors for unknown tract GEOID '{selected_geoid}'.")
+            else:
+                tract_modifications[selected_geoid] = valid_anchors
+
+    return {
+        "has_params": has_params,
+        "selected_region": selected_region,
+        "selected_geoid": selected_geoid,
+        "analysis_mode": analysis_mode,
+        "base_metric": base_metric,
+        "tract_modifications": tract_modifications,
+        "warnings": warnings,
+        "geoid_from_url": geoid_from_url,
+    }
+
+
+def validate_hydrated_geoids(
+    selected_geoid: str,
+    tract_modifications: Dict[str, List[str]],
+    valid_geoids: Iterable[str],
+    geoid_from_url: bool = False,
+) -> Tuple[Optional[str], Dict[str, List[str]], List[str]]:
+    """Validate hydrated GEOIDs against ``gdf_mapped`` after dataset loading."""
+    valid_set = {str(g) for g in valid_geoids}
+    warnings: List[str] = []
+
+    validated_geoid: Optional[str] = str(selected_geoid)
+    if valid_set and validated_geoid not in valid_set:
+        if geoid_from_url:
+            warnings.append(f"Ignored unknown tract GEOID '{validated_geoid}'.")
+        validated_geoid = None
+
+    validated_mods: Dict[str, List[str]] = {}
+    for g, anchors in (tract_modifications or {}).items():
+        g_str = str(g)
+        if valid_set and g_str not in valid_set:
+            if not (geoid_from_url and g_str == str(selected_geoid)):
+                warnings.append(f"Ignored unknown tract GEOID '{g_str}' in simulated portfolio.")
+            continue
+        cleaned_anchors, bad_anchors = _decode_anchor_tokens(anchors or [])
+        warnings.extend(
+            f"Ignored unrecognized anchor '{bad}' for tract '{g_str}'." for bad in bad_anchors
+        )
+        if cleaned_anchors:
+            validated_mods[g_str] = cleaned_anchors
+
+    return validated_geoid, validated_mods, warnings
+
+
+# ---------------------------------------------------------------------------
+# Print-Ready HTML Executive Brief Builder
+# ---------------------------------------------------------------------------
+
+
+def _format_currency_compact(amount_dollars: float) -> str:
+    """Format a dollar value cleanly for executive tables (e.g. $5.0M or $450,000)."""
+    val = float(amount_dollars)
+    if abs(val) >= 1_000_000:
+        return f"${val / 1_000_000:,.1f}M"
+    return f"${val:,.0f}"
+
+
+def _format_capex_millions(capex_m: float) -> str:
+    """Format capital investment in millions (e.g. $270M or $18.5M)."""
+    val = float(capex_m)
+    if abs(val - round(val)) < 0.05:
+        return f"${round(val):,}M"
+    return f"${val:,.1f}M"
+
+
+def _build_anchor_tier_map(record: Dict[str, Any]) -> Dict[str, Tuple[str, str]]:
+    """Map anchor names in a record to ``(label, css_class)`` feasibility tags."""
+    tier_map: Dict[str, Tuple[str, str]] = {}
+    for name in record.get("plausible_anchors", []) or []:
+        tier_map[str(name)] = ("Plausible Fit", "badge-plausible")
+    for name in record.get("stretch_anchors", []) or []:
+        tier_map[str(name)] = ("Stretch Goal", "badge-stretch")
+    for name in record.get("dream_anchors", []) or []:
+        tier_map[str(name)] = ("Dream Scenario", "badge-dream")
+    return tier_map
+
+
+def export_scenario_html_brief(
+    records: List[Dict[str, Any]],
+    selected_region: str,
+    scope: str = "active",
+    tract_display_names: Optional[Dict[str, str]] = None,
+    data_provenance: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Build a self-contained, print-ready HTML executive brief from scenario records.
+
+    All dynamic tract names, region labels, anchor names, and provenance metadata
+    are escaped with ``html.escape(..., quote=True)``.
+    """
+
+    def esc(value: Any) -> str:
+        return html.escape(str(value), quote=True)
+
+    names_lookup = {str(k): str(v) for k, v in (tract_display_names or {}).items()}
+    prov = data_provenance or {}
+
+    region_safe = esc(selected_region or "Pennsylvania")
+    generated_at = esc(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+
+    total_capex = sum(float(r.get("capex_millions", 0.0)) for r in records)
+    total_const = int(sum(int(r.get("construction_jobs", 0)) for r in records))
+    total_direct = int(sum(int(r.get("direct_jobs", 0)) for r in records))
+    total_local_created = sum(float(r.get("local_jobs_created", 0.0)) for r in records)
+    total_halo_jobs = sum(float(r.get("halo_total_jobs", 0.0)) for r in records)
+    total_halo_indirect = sum(float(r.get("halo_indirect_jobs", 0.0)) for r in records)
+    total_halo_induced = sum(float(r.get("halo_induced_jobs", 0.0)) for r in records)
+    total_halo_retail = sum(float(r.get("halo_retail_jobs", 0.0)) for r in records)
+    total_local_indirect = sum(float(r.get("local_indirect_jobs", 0.0)) for r in records)
+    total_local_induced = sum(float(r.get("local_induced_jobs", 0.0)) for r in records)
+    total_local_retail = sum(float(r.get("local_retail_jobs", 0.0)) for r in records)
+    total_stabilized = int(sum(int(r.get("total_stabilized_jobs", 0)) for r in records))
+    total_host_tax = sum(float(r.get("host_tax_lift", 0.0)) for r in records)
+    total_halo_tax = sum(float(r.get("halo_tax_lift", 0.0)) for r in records)
+    total_tax = sum(float(r.get("total_annual_tax_yield", 0.0)) for r in records)
+    avg_housing_lift = (
+        sum(float(r.get("housing_lift_pct", 0.0)) for r in records) / len(records)
+        if records
+        else 0.0
+    )
+    avg_halo_housing_lift = (
+        sum(float(r.get("halo_housing_lift_pct", 0.0)) for r in records) / len(records)
+        if records
+        else 0.0
+    )
+    max_build_years = max((int(r.get("max_build_years", 1)) for r in records), default=1)
+    total_anchors = sum(len(r.get("deployed_anchors", []) or []) for r in records)
+    unique_spillover_geoids: Set[str] = set()
+    for r in records:
+        for sg in r.get("spillover_geoids", []) or []:
+            unique_spillover_geoids.add(str(sg))
+    synergy_active_any = any(bool(r.get("tod_synergy_active", False)) for r in records)
+
+    all_job_categories: List[str] = []
+    seen_cats: Set[str] = set()
+    for r in records:
+        for cat in r.get("job_categories", []) or []:
+            cat_str = str(cat)
+            if cat_str not in seen_cats:
+                all_job_categories.append(cat_str)
+                seen_cats.add(cat_str)
+    core_sectors_safe = esc(
+        ", ".join(all_job_categories[:6])
+        if all_job_categories
+        else "Mixed Commercial & Civic Operations"
+    )
+
+    is_single = len(records) == 1 and scope != "all"
+    if is_single:
+        rec0 = records[0]
+        geoid0 = str(rec0.get("geoid", ""))
+        tract_label = names_lookup.get(geoid0) or f"Census Tract {geoid0}"
+        title_safe = f"Economic Impact Executive Brief — {esc(tract_label)} ({region_safe})"
+        footer_badge_safe = f"Tract {esc(geoid0)}"
+        zone_summary = (
+            f"{esc(rec0.get('topology_zone_type', 'Unknown'))} "
+            f"({float(rec0.get('halo_radius_miles', 0.0)):.1f}-mile trade area)"
+        )
+    else:
+        tract_count = len(records)
+        title_safe = (
+            f"Economic Impact Executive Brief — Multi-Tract Portfolio "
+            f"({tract_count} Tract{'s' if tract_count != 1 else ''}, {region_safe})"
+        )
+        footer_badge_safe = f"{tract_count} Simulated Tract{'s' if tract_count != 1 else ''}"
+        zone_summary = f"{len(unique_spillover_geoids):,} unique intersecting neighbor tracts"
+
+    # Executive Summary Prose
+    if total_anchors == 0:
+        summary_prose = (
+            f"No simulated anchor developments are currently deployed for this "
+            f"{region_safe} scenario. Baseline Census LEHD LODES8 employment and "
+            f"housing figures are shown below for reference."
+        )
+    elif is_single:
+        geoid0 = esc(records[0].get("geoid", ""))
+        summary_prose = (
+            f"Deploying {total_anchors} simulated anchor investment"
+            f"{'s' if total_anchors != 1 else ''} in Census Tract {geoid0} "
+            f"({region_safe}) catalyzes {_format_capex_millions(total_capex)} in direct "
+            f"capital investment and {total_const:,} temporary peak construction jobs. "
+            f"At full maturation, the portfolio is projected to generate "
+            f"{total_stabilized:,} stabilized jobs (including {round(total_halo_jobs):,} "
+            f"regional spillover halo jobs across {len(unique_spillover_geoids):,} neighboring "
+            f"tracts) and {_format_currency_compact(total_tax)} in annual municipal tax yield."
+        )
+    else:
+        summary_prose = (
+            f"Deploying {total_anchors} simulated anchor investments across "
+            f"{len(records)} census tracts in {region_safe} catalyzes "
+            f"{_format_capex_millions(total_capex)} in direct capital investment and "
+            f"{total_const:,} temporary peak construction jobs. At full maturation, "
+            f"the combined portfolio is projected to sustain {total_stabilized:,} "
+            f"stabilized jobs (including {round(total_halo_jobs):,} regional spillover "
+            f"halo jobs across {len(unique_spillover_geoids):,} neighboring tracts) and "
+            f"{_format_currency_compact(total_tax)} in annual municipal tax yield."
+        )
+
+    # Deployed Anchor Portfolio HTML
+    anchor_items_html: List[str] = []
+    for rec in records:
+        geoid = str(rec.get("geoid", ""))
+        tract_name = names_lookup.get(geoid) or f"Census Tract {geoid}"
+        tier_map = _build_anchor_tier_map(rec)
+        anchors = rec.get("deployed_anchors", []) or []
+        for anchor in anchors:
+            anchor_str = str(anchor)
+            idx = FEATURE_INDEX_BY_NAME.get(anchor_str)
+            idx_badge = f"Anchor #{idx}" if idx is not None else "Custom Anchor"
+            tier_label, tier_cls = tier_map.get(anchor_str, ("Simulated", "badge-neutral"))
+            tract_prefix = (
+                f'<span class="anchor-tract">{esc(tract_name)} ({esc(geoid)})</span>'
+                if not is_single
+                else ""
+            )
+            anchor_items_html.append(
+                "<li>"
+                f'<div class="anchor-main"><span class="anchor-name">{esc(anchor_str)}</span>{tract_prefix}</div>'
+                f'<div class="anchor-badges">'
+                f'<span class="badge {tier_cls}">{esc(tier_label)}</span>'
+                f'<span class="badge badge-index">{esc(idx_badge)}</span>'
+                "</div>"
+                "</li>"
+            )
+
+    if anchor_items_html:
+        anchors_section_html = f'<ul class="anchor-list">{"".join(anchor_items_html)}</ul>'
+    else:
+        anchors_section_html = (
+            '<p class="empty-note">No simulated anchors deployed yet. Select a tract and '
+            "deploy one or more commercial, civic, or transit anchors to model economic impact.</p>"
+        )
+
+    # Phased Workforce Trajectory Table (reusing exact build_phase_timeline_df math)
+    combined_proj = {
+        "max_build_years": max_build_years,
+        "tot_const": total_const,
+        "tot_direct": total_direct,
+        "primary_indirect": total_local_indirect,
+        "primary_induced": total_local_induced,
+        "primary_retail": total_local_retail,
+        "halo_total_jobs": total_halo_jobs,
+    }
+    timeline_df = build_phase_timeline_df(combined_proj)
+    timeline_rows_html = []
+    for year_label, row in timeline_df.iterrows():
+        c_jobs = int(row["Construction Jobs (Temporary)"])
+        d_jobs = int(row["Direct Permanent Jobs"])
+        s_jobs = int(row["Indirect, Induced & Halo Jobs"])
+        tot_yr = c_jobs + d_jobs + s_jobs
+        timeline_rows_html.append(
+            "<tr>"
+            f"<td>{esc(year_label)}</td>"
+            f'<td class="num">{c_jobs:,}</td>'
+            f'<td class="num">{d_jobs:,}</td>'
+            f'<td class="num">{s_jobs:,}</td>'
+            f'<td class="num strong">{tot_yr:,}</td>'
+            "</tr>"
+        )
+
+    # Multi-tract comparison table when >1 tract
+    multi_tract_section_html = ""
+    if len(records) > 1:
+        tract_rows = []
+        for rec in records:
+            g = str(rec.get("geoid", ""))
+            t_label = names_lookup.get(g) or f"Census Tract {g}"
+            tract_rows.append(
+                "<tr>"
+                f'<td><strong>{esc(t_label)}</strong><div class="sub-meta">{esc(g)}</div></td>'
+                f'<td class="num">{int(rec.get("anchor_count", 0))}</td>'
+                f'<td class="num">{_format_capex_millions(float(rec.get("capex_millions", 0.0)))}</td>'
+                f'<td class="num">{int(rec.get("construction_jobs", 0)):,}</td>'
+                f'<td class="num">{int(rec.get("total_stabilized_jobs", 0)):,}</td>'
+                f'<td class="num">{_format_currency_compact(float(rec.get("total_annual_tax_yield", 0.0)))}</td>'
+                f'<td class="num accent">+{float(rec.get("housing_lift_pct", 0.0)):.1f}%</td>'
+                "</tr>"
+            )
+        multi_tract_section_html = (
+            '<section class="brief-section">'
+            "<h3>Simulated Tracts Breakdown</h3>"
+            '<div class="table-wrap">'
+            "<table>"
+            "<thead><tr>"
+            '<th style="width:28%">Census Tract</th>'
+            '<th class="num" style="width:10%">Anchors</th>'
+            '<th class="num" style="width:12%">CapEx</th>'
+            '<th class="num" style="width:13%">Const. Jobs</th>'
+            '<th class="num" style="width:13%">Stab. Jobs</th>'
+            '<th class="num" style="width:13%">Annual Tax</th>'
+            '<th class="num" style="width:11%">Home Lift</th>'
+            "</tr></thead>"
+            f"<tbody>{''.join(tract_rows)}</tbody>"
+            "</table>"
+            "</div>"
+            "</section>"
+        )
+
+    # Data Provenance details
+    lodes_years = esc(prov.get("lodes_years", "2016 & 2021"))
+    acs_year = esc(prov.get("acs_year", "2022"))
+    acs_status = esc(prov.get("acs_status", "ACS 5-Year B25077_001E / modeled proxy fallback"))
+    tiger_year = esc(prov.get("tiger_year", "2021"))
+    data_sources_line = (
+        f"Data Sources: U.S. Census LEHD LODES8 ({lodes_years}), "
+        f"American Community Survey ({acs_year} — {acs_status}), "
+        f"U.S. Census TIGER/Line Tracts ({tiger_year}), HUD QCT &amp; Federal Opportunity Zones, "
+        "and OpenStreetMap."
+    )
+
+    synergy_badge = (
+        '<span class="meta-pill meta-pill-synergy">TOD Synergy Active (+25%)</span>'
+        if synergy_active_any
+        else ""
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{title_safe}</title>
+  <style>
+    :root {{
+      --primary: #004541;
+      --primary-container: #0f5e59;
+      --surface: #ffffff;
+      --surface-tint: #f4f7fb;
+      --border: #bec9c7;
+      --ink: #111c2d;
+      --muted: #3f4947;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 24px;
+      background: #f9f9ff;
+      color: var(--ink);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }}
+    .brief-container {{
+      max-width: 920px;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }}
+    .brief-topbar {{
+      background: var(--surface-tint);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }}
+    .topbar-kicker {{
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      letter-spacing: 0.02em;
+    }}
+    .topbar-tag {{
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--primary);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }}
+    .brief-body {{
+      padding: 24px;
+    }}
+    .memo-header {{
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 16px;
+      margin-bottom: 20px;
+    }}
+    h1 {{
+      margin: 0 0 8px 0;
+      font-size: 20px;
+      line-height: 1.3;
+      color: var(--ink);
+    }}
+    .meta-row {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }}
+    .meta-pill {{
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface-tint);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 2px 8px;
+      font-variant-numeric: tabular-nums;
+    }}
+    .meta-pill-synergy {{
+      color: var(--primary);
+      background: #e6f4f1;
+      border-color: #8fd3cc;
+    }}
+    .summary-prose {{
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.55;
+    }}
+    .brief-section {{
+      margin-bottom: 22px;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    h3 {{
+      margin: 0 0 8px 0;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }}
+    .table-wrap {{
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+      word-wrap: break-word;
+    }}
+    thead {{
+      display: table-header-group;
+    }}
+    th {{
+      background: var(--surface-tint);
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 600;
+      text-align: left;
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+    }}
+    td {{
+      padding: 9px 14px;
+      border-bottom: 1px solid #e3e9ea;
+      color: var(--ink);
+      vertical-align: top;
+    }}
+    tbody tr:last-child td {{
+      border-bottom: none;
+    }}
+    tr {{
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    .num {{
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+    }}
+    .strong {{
+      font-weight: 700;
+    }}
+    .accent {{
+      color: var(--primary);
+      font-weight: 700;
+    }}
+    .sub-meta {{
+      font-size: 11px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }}
+    .anchor-list {{
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }}
+    .anchor-list li {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 14px;
+      border-bottom: 1px solid #e3e9ea;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    .anchor-list li:last-child {{
+      border-bottom: none;
+    }}
+    .anchor-main {{
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }}
+    .anchor-name {{
+      font-weight: 500;
+      color: var(--ink);
+    }}
+    .anchor-tract {{
+      font-size: 12px;
+      color: var(--muted);
+    }}
+    .anchor-badges {{
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }}
+    .badge {{
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }}
+    .badge-index {{
+      color: var(--primary);
+      background: var(--surface-tint);
+    }}
+    .badge-plausible {{
+      color: #065f46;
+      background: #ecfdf5;
+      border-color: #a7f3d0;
+    }}
+    .badge-stretch {{
+      color: #92400e;
+      background: #fffbeb;
+      border-color: #fde68a;
+    }}
+    .badge-dream {{
+      color: #6b21a8;
+      background: #faf5ff;
+      border-color: #e9d5ff;
+    }}
+    .badge-neutral {{
+      color: var(--muted);
+      background: var(--surface-tint);
+    }}
+    .phase-grid {{
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      margin-bottom: 12px;
+    }}
+    .phase-card {{
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      background: var(--surface-tint);
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    .phase-card h4 {{
+      margin: 0 0 6px 0;
+      font-size: 13px;
+      color: var(--primary);
+    }}
+    .phase-card p {{
+      margin: 0 0 4px 0;
+      font-size: 12px;
+      color: var(--ink);
+    }}
+    .phase-card p:last-child {{
+      margin-bottom: 0;
+    }}
+    .empty-note {{
+      margin: 0;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface-tint);
+      color: var(--muted);
+      font-size: 13px;
+    }}
+    .memo-footer {{
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      font-size: 12px;
+      color: var(--muted);
+    }}
+    .footer-note {{
+      margin: 4px 0 0 0;
+      font-size: 11px;
+      color: var(--muted);
+    }}
+    .footer-badge {{
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }}
+    @page {{
+      size: letter;
+      margin: 0.55in;
+    }}
+    @media print {{
+      body {{
+        background: #ffffff;
+        padding: 0;
+        font-size: 12px;
+        print-color-adjust: exact;
+        -webkit-print-color-adjust: exact;
+      }}
+      .brief-container {{
+        max-width: none;
+        border: none;
+        border-radius: 0;
+      }}
+      .brief-body {{
+        padding: 16px 0 0 0;
+      }}
+      .brief-topbar {{
+        padding: 8px 0;
+        background: transparent;
+      }}
+      .phase-grid {{
+        grid-template-columns: repeat(3, 1fr);
+      }}
+    }}
+    @media (max-width: 640px) {{
+      body {{ padding: 12px; }}
+      .phase-grid {{ grid-template-columns: 1fr; }}
+    }}
+  </style>
+</head>
+<body>
+  <article class="brief-container">
+    <header class="brief-topbar">
+      <span class="topbar-kicker">PA Economic &amp; Infrastructure Gap Analysis</span>
+      <span class="topbar-tag">Print-Ready Executive Brief</span>
+    </header>
+    <div class="brief-body">
+      <section class="memo-header">
+        <h1>{title_safe}</h1>
+        <div class="meta-row">
+          <span class="meta-pill">Region: {region_safe}</span>
+          <span class="meta-pill">Scope: {esc("All Simulated Tracts" if scope == "all" else "Active Tract")}</span>
+          <span class="meta-pill">Spillover: {zone_summary}</span>
+          <span class="meta-pill">Generated: {generated_at}</span>
+          {synergy_badge}
+        </div>
+        <p class="summary-prose">{summary_prose}</p>
+      </section>
+
+      <section class="brief-section">
+        <h3>Projected Economic &amp; Fiscal Impact</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:65%">Impact Metric</th>
+                <th class="num" style="width:35%">Simulated Value</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Capital Investment</td>
+                <td class="num">{_format_capex_millions(total_capex)}</td>
+              </tr>
+              <tr>
+                <td>Construction Jobs (Temporary Peak)</td>
+                <td class="num">{total_const:,}</td>
+              </tr>
+              <tr>
+                <td>Direct Permanent Jobs</td>
+                <td class="num">{total_direct:,}</td>
+              </tr>
+              <tr>
+                <td>Local Net Jobs Created</td>
+                <td class="num">{round(total_local_created):,}</td>
+              </tr>
+              <tr>
+                <td>Regional Spillover Halo Jobs</td>
+                <td class="num">{round(total_halo_jobs):,}</td>
+              </tr>
+              <tr>
+                <td>Total Stabilized Jobs</td>
+                <td class="num strong">{total_stabilized:,}</td>
+              </tr>
+              <tr>
+                <td>Annual Municipal Tax Yield (Host + Halo)</td>
+                <td class="num">{_format_currency_compact(total_tax)}</td>
+              </tr>
+              <tr>
+                <td>Housing Value Lift</td>
+                <td class="num accent">+{avg_housing_lift:.1f}%</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="brief-section">
+        <h3>Deployed Anchor Portfolio</h3>
+        {anchors_section_html}
+      </section>
+
+      {multi_tract_section_html}
+
+      <section class="brief-section">
+        <h3>Regional Spillover Impact</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:65%">Spillover Component</th>
+                <th class="num" style="width:35%">Projected Value</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Trade-Area Context &amp; Neighboring Tracts</td>
+                <td class="num">{zone_summary} ({len(unique_spillover_geoids):,} tracts)</td>
+              </tr>
+              <tr>
+                <td>Halo Indirect Jobs (Supply Chain)</td>
+                <td class="num">+{round(total_halo_indirect):,}</td>
+              </tr>
+              <tr>
+                <td>Halo Induced Jobs (Worker Spending)</td>
+                <td class="num">+{round(total_halo_induced):,}</td>
+              </tr>
+              <tr>
+                <td>Halo Retail &amp; Dining Service Jobs</td>
+                <td class="num">+{round(total_halo_retail):,}</td>
+              </tr>
+              <tr>
+                <td>Total Regional Spillover Jobs</td>
+                <td class="num strong">+{round(total_halo_jobs):,}</td>
+              </tr>
+              <tr>
+                <td>Halo Municipal Tax Lift</td>
+                <td class="num">+${total_halo_tax:,.0f}</td>
+              </tr>
+              <tr>
+                <td>Secondary Neighbor Housing Lift</td>
+                <td class="num accent">+{avg_halo_housing_lift:.1f}%</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="brief-section">
+        <h3>Phased Workforce Milestones</h3>
+        <div class="phase-grid">
+          <div class="phase-card">
+            <h4>Phase 1: Years 0&ndash;{max_build_years} (Development)</h4>
+            <p><strong>Peak Construction:</strong> {total_const:,} temporary jobs</p>
+            <p><strong>CapEx Deployed:</strong> {_format_capex_millions(total_capex)}</p>
+          </div>
+          <div class="phase-card">
+            <h4>Phase 2: Years {max_build_years + 1}&ndash;{max_build_years + 3} (Ramp-Up)</h4>
+            <p><strong>Direct Hiring:</strong> {total_direct:,} permanent jobs</p>
+            <p><strong>Core Sectors:</strong> {core_sectors_safe}</p>
+            <p><strong>Host Tax Base (50%):</strong> ${total_host_tax * 0.5:,.0f}</p>
+          </div>
+          <div class="phase-card">
+            <h4>Phase 3: Years {max_build_years + 4}+ (Maturation)</h4>
+            <p><strong>Full Stabilization:</strong> {total_stabilized:,} total jobs</p>
+            <p><strong>Full Annual Tax Yield:</strong> ${total_tax:,.0f}</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:20%">Milestone</th>
+                <th class="num" style="width:20%">Construction (Temp)</th>
+                <th class="num" style="width:20%">Direct Permanent</th>
+                <th class="num" style="width:20%">Indirect, Induced &amp; Halo</th>
+                <th class="num" style="width:20%">Combined Jobs</th>
+              </tr>
+            </thead>
+            <tbody>
+              {"".join(timeline_rows_html)}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <footer class="memo-footer">
+        <div>
+          <div>{data_sources_line}</div>
+          <p class="footer-note">
+            Note: Economic impact figures are stylized Input-Output (I-O) planning estimates for
+            comparative scenario evaluation and do not constitute formal fiscal appraisals.
+          </p>
+        </div>
+        <span class="footer-badge">{footer_badge_safe}</span>
+      </footer>
+    </div>
+  </article>
+</body>
+</html>
+"""

@@ -14,6 +14,136 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install lint and YAML validation tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ruff==0.17.6 pyyaml
+
+      - name: Validate TOML and GitHub workflow YAML files (no syntax errors or duplicate keys)
+        run: |
+          python - <<'PY'
+          import pathlib
+          import tomllib
+          import yaml
+
+          for p in sorted(pathlib.Path(".").rglob("*.toml")):
+              if ".git" in p.parts:
+                  continue
+              tomllib.loads(p.read_text(encoding="utf-8"))
+              print(f"Validated TOML: {p}")
+
+          class UniqueKeyLoader(yaml.SafeLoader):
+              pass
+
+          def construct_mapping(loader, node, deep=False):
+              mapping = {}
+              for key_node, value_node in node.value:
+                  key = loader.construct_object(key_node, deep=deep)
+                  if key in mapping:
+                      raise ValueError(f"Duplicate YAML key: {key!r}")
+                  mapping[key] = loader.construct_object(value_node, deep=deep)
+              return mapping
+
+          UniqueKeyLoader.add_constructor(
+              yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+              construct_mapping,
+          )
+
+          workflow_files = sorted(pathlib.Path(".github/workflows").glob("*.y*ml"))
+          assert workflow_files, "No workflow files found"
+          for wf in workflow_files:
+              data = yaml.load(wf.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
+              assert isinstance(data, dict) and "jobs" in data, f"Invalid workflow: {wf}"
+              print(f"Validated workflow YAML: {wf}")
+          PY
+
+      - name: Lint and format check with Ruff
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Compile all tracked Python files
+        run: |
+          git ls-files '*.py' -z | xargs -0 python -m py_compile
+
+      - name: Check AST integrity in app and accessibility modules
+        run: |
+          python - <<'PY'
+          import ast
+          import pathlib
+
+          errors = []
+          for rel in ["app.py", "a11y_helpers.py", "a11y_controls.py"]:
+              p = pathlib.Path(rel)
+              if not p.exists():
+                  continue
+              src = p.read_text(encoding="utf-8")
+              tree = ast.parse(src, filename=rel)
+
+              seen = set()
+              duplicates = []
+              for node in tree.body:
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                      if node.name in seen:
+                          duplicates.append((node.name, node.lineno))
+                      seen.add(node.name)
+              if duplicates:
+                  errors.append(f"Duplicate top-level definitions in {rel}: {duplicates}")
+
+              if rel == "app.py":
+                  main_defs = sum(
+                      1
+                      for node in tree.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "main"
+                  )
+                  main_guards = sum(
+                      1
+                      for node in tree.body
+                      if isinstance(node, ast.If)
+                      and isinstance(node.test, ast.Compare)
+                      and isinstance(node.test.left, ast.Name)
+                      and node.test.left.id == "__name__"
+                      and len(node.test.comparators) == 1
+                      and isinstance(node.test.comparators[0], ast.Constant)
+                      and node.test.comparators[0].value == "__main__"
+                  )
+                  set_page_config_calls = [
+                      node.lineno
+                      for node in ast.walk(tree)
+                      if isinstance(node, ast.Call)
+                      and isinstance(node.func, ast.Attribute)
+                      and node.func.attr == "set_page_config"
+                  ]
+                  if len(set_page_config_calls) != 1:
+                      errors.append(
+                          f"Expected exactly 1 st.set_page_config call in app.py, found {len(set_page_config_calls)} at lines {set_page_config_calls}"
+                      )
+                  if main_defs != 1:
+                      errors.append(
+                          f"Expected exactly 1 top-level main() definition in app.py, found {main_defs}"
+                      )
+                  if main_guards != 1:
+                      errors.append(
+                          f"Expected exactly 1 if __name__ == '__main__' guard in app.py, found {main_guards}"
+                      )
+
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print("AST integrity check passed for app and accessibility modules.")
+          PY
+
   verify:
     runs-on: ubuntu-latest
 
@@ -37,53 +167,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install ruff==0.17.6 pytest pyyaml
+          pip install ruff==0.17.6 pytest==9.2.0 pyyaml
 
-      - name: Compile all Python files
-        run: python -m compileall -q .
-
-      - name: Validate TOML and workflow YAML files
+      - name: Compile all tracked Python files
         run: |
-          python -c "
-          import pathlib, tomllib, yaml
-          for p in sorted(pathlib.Path('.').rglob('*.toml')):
-              if '.git' in p.parts:
-                  continue
-              tomllib.loads(p.read_text(encoding='utf-8'))
-              print(f'TOML OK: {p}')
-          for p in sorted(pathlib.Path('.github/workflows').glob('*.yml')):
-              yaml.safe_load(p.read_text(encoding='utf-8'))
-              print(f'YAML OK: {p}')
-          "
-
-      - name: Check for duplicate top-level definitions in app and accessibility modules
-        run: |
-          python -c "
-          import ast, pathlib, sys
-          targets = ['app.py', 'a11y_helpers.py', 'a11y_controls.py']
-          failed = False
-          for rel in targets:
-              p = pathlib.Path(rel)
-              if not p.exists():
-                  continue
-              tree = ast.parse(p.read_text(encoding='utf-8'), filename=rel)
-              seen = {}
-              for node in tree.body:
-                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                      seen.setdefault(node.name, []).append(node.lineno)
-              dups = {k: v for k, v in seen.items() if len(v) > 1}
-              if dups:
-                  print(f'ERROR: Duplicate top-level definitions in {rel}: {dups}', file=sys.stderr)
-                  failed = True
-          if failed:
-              sys.exit(1)
-          print('No duplicate top-level definitions found in app or accessibility modules')
-          "
-
-      - name: Lint and format check with Ruff
-        run: |
-          ruff check .
-          ruff format --check .
+          git ls-files '*.py' -z | xargs -0 python -m py_compile
 
       - name: Verify dependency imports
         run: |
@@ -96,9 +184,83 @@ jobs:
           import requests
           import numpy
           import branca
+          import shapely
           import streamlit_folium
           print('All econ_dev dependencies imported successfully')
           "
 
       - name: Run pytest suite (including accessibility tests)
         run: pytest tests/test_a11y.py tests/test_a11y_controls.py
+
+  verify-lockfile:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Verify requirements.txt matches pyproject.toml
+        run: |
+          uv pip compile pyproject.toml --python-version 3.11 --python-platform x86_64-unknown-linux-gnu -o requirements.txt
+          git diff --exit-code requirements.txt
+
+      - name: Verify LF line endings and exact pins
+        run: |
+          python -c "
+          import re
+          from pathlib import Path
+          data = Path('requirements.txt').read_bytes()
+          assert b'\r' not in data, 'requirements.txt contains CRLF line endings'
+          git_sha_pin = re.compile(r'@\s*git\+https?://[^@\s]+@[0-9a-f]{40}(?:#|$)')
+          for i, line in enumerate(data.decode('utf-8').splitlines(), 1):
+              stripped = line.strip()
+              if not stripped or stripped.startswith('#'):
+                  continue
+              assert '==' in stripped or git_sha_pin.search(stripped), f'Line {i} is not exact-pinned: {line}'
+          print('requirements.txt format verified (LF + exact pins)')
+          "
+
+      - name: Install system geospatial dependencies
+        run: |
+          sudo apt-get update
+          tr -d '\r' < packages.txt | grep -v '^\s*#' | grep -v '^\s*$' | xargs -r sudo apt-get install -y --no-install-recommends
+
+      - name: Verify clean Python 3.11 install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install system geospatial dependencies
+        run: |
+          sudo apt-get update
+          tr -d '\r' < packages.txt | grep -v '^\s*#' | grep -v '^\s*$' | xargs -r sudo apt-get install -y --no-install-recommends
+
+      - name: Install Python dependencies and pytest
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest==9.2.0
+
+      - name: Run unit tests
+        run: pytest -v
