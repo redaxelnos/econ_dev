@@ -1,35 +1,8 @@
 # AGENTS.md
 
-## Local Code Quality Checks
-
-Before committing or opening a pull request, run the exact lint, formatting, and pre-commit checks enforced by CI:
-
-```bash
-ruff check .
-ruff format --check .
-pre-commit run --all-files
-```
-
-To automatically apply Ruff formatting fixes locally:
-
-```bash
-ruff format .
-```
-
-To run the test suite (matching the `test` job in `.github/workflows/ci.yml`):
-
-```bash
-pip install pytest==9.2.0
-pytest -v
-```
-
-## Standards
-
-- Ruff configuration is defined in `pyproject.toml` (pinned to `ruff==0.17.6` in CI and `.pre-commit-config.yaml`).
-- Do not disable lint rules, add `# noqa` suppressions for fixable issues, or mask failures with `--exit-zero`.
 ## Local Verification Commands
 
-Run these commands from the repository root before opening a pull request. They match the checks executed in `.github/workflows/ci.yml`.
+Run these commands from the repository root before committing or opening a pull request. They match the checks executed by the `verify` and `verify-lockfile` jobs in `.github/workflows/ci.yml`.
 
 ### 1. Install System Geospatial Dependencies (Debian/Ubuntu)
 
@@ -43,48 +16,152 @@ tr -d '\r' < packages.txt | grep -v '^\s*#' | grep -v '^\s*$' | xargs -r sudo ap
 ```bash
 python -m pip install --upgrade pip
 pip install -r requirements.txt
-pip install ruff==0.17.6
+pip install ruff==0.17.6 pytest==9.2.0 pyyaml
 ```
 
-### 3. Syntax Compilation Check
+### 3. Compile All Python Files
 
 ```bash
-python -m py_compile app.py
+python -m compileall -q .
 ```
 
-### 4. Dependency Import Smoke Check
+### 4. Validate TOML and GitHub Workflow YAML Files
 
-Do not import `app.py` directly because it invokes top-level Streamlit UI and data-loading code at module load time. Verify all declared runtime dependencies instead:
+Verify all `.toml` files and `.github/workflows/*.yml` files parse cleanly with no syntax errors or duplicate YAML keys:
+
+```bash
+python - <<'PY'
+import pathlib
+import tomllib
+import yaml
+
+for p in sorted(pathlib.Path(".").rglob("*.toml")):
+    if ".git" in p.parts:
+        continue
+    tomllib.loads(p.read_text(encoding="utf-8"))
+    print(f"Validated TOML: {p}")
+
+class UniqueKeyLoader(yaml.SafeLoader):
+    pass
+
+def construct_mapping(loader, node, deep=False):
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise ValueError(f"Duplicate YAML key: {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    construct_mapping,
+)
+
+workflow_files = sorted(pathlib.Path(".github/workflows").glob("*.y*ml"))
+assert workflow_files, "No workflow files found"
+for wf in workflow_files:
+    data = yaml.load(wf.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
+    assert isinstance(data, dict) and "jobs" in data, f"Invalid workflow: {wf}"
+    print(f"Validated workflow YAML: {wf}")
+PY
+```
+
+### 5. Check AST Integrity in App and Accessibility Modules
+
+Ensure `app.py`, `a11y_helpers.py`, and `a11y_controls.py` have no duplicate top-level function/class definitions and that `app.py` defines a single `main()`, a single `if __name__ == "__main__":` guard, and a single `st.set_page_config()` call inside `main()`:
+
+```bash
+python - <<'PY'
+import ast
+import pathlib
+
+errors = []
+for rel in ["app.py", "a11y_helpers.py", "a11y_controls.py"]:
+    p = pathlib.Path(rel)
+    if not p.exists():
+        continue
+    tree = ast.parse(p.read_text(encoding="utf-8"), filename=rel)
+    seen = set()
+    duplicates = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if node.name in seen:
+                duplicates.append((node.name, node.lineno))
+            seen.add(node.name)
+    if duplicates:
+        errors.append(f"Duplicate top-level definitions in {rel}: {duplicates}")
+if errors:
+    raise SystemExit("\n".join(errors))
+print("AST integrity check passed for app and accessibility modules.")
+PY
+```
+
+### 6. Lint and Format Check with Ruff
+
+```bash
+ruff check .
+ruff format --check .
+```
+
+To automatically apply Ruff formatting fixes locally:
+
+```bash
+ruff format .
+```
+
+### 7. Dependency Import Smoke Check
+
+Verify all declared direct runtime dependencies from `pyproject.toml`:
 
 ```bash
 python -c "
-import streamlit
-import pandas
-import geopandas
-import osmnx
-import folium
-import requests
-import numpy
 import branca
+import ev_grid_shared
+import folium
+import geopandas
+import numpy
+import osmnx
+import pandas
+import requests
 import shapely
+import streamlit
 import streamlit_folium
 print('All econ_dev dependencies imported successfully')
 "
 ```
 
-### 5. Unit Test Suite
-
-Install the exact-pinned `pytest` version used in CI and run the full test suite:
+### 8. Unit Test Suite
 
 ```bash
-pip install pytest==9.2.0
-pytest -v
+python -m pytest -v
 ```
+
+### 9. Lockfile Parity and Format Check
+
+Matches the `verify-lockfile` job in `.github/workflows/ci.yml`:
+
+```bash
+uv pip compile pyproject.toml --python-version 3.11 --python-platform x86_64-unknown-linux-gnu -o requirements.txt && git diff --exit-code requirements.txt
+```
+
+## Local Pre-Commit Hooks
+
+`.pre-commit-config.yaml` defines optional local Git hooks (`trailing-whitespace`, `end-of-file-fixer`, `check-yaml`, `check-merge-conflict`, `ruff`, and `ruff-format`). These are local developer hooks rather than a CI job:
+
+```bash
+pre-commit run --all-files
+```
+
+## Standards
+
+- Ruff configuration is defined in `pyproject.toml` (pinned to `ruff==0.17.6` in CI and `.pre-commit-config.yaml`).
+- Do not disable lint rules, add `# noqa` suppressions for fixable issues, or mask failures with `--exit-zero`.
 
 ## Dependency Management
 
 - `pyproject.toml` is the source of truth for direct runtime dependencies (`requires-python = ">=3.11"`).
-- `requirements.txt` is an exact-pinned (`==`) lockfile compiled for Linux Python 3.11 (`x86_64-unknown-linux-gnu`) and must use LF line endings. Do not hand-edit `requirements.txt`.
+- `requirements.txt` is a lockfile compiled for Linux Python 3.11 (`x86_64-unknown-linux-gnu`) and must use LF line endings. Entries must be either exact-pinned (`==`) versions or 40-character commit-SHA-pinned Git URLs (e.g. `ev-grid-shared @ git+https://...@<40-hex-sha>#subdirectory=...`). Do not hand-edit `requirements.txt`.
 - Keep system-level geospatial packages in `packages.txt` intact (`libspatialindex-dev`, `gdal-bin`, `libgdal-dev`).
 
 ### Regenerating `requirements.txt`
@@ -99,10 +176,4 @@ To intentionally upgrade pinned package versions:
 
 ```bash
 uv pip compile pyproject.toml --upgrade --python-version 3.11 --python-platform x86_64-unknown-linux-gnu -o requirements.txt
-```
-
-### Verifying the Lockfile Locally
-
-```bash
-uv pip compile pyproject.toml --python-version 3.11 --python-platform x86_64-unknown-linux-gnu -o requirements.txt && git diff --exit-code requirements.txt
 ```
