@@ -321,11 +321,9 @@ def test_benchmark_trimmed_and_cached_payload_reduces_bytes_and_rerun_time():
 def test_app_map_builder_wires_trimmed_and_cached_geojson_and_keeps_layer_names():
     source = APP_PATH.read_text(encoding="utf-8")
     # Isolate the active Folium map assembly try-block in main()
-    marker = 'm = folium.Map(location=[map_lat, map_lon], zoom_start=int(round(map_zoom)), tiles="OpenStreetMap")'
+    marker = "m = folium.Map("
     start_idx = source.rindex(marker)
-    end_marker = (
-        'map_output = st_folium(m, width=None, returned_objects=["last_clicked"], height=500)'
-    )
+    end_marker = 'sync_map_viewport_from_output(map_output, key_prefix="econ_map_view")'
     end_idx = source.index(end_marker, start_idx) + len(end_marker)
     block = source[start_idx:end_idx]
 

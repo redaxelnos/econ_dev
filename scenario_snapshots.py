@@ -267,6 +267,7 @@ def compute_scenario_portfolio(
             anchors,
             overrides=geoid_overrides,
         )
+        proj = compute_tract_io_projection(geoid, row_data, anchors)
 
         tract_total_stabilized = round(
             float(proj["primary_jobs_created"]) + float(proj["halo_total_jobs"]), 2

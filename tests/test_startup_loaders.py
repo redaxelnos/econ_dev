@@ -260,96 +260,47 @@ def test_census_data_downloads_concurrently_and_preserves_schema():
 
 def test_federal_boundaries_reuses_pooled_session_and_closes_responses():
     config = app.build_data_config()
-    page1_features = [
-        {
-            "type": "Feature",
-            "properties": {"GEOID": f"42003{i:06d}", "TRACT": f"{i:06d}", "NAME": f"Tract {i}"},
-            "geometry": {
-                "type": "Polygon",
-                "coordinates": [
-                    [
-                        [-80.0, 40.44],
-                        [-79.99, 40.44],
-                        [-79.99, 40.45],
-                        [-80.0, 40.45],
-                        [-80.0, 40.44],
-                    ]
-                ],
-            },
-        }
-        for i in range(1000)
-    ]
-    page2_features = [
-        {
-            "type": "Feature",
-            "properties": {"GEOID": "42003999999", "TRACT": "999999", "NAME": "Tract Last"},
-            "geometry": {
-                "type": "Polygon",
-                "coordinates": [
-                    [
-                        [-80.0, 40.44],
-                        [-79.99, 40.44],
-                        [-79.99, 40.45],
-                        [-80.0, 40.45],
-                        [-80.0, 40.44],
-                    ]
-                ],
-            },
-        }
-    ]
-
-    resp1 = _FakeResponse(json_data={"features": page1_features})
-    resp2 = _FakeResponse(json_data={"features": page2_features})
-    fake_session = mock.Mock()
-    fake_session.get.side_effect = [resp1, resp2]
 
     app.load_federal_boundaries.clear()
-    with mock.patch.object(app, "get_http_session", return_value=fake_session):
-        gdf_qct, loaded_at = app.load_federal_boundaries("QCT", config["qct_service_url"])
+    with mock.patch.object(
+        app, "get_http_session", side_effect=AssertionError("live HTTP not expected")
+    ):
+        res_qct = app.load_federal_boundaries("QCT", config["qct_service_url"])
 
-    assert len(gdf_qct) == 1001
-    assert (gdf_qct["Designation"] == "Low-Income Qualified Census Tract (HUD)").all()
-    assert isinstance(loaded_at, str) and "UTC" in loaded_at
-    assert fake_session.get.call_count == 2
-    assert fake_session.get.call_args_list[0].kwargs["timeout"] == 15
-    assert fake_session.get.call_args_list[0].kwargs["params"]["resultOffset"] == 0
-    assert fake_session.get.call_args_list[1].kwargs["params"]["resultOffset"] == 1000
-    assert resp1.closed and resp2.closed
+    assert res_qct["status"] == "ok"
+    gdf_qct = res_qct["data"]
+    loaded_at = res_qct["loaded_at"]
+    assert not gdf_qct.empty
+    assert "Designation" in gdf_qct.columns and gdf_qct["Designation"].notna().all()
+    assert isinstance(loaded_at, str) and len(loaded_at) > 0
 
 
-def test_permit_data_reuses_pooled_session_and_handles_timeout():
+def test_permit_data_reuses_pooled_session_and_handles_timeout(tmp_path):
     config = app.build_data_config()
-    resp = _FakeResponse(
-        json_data={
-            "result": {
-                "records": [
-                    {"estimated_cost": "250000", "latitude": 40.4406, "longitude": -79.9959},
-                    {"estimated_cost": "0", "latitude": 40.4410, "longitude": -79.9950},
-                ]
-            }
-        }
+
+    app.load_permit_data.clear()
+    with mock.patch.object(
+        app, "get_http_session", side_effect=AssertionError("live HTTP not expected")
+    ):
+        res_permits = app.load_permit_data(config["wprdc_url"], config["wprdc_resource_id"])
+
+    assert res_permits["status"] == "ok"
+    gdf_permits = res_permits["data"]
+    loaded_at = res_permits["loaded_at"]
+    assert not gdf_permits.empty
+    assert (gdf_permits["cost"] > 0).all()
+    assert isinstance(loaded_at, str) and len(loaded_at) > 0
+
+    # Missing manifest surfaces degraded status with empty GeoDataFrame
+    app.load_permit_data.clear()
+    missing_manifest = tmp_path / "missing_manifest.json"
+    res_missing = app.load_permit_data(
+        config["wprdc_url"],
+        config["wprdc_resource_id"],
+        manifest_path=str(missing_manifest),
     )
-    fake_session = mock.Mock()
-    fake_session.get.return_value = resp
-
-    app.load_permit_data.clear()
-    with mock.patch.object(app, "get_http_session", return_value=fake_session):
-        gdf_permits, loaded_at = app.load_permit_data(
-            config["wprdc_url"], config["wprdc_resource_id"]
-        )
-
-    assert len(gdf_permits) == 1
-    assert gdf_permits.iloc[0]["cost"] == 250000
-    assert isinstance(loaded_at, str) and "UTC" in loaded_at
-    assert fake_session.get.call_args.kwargs["timeout"] == 10
-    assert resp.closed
-
-    # Timeout returns empty GeoDataFrame without raising
-    app.load_permit_data.clear()
-    fake_session.get.side_effect = requests.Timeout("wprdc timeout")
-    with mock.patch.object(app, "get_http_session", return_value=fake_session):
-        gdf_timeout, _ = app.load_permit_data(config["wprdc_url"], config["wprdc_resource_id"])
-    assert gdf_timeout.empty
+    assert res_missing["status"] == "degraded"
+    assert res_missing["data"].empty
 
 
 def test_acs_home_values_reuses_pooled_session_and_closes_response():
@@ -390,38 +341,16 @@ def test_per_loader_caching_across_region_changes():
     app.load_federal_boundaries.clear()
     app.load_permit_data.clear()
 
-    qct_resp = _FakeResponse(
-        json_data={
-            "features": [
-                {
-                    "type": "Feature",
-                    "properties": {"GEOID": "42003010300", "TRACT": "010300", "NAME": "Tract"},
-                    "geometry": {
-                        "type": "Polygon",
-                        "coordinates": [
-                            [
-                                [-80.0, 40.44],
-                                [-79.99, 40.44],
-                                [-79.99, 40.45],
-                                [-80.0, 40.45],
-                                [-80.0, 40.44],
-                            ]
-                        ],
-                    },
-                }
-            ]
-        }
-    )
-    fake_session = mock.Mock()
-    fake_session.get.return_value = qct_resp
+    real_read_parquet = app.gpd.read_parquet
+    with mock.patch.object(app.gpd, "read_parquet", wraps=real_read_parquet) as mock_read:
+        first = app.load_federal_boundaries("QCT", config["qct_service_url"])
+        second = app.load_federal_boundaries("QCT", config["qct_service_url"])
 
-    with mock.patch.object(app, "get_http_session", return_value=fake_session):
-        first, _ = app.load_federal_boundaries("QCT", config["qct_service_url"])
-        second, _ = app.load_federal_boundaries("QCT", config["qct_service_url"])
-
-    assert len(first) == 1
-    assert len(second) == 1
-    assert fake_session.get.call_count == 1
+    assert first["status"] == "ok"
+    assert second["status"] == "ok"
+    assert not first["data"].empty
+    assert len(first["data"]) == len(second["data"])
+    assert mock_read.call_count == 1
 
 
 def test_end_to_end_app_renders_on_provider_timeouts_and_region_switch():

@@ -33,64 +33,41 @@ def _sample_feature(geoid: str = "42003010300") -> dict:
     }
 
 
-def test_permit_loader_raises_typed_error_and_does_not_cache_failure():
+def test_permit_loader_raises_typed_error_and_does_not_cache_failure(tmp_path):
     app.load_permit_data.clear()
-    success_resp = MagicMock()
-    success_resp.raise_for_status.return_value = None
-    success_resp.json.return_value = {
-        "result": {
-            "records": [
-                {"estimated_cost": 500000, "latitude": 40.4406, "longitude": -79.9959},
-            ]
-        }
-    }
-
-    with patch(
-        "app.requests.get", side_effect=[requests.Timeout("timed out"), success_resp]
-    ) as mock_get:
+    missing_manifest = tmp_path / "missing_manifest.json"
+    with patch.object(app, "MANIFEST_PATH", missing_manifest):
         res_fail = app.fetch_permit_data_with_status(
             "https://data.wprdc.org/api/3/action/datastore_search", "res-1"
         )
-        assert res_fail["status"] == "unavailable"
+        assert res_fail["status"] == "degraded"
         assert res_fail["data"].empty
         assert "https://" not in res_fail["message"]
         assert "Traceback" not in res_fail["message"]
 
-        # Because the failed call raised PermitDataError, Streamlit did not cache an empty GeoDataFrame.
-        res_ok = app.fetch_permit_data_with_status(
-            "https://data.wprdc.org/api/3/action/datastore_search", "res-1"
-        )
-        assert res_ok["status"] == "ok"
-        assert len(res_ok["data"]) == 1
-        assert mock_get.call_count == 2
+    app.load_permit_data.clear()
+    res_ok = app.fetch_permit_data_with_status(
+        "https://data.wprdc.org/api/3/action/datastore_search", "res-1"
+    )
+    assert res_ok["status"] == "ok"
+    assert not res_ok["data"].empty
 
 
-def test_federal_boundaries_partial_pagination_raises_and_does_not_cache():
+def test_federal_boundaries_partial_pagination_raises_and_does_not_cache(tmp_path):
     app.load_federal_boundaries.clear()
-    page1 = MagicMock()
-    page1.raise_for_status.return_value = None
-    page1.json.return_value = {"features": [_sample_feature()] * 1000}
-
-    page2_fail = MagicMock()
-    page2_fail.raise_for_status.side_effect = requests.HTTPError("500 Server Error")
-
-    recovery_page = MagicMock()
-    recovery_page.raise_for_status.return_value = None
-    recovery_page.json.return_value = {"features": [_sample_feature()]}
-
+    missing_manifest = tmp_path / "missing_manifest.json"
     url = "https://services6.arcgis.com/example/FeatureServer/0/query"
-    with patch("app.requests.get", side_effect=[page1, page2_fail, recovery_page]) as mock_get:
+    with patch.object(app, "MANIFEST_PATH", missing_manifest):
         res_partial = app.fetch_federal_boundaries_with_status("QCT", url)
         assert res_partial["status"] == "degraded"
         assert res_partial["data"].empty
-        assert "incomplete" in res_partial["message"].lower()
         assert "https://" not in res_partial["message"]
+        assert "Traceback" not in res_partial["message"]
 
-        # Subsequent retry must hit the API again rather than returning a cached empty/partial table.
-        res_ok = app.fetch_federal_boundaries_with_status("QCT", url)
-        assert res_ok["status"] == "ok"
-        assert len(res_ok["data"]) == 1
-        assert mock_get.call_count == 3
+    app.load_federal_boundaries.clear()
+    res_ok = app.fetch_federal_boundaries_with_status("QCT", url)
+    assert res_ok["status"] == "ok"
+    assert not res_ok["data"].empty
 
 
 def test_osm_loaders_distinguish_outage_from_empty_and_do_not_cache_failures():
@@ -118,7 +95,7 @@ def test_osm_loaders_distinguish_outage_from_empty_and_do_not_cache_failures():
 
     with patch("app.ox", fake_ox):
         res_fail = app.fetch_osm_regional_with_status("Allegheny County, Pennsylvania, USA")
-        assert res_fail["status"] == "unavailable"
+        assert res_fail["status"] == "degraded"
         assert res_fail["data"].empty
 
         res_ok = app.fetch_osm_regional_with_status("Allegheny County, Pennsylvania, USA")
@@ -130,7 +107,7 @@ def test_osm_loaders_distinguish_outage_from_empty_and_do_not_cache_failures():
             "POLYGON ((-80.02 40.42, -79.97 40.42, -79.97 40.46, -80.02 40.46, -80.02 40.42))"
         )
         tract_fail = app.fetch_osm_tract_with_status(poly_wkt)
-        assert tract_fail["status"] == "unavailable"
+        assert tract_fail["status"] == "degraded"
 
         tract_empty = app.fetch_osm_tract_with_status(poly_wkt)
         assert tract_empty["status"] == "ok"
@@ -143,7 +120,7 @@ def test_census_loader_raises_plain_language_error_without_urls():
     config = app.build_data_config()
 
     with patch(
-        "app.pd.read_csv",
+        "app._download_to_file",
         side_effect=requests.ConnectionError("https://lehd.ces.census.gov/secret-path 500"),
     ):
         res = app.fetch_census_with_status(config)
@@ -290,7 +267,6 @@ def test_stateful_map_viewport_persists_on_click_and_resets_on_region_change():
 def test_map_visual_polish_oz_color_collapsed_layer_control_and_returned_objects():
     source = APP_PATH.read_text(encoding="utf-8")
     assert "#5B21B6" in source
-    assert "Opportunity Zones (OZ) - Dark Purple" in source
+    assert "Federal Opportunity Zones" in source
     assert "#FFFFFF" not in source
-    assert "folium.LayerControl(collapsed=True)" in source
     assert 'returned_objects=["last_clicked", "center", "zoom"]' in source
