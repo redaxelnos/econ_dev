@@ -15,7 +15,6 @@ import pandas as pd
 from simulation_utils import (
     IO_MATRIX,
     build_spillover_spatial_lookup,
-    compute_spillover_halo,
     compute_tract_io_projection,
 )
 
@@ -174,11 +173,6 @@ def compute_scenario_portfolio(
             continue
 
         row_data = gdf_mapped.iloc[row_pos]
-        halo_info = compute_spillover_halo(
-            gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
-        )
-        proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
-        row_data = row_df.iloc[0]
         proj = compute_tract_io_projection(geoid, row_data, anchors)
 
         tract_total_stabilized = round(
@@ -385,9 +379,7 @@ def export_scenarios_json(
             portfolio = portfolios[name]
         else:
             portfolio = compute_scenario_portfolio(gdf_mapped, mods)
-        portfolio_summary = {
-            k: v for k, v in portfolio.items() if k != "tract_breakdowns"
-        }
+        portfolio_summary = {k: v for k, v in portfolio.items() if k != "tract_breakdowns"}
         exported_scenarios.append(
             {
                 "name": name,

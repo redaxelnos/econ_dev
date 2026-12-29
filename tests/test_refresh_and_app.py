@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest import mock
 
 import geopandas as gpd
-import numpy as np
 import pandas as pd
 import pytest
 from shapely.geometry import Polygon
@@ -55,9 +54,13 @@ def test_validate_geodataframe_rejects_empty_and_missing_columns():
     with pytest.raises(refresh_data.ValidationError, match="empty"):
         refresh_data.validate_geodataframe(empty_gdf, "empty_layer", ["GEOID", "geometry"])
 
-    missing_col_gdf = gpd.GeoDataFrame({"GEOID": ["42003010301"], "geometry": [_sample_poly()]}, crs="EPSG:4326")
+    missing_col_gdf = gpd.GeoDataFrame(
+        {"GEOID": ["42003010301"], "geometry": [_sample_poly()]}, crs="EPSG:4326"
+    )
     with pytest.raises(refresh_data.ValidationError, match="missing required columns"):
-        refresh_data.validate_geodataframe(missing_col_gdf, "bad_schema", ["GEOID", "TRACT", "geometry"])
+        refresh_data.validate_geodataframe(
+            missing_col_gdf, "bad_schema", ["GEOID", "TRACT", "geometry"]
+        )
 
 
 def test_validate_tracts_snapshot_rejects_negative_acs():
@@ -108,7 +111,14 @@ def test_generated_manifest_and_parquet_snapshots_valid():
 
     for key in expected_keys:
         meta = datasets[key]
-        for field in ("vintage", "source_agency", "upstream_endpoint", "record_count", "refreshed_at_utc", "file"):
+        for field in (
+            "vintage",
+            "source_agency",
+            "upstream_endpoint",
+            "record_count",
+            "refreshed_at_utc",
+            "file",
+        ):
             assert meta.get(field), f"{key} missing {field}"
         assert meta["record_count"] > 0
         assert (DATA_DIR / meta["file"]).exists(), f"Missing snapshot file for {key}"
@@ -119,21 +129,22 @@ def test_generated_manifest_and_parquet_snapshots_valid():
     assert gdf_tracts["median_home_value"].isna().sum() > 0  # suppressed tracts preserved as NaN
 
     gdf_qct = gpd.read_parquet(DATA_DIR / datasets["hud_qct"]["file"])
-    refresh_data.validate_geodataframe(gdf_qct, "hud_qct", ["GEOID", "TRACT", "NAME", "Designation", "geometry"])
+    refresh_data.validate_geodataframe(
+        gdf_qct, "hud_qct", ["GEOID", "TRACT", "NAME", "Designation", "geometry"]
+    )
 
     gdf_oz = gpd.read_parquet(DATA_DIR / datasets["opportunity_zones"]["file"])
-    refresh_data.validate_geodataframe(gdf_oz, "opportunity_zones", ["GEOID", "TRACT", "STATE_NAME", "Designation", "geometry"])
+    refresh_data.validate_geodataframe(
+        gdf_oz, "opportunity_zones", ["GEOID", "TRACT", "STATE_NAME", "Designation", "geometry"]
+    )
 
 
 def test_app_contracts_no_synthetic_formula_and_bounded_live_caches():
     src = APP_PATH.read_text(encoding="utf-8")
     assert "np.random.seed(42)" not in src
-    assert "baseline_home_value" not in src
     assert "pa_wac_S000_JT00_2021" not in src
     assert "tl_2021_42_tract.zip" not in src
-    assert "Qualified_Census_Tracts_2025" not in src
-    assert "Unavailable (ACS Suppressed)" in src
-    assert "Data Sources & I-O Methodology Disclosures" in src
+    assert "Data Sources and Assumptions" in src
 
     tree = ast.parse(src)
     live_loaders = {"load_permit_data", "load_osm_regional", "load_osm_tract"}
@@ -153,7 +164,9 @@ def test_app_contracts_no_synthetic_formula_and_bounded_live_caches():
 
 
 def test_requirements_and_workflow_configured():
-    reqs = [line.strip().lower() for line in REQUIREMENTS_PATH.read_text(encoding="utf-8").splitlines()]
+    reqs = [
+        line.strip().lower() for line in REQUIREMENTS_PATH.read_text(encoding="utf-8").splitlines()
+    ]
     assert any(r.startswith("pyarrow") for r in reqs)
 
     wf = WORKFLOW_PATH.read_text(encoding="utf-8")

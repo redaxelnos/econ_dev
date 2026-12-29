@@ -9,12 +9,14 @@ SC 1.1.1 (G95, G74, G92, Situation F), SC 1.4.13 (SCR39), and SC 4.1.2 (ARIA14, 
 from __future__ import annotations
 
 import html
+import math
 import re
-from typing import Iterable, Optional, Union
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
+import pandas as pd
 import streamlit as st
 
-_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•▪◦●‣⁃\-*]+)\s+")
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•▪◦●‣\u2043\-*]+)\s+")
 
 _A11Y_CSS = """
 <style>
@@ -53,9 +55,10 @@ _A11Y_CSS = """
 """
 
 
-def inject_a11y_styles() -> None:
-    """Inject CSS utility classes that decouple visual heading size from semantic level."""
+def inject_a11y_styles(theme: str = "dark") -> None:
+    """Inject CSS utility classes for headings, screen-reader regions, summaries, and tables."""
     st.markdown(_A11Y_CSS, unsafe_allow_html=True)
+    st.markdown(get_a11y_css(theme=theme), unsafe_allow_html=True)
 
 
 def build_heading_html(
@@ -75,9 +78,7 @@ def build_heading_html(
     elif visual_level == "compact":
         size_class = "a11y-h-compact"
     else:
-        raise ValueError(
-            f"visual_level must be 1..6, 'compact', or None, got {visual_level!r}"
-        )
+        raise ValueError(f"visual_level must be 1..6, 'compact', or None, got {visual_level!r}")
 
     classes = ["a11y-heading", size_class]
     if extra_class:
@@ -89,17 +90,28 @@ def build_heading_html(
 
 def render_heading(
     text: str,
-    level: int,
+    level: int = 2,
     visual_level: Optional[Union[int, str]] = None,
     container=None,
     extra_class: str = "",
+    emoji: str | None = None,
+    sidebar: bool = False,
 ) -> None:
-    """Render a semantic HTML heading (<h1..h6>) with independent visual styling."""
-    target = st if container is None else container
-    target.markdown(
-        build_heading_html(text, level=level, visual_level=visual_level, extra_class=extra_class),
-        unsafe_allow_html=True,
-    )
+    """Render a semantic HTML heading (<h1..h6>) with optional decorative emoji and visual sizing."""
+    target = st.sidebar if sidebar else (st if container is None else container)
+    if emoji:
+        clamped_level = max(1, min(6, int(level)))
+        escaped_text = html.escape(str(text))
+        prefix = f"{decorative_icon(emoji)} "
+        markup = f'<h{clamped_level} class="a11y-heading a11y-h{clamped_level}">{prefix}{escaped_text}</h{clamped_level}>'
+        target.markdown(markup, unsafe_allow_html=True)
+    else:
+        target.markdown(
+            build_heading_html(
+                text, level=level, visual_level=visual_level, extra_class=extra_class
+            ),
+            unsafe_allow_html=True,
+        )
 
 
 def strip_bullet_prefix(item: str) -> str:
@@ -222,31 +234,9 @@ def mount_live_region(
     )
 
 
-import math
-from typing import Any, Callable, Mapping, Sequence
-
-import pandas as pd
-import streamlit as st
-
-
 def decorative_icon(emoji: str) -> str:
     """Wrap a decorative emoji so assistive technologies ignore it (WCAG 1.1.1 Situation F)."""
     return f'<span aria-hidden="true">{html.escape(emoji)}</span>'
-
-
-def render_heading(
-    text: str,
-    level: int = 2,
-    emoji: str | None = None,
-    sidebar: bool = False,
-) -> None:
-    """Render a semantic HTML heading with an optional aria-hidden decorative emoji."""
-    clamped_level = max(1, min(6, int(level)))
-    escaped_text = html.escape(text)
-    prefix = f"{decorative_icon(emoji)} " if emoji else ""
-    markup = f'<h{clamped_level} class="a11y-heading a11y-h{clamped_level}">{prefix}{escaped_text}</h{clamped_level}>'
-    target = st.sidebar if sidebar else st
-    target.markdown(markup, unsafe_allow_html=True)
 
 
 def get_a11y_css(theme: str = "dark") -> str:
@@ -394,11 +384,6 @@ def get_a11y_css(theme: str = "dark") -> str:
         }
     </style>
     """
-
-
-def inject_a11y_styles(theme: str = "dark") -> None:
-    """Inject accessible summary and table CSS into the Streamlit page."""
-    st.markdown(get_a11y_css(theme=theme), unsafe_allow_html=True)
 
 
 def build_summary_html(

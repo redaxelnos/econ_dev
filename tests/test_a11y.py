@@ -1,12 +1,8 @@
-import importlib
 import ast
+import importlib
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
-
-import pytest
-import sys
-from pathlib import Path
 
 import folium
 import pandas as pd
@@ -31,7 +27,9 @@ def test_live_region_polite_announcement():
     fake_container = MagicMock()
     fake_container.empty.return_value = fake_placeholder
 
-    region = a11y_helpers.mount_live_region("econ-sim-status", politeness="polite", container=fake_container)
+    region = a11y_helpers.mount_live_region(
+        "econ-sim-status", politeness="polite", container=fake_container
+    )
     region.announce("Simulation loaded for tract 42003010300 with 2 deployed anchor(s).")
     rendered = fake_placeholder.markdown.call_args.args[0]
     assert 'role="status"' in rendered
@@ -49,19 +47,27 @@ def test_econ_dev_uses_shared_helpers_and_valid_heading_outline():
     assert "### 📊" not in source
     assert "#### 🎯" not in source
     assert "#### Phase " not in source
-    assert "mount_live_region(\"econ-sim-status\"" in source
-    assert "mount_live_region(\"econ-kpi-status\"" in source
-    assert "mount_live_region(\"econ-alert-status\"" in source
+    assert 'mount_live_region("econ-sim-status"' in source
+    assert 'mount_live_region("econ-kpi-status"' in source
+    assert 'mount_live_region("econ-alert-status"' in source
 
     heading_levels = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "render_heading":
-            for kw in node.keywords:
-                if kw.arg == "level" and isinstance(kw.value, ast.Constant):
-                    heading_levels.append(kw.value.value)
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "render_heading"
+        ):
+            heading_levels.extend(
+                kw.value.value
+                for kw in node.keywords
+                if kw.arg == "level" and isinstance(kw.value, ast.Constant)
+            )
     assert 2 in heading_levels
     assert 3 in heading_levels
     assert 4 not in heading_levels
+
+
 def test_decorative_icon_hides_emoji_from_assistive_tech():
     rendered = a11y_helpers.decorative_icon("📍")
     assert 'aria-hidden="true"' in rendered
