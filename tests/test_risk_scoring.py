@@ -6,7 +6,6 @@ import numpy as np
 import pandas as pd
 from shapely.geometry import Point
 
-
 APP_PATH = Path(__file__).resolve().parent.parent / "app.py"
 
 
@@ -14,9 +13,7 @@ def _load_app_functions(*names, extra_globals=None):
     source = APP_PATH.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(APP_PATH))
     selected_nodes = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name in names
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names
     ]
     assert len(selected_nodes) == len(names), f"Missing functions in app.py: {names}"
     module_ast = ast.Module(body=selected_nodes, type_ignores=[])
@@ -39,14 +36,27 @@ def _make_gdf(rows):
 
 
 def _legacy_score_investment_risk(gdf_mapped, gdf_qct, gdf_oz):
-    qct_ids = set(gdf_qct["GEOID"].astype(str)) if not gdf_qct.empty and "GEOID" in gdf_qct.columns else set()
-    oz_ids = set(gdf_oz["TRACT"].astype(str)) if not gdf_oz.empty and "TRACT" in gdf_oz.columns else set()
+    qct_ids = (
+        set(gdf_qct["GEOID"].astype(str))
+        if not gdf_qct.empty and "GEOID" in gdf_qct.columns
+        else set()
+    )
+    oz_ids = (
+        set(gdf_oz["TRACT"].astype(str))
+        if not gdf_oz.empty and "TRACT" in gdf_oz.columns
+        else set()
+    )
     high_wage_threshold = np.percentile(gdf_mapped["high_wage_growth"].dropna(), 75)
 
     def evaluate_investment_risk(row):
         geoid, growth, high_wage = str(row["GEOID"]), row["job_growth"], row["high_wage_growth"]
-        is_distressed = (geoid in qct_ids) or (geoid in oz_ids) or any(geoid.endswith(t) for t in oz_ids)
-        job_str, hw_str = f"Net job change: {int(growth):+d}", f"High-Wage change: {int(high_wage):+d}"
+        is_distressed = (
+            (geoid in qct_ids) or (geoid in oz_ids) or any(geoid.endswith(t) for t in oz_ids)
+        )
+        job_str, hw_str = (
+            f"Net job change: {int(growth):+d}",
+            f"High-Wage change: {int(high_wage):+d}",
+        )
         if growth <= -30:
             return f"⚠️ Severely Disadvantaged | {job_str} | {hw_str}."
         elif is_distressed:
@@ -117,10 +127,26 @@ def test_all_seven_rating_branches_and_subsets():
 def test_oz_suffix_matching_and_empty_string_guard():
     gdf_mapped = _make_gdf(
         [
-            {"GEOID": "42003010300", "job_growth": 25, "high_wage_growth": 5},  # matches 6-char suffix
-            {"GEOID": "42101009901", "job_growth": 25, "high_wage_growth": 5},  # matches 4-char suffix
-            {"GEOID": "42003099999", "job_growth": 25, "high_wage_growth": 5},  # no match (empty string ignored)
-            {"GEOID": "999", "job_growth": 25, "high_wage_growth": 5},  # shorter than OZ token -> no match
+            {
+                "GEOID": "42003010300",
+                "job_growth": 25,
+                "high_wage_growth": 5,
+            },  # matches 6-char suffix
+            {
+                "GEOID": "42101009901",
+                "job_growth": 25,
+                "high_wage_growth": 5,
+            },  # matches 4-char suffix
+            {
+                "GEOID": "42003099999",
+                "job_growth": 25,
+                "high_wage_growth": 5,
+            },  # no match (empty string ignored)
+            {
+                "GEOID": "999",
+                "job_growth": 25,
+                "high_wage_growth": 5,
+            },  # shorter than OZ token -> no match
         ]
     )
     gdf_qct = gpd.GeoDataFrame()
@@ -166,7 +192,9 @@ def test_empty_and_missing_column_inputs():
     bad_qct = _make_gdf([{"OTHER": "42003010300"}])
     bad_oz = _make_gdf([{"OTHER": "010300"}])
     scored_missing, _, _ = score_investment_risk(gdf_mapped, bad_qct, bad_oz)
-    assert scored_missing["Investment_Rating"].tolist() == scored_empty["Investment_Rating"].tolist()
+    assert (
+        scored_missing["Investment_Rating"].tolist() == scored_empty["Investment_Rating"].tolist()
+    )
 
     # Empty gdf_mapped
     empty_mapped = gpd.GeoDataFrame(
@@ -216,13 +244,25 @@ def test_load_scored_core_data_calls_static_loaders_and_scores():
     app.load_scored_core_data.clear()
     sample_tracts = _make_gdf(
         [
-            {"GEOID": "42003000100", "job_growth": -15.0, "high_wage_growth": 0.0, "baseline_jobs": 500.0},
-            {"GEOID": "42003000200", "job_growth": 30.0, "high_wage_growth": 40.0, "baseline_jobs": 1200.0},
+            {
+                "GEOID": "42003000100",
+                "job_growth": -15.0,
+                "high_wage_growth": 0.0,
+                "baseline_jobs": 500.0,
+            },
+            {
+                "GEOID": "42003000200",
+                "job_growth": 30.0,
+                "high_wage_growth": 40.0,
+                "baseline_jobs": 1200.0,
+            },
         ]
     )
     sample_acs = {
         "status": "live",
-        "data": pd.DataFrame({"GEOID": ["42003000100", "42003000200"], "acs_home_value": [210000.0, 340000.0]}),
+        "data": pd.DataFrame(
+            {"GEOID": ["42003000100", "42003000200"], "acs_home_value": [210000.0, 340000.0]}
+        ),
         "loaded_at": "2026-12-28 18:00 UTC",
         "error": None,
     }
@@ -240,7 +280,9 @@ def test_load_scored_core_data_calls_static_loaders_and_scores():
 
     def fake_load_federal(layer_type, service_url):
         calls.append(("federal", layer_type, service_url))
-        return (sample_qct if layer_type == "QCT" else sample_oz), f"2026-12-28 18:0{1 if layer_type == 'QCT' else 2} UTC"
+        return (
+            sample_qct if layer_type == "QCT" else sample_oz
+        ), f"2026-12-28 18:0{1 if layer_type == 'QCT' else 2} UTC"
 
     with (
         patch.object(app, "load_census_data", side_effect=fake_load_census),
@@ -271,7 +313,13 @@ def test_load_scored_core_data_calls_static_loaders_and_scores():
 
     assert len(calls) == 4
     assert set(calls) == {
-        ("census", "https://example.org/xwalk", "https://example.org/wac_start", "https://example.org/wac_end", "https://example.org/tiger"),
+        (
+            "census",
+            "https://example.org/xwalk",
+            "https://example.org/wac_start",
+            "https://example.org/wac_end",
+            "https://example.org/tiger",
+        ),
         ("acs", "https://example.org/acs", "2023", 15, True, "secret"),
         ("federal", "QCT", "https://example.org/qct"),
         ("federal", "OZ", "https://example.org/oz"),

@@ -122,10 +122,12 @@ def test_startup_loaders_run_concurrently_for_pittsburgh():
         mock.patch.object(app, "load_osm_regional", side_effect=slow_osm_loader) as m_osm,
     ):
         t0 = time.perf_counter()
-        gdf_base, acs_result, gdf_qct, gdf_oz, gdf_permits, gdf_infra, timestamps = app.load_startup_data(
-            "Pittsburgh",
-            "Allegheny County, Pennsylvania, USA",
-            config,
+        gdf_base, acs_result, gdf_qct, gdf_oz, gdf_permits, gdf_infra, timestamps = (
+            app.load_startup_data(
+                "Pittsburgh",
+                "Allegheny County, Pennsylvania, USA",
+                config,
+            )
         )
         elapsed = time.perf_counter() - t0
 
@@ -151,7 +153,9 @@ def test_startup_skips_permits_outside_pittsburgh():
         mock.patch.object(app, "load_permit_data") as m_permits,
         mock.patch.object(app, "load_osm_regional", return_value=gpd.GeoDataFrame()) as m_osm,
     ):
-        _, _, _, _, gdf_permits, gdf_infra, timestamps = app.load_startup_data("Statewide View", None, config)
+        _, _, _, _, gdf_permits, gdf_infra, timestamps = app.load_startup_data(
+            "Statewide View", None, config
+        )
 
     m_permits.assert_not_called()
     m_osm.assert_called_once_with(None)
@@ -166,7 +170,9 @@ def test_startup_isolates_non_core_provider_failures():
     with (
         mock.patch.object(app, "load_census_data", return_value=(sample_census, "ts")),
         mock.patch.object(app, "load_acs_home_values", side_effect=requests.Timeout("acs timeout")),
-        mock.patch.object(app, "load_federal_boundaries", side_effect=requests.Timeout("arcgis timeout")),
+        mock.patch.object(
+            app, "load_federal_boundaries", side_effect=requests.Timeout("arcgis timeout")
+        ),
         mock.patch.object(app, "load_permit_data", side_effect=requests.Timeout("wprdc timeout")),
         mock.patch.object(app, "load_osm_regional", side_effect=RuntimeError("osm timeout")),
     ):
@@ -226,7 +232,9 @@ def test_census_data_downloads_concurrently_and_preserves_schema():
         )
         elapsed = time.perf_counter() - t0
 
-    assert elapsed < delay * 2.5, f"Expected 4 concurrent Census downloads (~{delay}s), got {elapsed:.3f}s"
+    assert elapsed < delay * 2.5, (
+        f"Expected 4 concurrent Census downloads (~{delay}s), got {elapsed:.3f}s"
+    )
     assert len(responses) == 4
     assert all(r.closed for r in responses)
     assert isinstance(loaded_at, str) and "UTC" in loaded_at
@@ -258,7 +266,15 @@ def test_federal_boundaries_reuses_pooled_session_and_closes_responses():
             "properties": {"GEOID": f"42003{i:06d}", "TRACT": f"{i:06d}", "NAME": f"Tract {i}"},
             "geometry": {
                 "type": "Polygon",
-                "coordinates": [[[-80.0, 40.44], [-79.99, 40.44], [-79.99, 40.45], [-80.0, 40.45], [-80.0, 40.44]]],
+                "coordinates": [
+                    [
+                        [-80.0, 40.44],
+                        [-79.99, 40.44],
+                        [-79.99, 40.45],
+                        [-80.0, 40.45],
+                        [-80.0, 40.44],
+                    ]
+                ],
             },
         }
         for i in range(1000)
@@ -269,7 +285,15 @@ def test_federal_boundaries_reuses_pooled_session_and_closes_responses():
             "properties": {"GEOID": "42003999999", "TRACT": "999999", "NAME": "Tract Last"},
             "geometry": {
                 "type": "Polygon",
-                "coordinates": [[[-80.0, 40.44], [-79.99, 40.44], [-79.99, 40.45], [-80.0, 40.45], [-80.0, 40.44]]],
+                "coordinates": [
+                    [
+                        [-80.0, 40.44],
+                        [-79.99, 40.44],
+                        [-79.99, 40.45],
+                        [-80.0, 40.45],
+                        [-80.0, 40.44],
+                    ]
+                ],
             },
         }
     ]
@@ -310,7 +334,9 @@ def test_permit_data_reuses_pooled_session_and_handles_timeout():
 
     app.load_permit_data.clear()
     with mock.patch.object(app, "get_http_session", return_value=fake_session):
-        gdf_permits, loaded_at = app.load_permit_data(config["wprdc_url"], config["wprdc_resource_id"])
+        gdf_permits, loaded_at = app.load_permit_data(
+            config["wprdc_url"], config["wprdc_resource_id"]
+        )
 
     assert len(gdf_permits) == 1
     assert gdf_permits.iloc[0]["cost"] == 250000
@@ -338,7 +364,9 @@ def test_acs_home_values_reuses_pooled_session_and_closes_response():
     fake_session.get.return_value = resp
 
     with mock.patch.object(app, "get_http_session", return_value=fake_session):
-        res = app.load_acs_home_values("https://api.census.gov/data/2023/acs/acs5", "2023", timeout_seconds=15)
+        res = app.load_acs_home_values(
+            "https://api.census.gov/data/2023/acs/acs5", "2023", timeout_seconds=15
+        )
 
     assert res["status"] == "live"
     assert len(res["data"]) == 1
@@ -370,7 +398,15 @@ def test_per_loader_caching_across_region_changes():
                     "properties": {"GEOID": "42003010300", "TRACT": "010300", "NAME": "Tract"},
                     "geometry": {
                         "type": "Polygon",
-                        "coordinates": [[[-80.0, 40.44], [-79.99, 40.44], [-79.99, 40.45], [-80.0, 40.45], [-80.0, 40.44]]],
+                        "coordinates": [
+                            [
+                                [-80.0, 40.44],
+                                [-79.99, 40.44],
+                                [-79.99, 40.45],
+                                [-80.0, 40.45],
+                                [-80.0, 40.44],
+                            ]
+                        ],
                     },
                 }
             ]

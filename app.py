@@ -1,13 +1,15 @@
 import atexit
 import hashlib
 import http.cookiejar
+import json
 import logging
 import os
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import altair as alt
 import branca.colormap as cm
@@ -29,7 +31,6 @@ from a11y_controls import (
     render_synced_selectbox,
 )
 from a11y_helpers import (
-    decorative_icon,
     flush_live_announcement,
     inject_a11y_styles,
     mount_live_region,
@@ -118,6 +119,11 @@ def _download_to_file(url: str, dest_path: str, timeout: int = 60) -> str:
                     f.write(chunk)
     return dest_path
 
+
+# Prebuilt snapshot manifest paths & ACS suppression label
+DATA_DIR = Path(__file__).resolve().parent / "data"
+MANIFEST_PATH = DATA_DIR / "data_manifest.json"
+ACS_UNAVAILABLE_LABEL = "Unavailable (ACS Suppressed)"
 
 # Cache TTL (24 hours) for all live dataset loaders
 CACHE_TTL_SECONDS = 86400
@@ -267,8 +273,64 @@ REGIONS = {
     },
 }
 
+
+# ---------------------------------------------------------
+# Typed External Data Exceptions (Prevent Caching Failures)
+# ---------------------------------------------------------
+class ExternalDataError(RuntimeError):
+    """Base exception raised by cached data loaders so failures are never cached."""
+
+    def __init__(self, source: str, message: str, status: str = "unavailable") -> None:
+        super().__init__(message)
+        self.source = source
+        self.user_message = message
+        self.status = status
+
+
+class CensusDataError(ExternalDataError):
+    """Raised when core Pennsylvania Census LODES or TIGER data fails to load."""
+
+
+class PermitDataError(ExternalDataError):
+    """Raised when WPRDC commercial permit data fails to load."""
+
+
+class OSMDataError(ExternalDataError):
+    """Raised when OpenStreetMap Overpass/OSMnx queries fail."""
+
+
+class FederalBoundaryError(ExternalDataError):
+    """Raised when ArcGIS QCT or OZ boundary queries fail or paginate partially."""
+
+
 def _utc_now_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _is_osm_empty_response(exc: Exception, ox_module: Any) -> bool:
+    """Return True if an OSMnx exception represents a valid empty query response."""
+    ox_errors = getattr(ox_module, "_errors", None)
+    insufficient_cls = getattr(ox_errors, "InsufficientResponseError", None)
+    if insufficient_cls is not None and isinstance(exc, insufficient_cls):
+        return True
+    return exc.__class__.__name__ == "InsufficientResponseError"
+
+
+def format_home_value(value: Any) -> str:
+    """Format ACS B25077_001E median home value or return an explicit unavailable label."""
+    if value is None or pd.isna(value) or float(value) <= 0:
+        return ACS_UNAVAILABLE_LABEL
+    return f"${round(float(value)):,}"
+
+
+def load_manifest() -> dict:
+    """Load snapshot metadata from data/data_manifest.json."""
+    if not MANIFEST_PATH.exists():
+        raise FileNotFoundError(
+            f"Snapshot manifest not found at {MANIFEST_PATH}. "
+            "Run `python scripts/refresh_data.py` to generate Parquet snapshots."
+        )
+    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
 
 def get_config_value(key: str, default: str = "") -> str:
@@ -282,8 +344,8 @@ def get_config_value(key: str, default: str = "") -> str:
             secret_val = st.secrets[key]
             if secret_val is not None and str(secret_val).strip() != "":
                 return str(secret_val).strip()
-    except Exception:
-        pass
+    except (AttributeError, KeyError, FileNotFoundError, RuntimeError):
+        return default
 
     return default
 
@@ -296,9 +358,315 @@ def _parse_positive_int(raw_val: str, default: int) -> int:
         return default
 
 
+osm_tags = {
+    "amenity": [
+        "bank",
+        "hospital",
+        "childcare",
+        "university",
+        "college",
+        "clinic",
+        "dentist",
+        "pharmacy",
+    ],
+    "shop": ["supermarket", "mall", "wholesale"],
+    "healthcare": ["hospital", "clinic", "center"],
+}
+
+
+# --- PURE TRACT SEARCH, FLY-TO & I-O OVERRIDE HELPERS ---
+def build_tract_lookup(gdf_mapped):
+    """Build a sorted list of GEOID strings and display labels using NAMELSAD, NAME, or GEOID."""
+    if gdf_mapped is None or len(gdf_mapped) == 0 or "GEOID" not in gdf_mapped.columns:
+        return [], {}
+
+    has_namelsad = "NAMELSAD" in gdf_mapped.columns
+    has_name = "NAME" in gdf_mapped.columns
+
+    labels = {}
+    for _, row in gdf_mapped.iterrows():
+        geoid = str(row["GEOID"]).strip()
+        if not geoid:
+            continue
+        namelsad = row["NAMELSAD"] if has_namelsad else None
+        name = row["NAME"] if has_name else None
+
+        if namelsad is not None and pd.notna(namelsad) and str(namelsad).strip():
+            labels[geoid] = f"{geoid} — {str(namelsad).strip()}"
+        elif name is not None and pd.notna(name) and str(name).strip():
+            labels[geoid] = f"{geoid} — Tract {str(name).strip()}"
+        else:
+            labels[geoid] = geoid
+
+    sorted_geoids = sorted(labels.keys())
+    return sorted_geoids, labels
+
+
+def resolve_tract_fly_to(gdf_mapped, geoid, zoom=14):
+    """Resolve [lat, lon] centroid and zoom level for a target census tract GEOID."""
+    if gdf_mapped is None or len(gdf_mapped) == 0 or "GEOID" not in gdf_mapped.columns or not geoid:
+        return None, None
+
+    matched = gdf_mapped[gdf_mapped["GEOID"].astype(str) == str(geoid)]
+    if matched.empty:
+        return None, None
+
+    geom = matched.geometry.iloc[0]
+    if geom is None or geom.is_empty:
+        return None, None
+
+    centroid = geom.centroid
+    return [float(centroid.y), float(centroid.x)], int(zoom)
+
+
+def compute_baseline_io_totals(selected_anchors, io_matrix):
+    """Sum baseline CapEx ($M) and direct jobs from io_matrix for selected anchors."""
+    base_capex = 0.0
+    base_direct = 0
+    if not selected_anchors or not io_matrix:
+        return {"capex": 0.0, "direct": 0}
+
+    for anchor_name in selected_anchors:
+        entry = io_matrix.get(anchor_name)
+        if entry:
+            base_capex += float(entry.get("capex", 0.0))
+            base_direct += int(entry.get("direct", 0))
+    return {"capex": round(base_capex, 2), "direct": int(base_direct)}
+
+
+def reset_tract_overrides(overrides_store, geoid):
+    """Remove any saved I-O override entry for the given tract GEOID."""
+    if overrides_store is None or geoid is None:
+        return overrides_store
+    overrides_store.pop(str(geoid), None)
+    return overrides_store
+
+
+def compute_io_impact(
+    selected_anchors,
+    io_matrix,
+    overrides=None,
+    base_jobs=0.0,
+    base_home_value=0.0,
+):
+    """Compute Input-Output (I-O) projections with optional CapEx, direct job, and multiplier overrides."""
+    base_j = float(base_jobs)
+    base_val_is_na = pd.isna(base_home_value)
+    base_val = np.nan if base_val_is_na else float(base_home_value)
+
+    base_capex = 0.0
+    base_const = 0.0
+    base_direct = 0.0
+    base_indirect = 0.0
+    base_induced = 0.0
+    base_tax = 0.0
+    base_retail = 0.0
+    base_housing_pct = 0.0
+
+    has_commercial = False
+    has_transit = False
+    max_build_years = 1
+    job_categories = set()
+    dream_flags = []
+    stretch_flags = []
+    plausible_flags = []
+
+    if not selected_anchors:
+        return {
+            "plausible_flags": [],
+            "stretch_flags": [],
+            "dream_flags": [],
+            "synergy_active": False,
+            "synergy_multiplier": 1.0,
+            "multiplier_scale": 1.0,
+            "max_build_years": 1,
+            "job_categories": [],
+            "tot_capex": 0.0,
+            "tot_const": 0,
+            "tot_direct": 0,
+            "tot_indirect": 0,
+            "tot_induced": 0,
+            "tot_retail": 0,
+            "tot_tax": 0,
+            "tot_housing_pct": 0.0,
+            "primary_indirect": 0.0,
+            "primary_induced": 0.0,
+            "primary_retail": 0.0,
+            "primary_jobs_created": 0.0,
+            "primary_proj_jobs": base_j,
+            "primary_proj_val": np.nan if base_val_is_na else base_val,
+            "halo_indirect": 0.0,
+            "halo_induced": 0.0,
+            "halo_retail": 0.0,
+            "halo_total_jobs": 0.0,
+            "halo_tax": 0.0,
+            "halo_housing_pct": 0.0,
+        }
+
+    for anchor_name in selected_anchors:
+        if ("Mega-Scale" in anchor_name or "High-Speed Rail" in anchor_name) and base_j < 1500:
+            dream_flags.append(anchor_name)
+        elif ("Regional" in anchor_name or "BRT" in anchor_name) and base_j < 500:
+            stretch_flags.append(anchor_name)
+        else:
+            plausible_flags.append(anchor_name)
+
+        if (
+            "Mega-Scale Hospital" in anchor_name
+            or "High-Speed Rail" in anchor_name
+            or "Mega-Scale College" in anchor_name
+            or "Mega-Scale Advanced Manufacturing" in anchor_name
+            or "Mega-Scale Tech" in anchor_name
+        ):
+            max_build_years = max(max_build_years, 5)
+        elif (
+            "Regional-Scale Hospital" in anchor_name
+            or "Smart Freight Corridor" in anchor_name
+            or "BRT" in anchor_name
+            or "Large / Enterprise" in anchor_name
+        ):
+            max_build_years = max(max_build_years, 3)
+        elif (
+            "Medium / Regional" in anchor_name
+            or "Small / Community-Scale Hospital" in anchor_name
+            or "University" in anchor_name
+            or "Manufacturing" in anchor_name
+        ):
+            max_build_years = max(max_build_years, 2)
+
+        if anchor_name in io_matrix:
+            if (
+                "Transit" in anchor_name
+                or "BRT" in anchor_name
+                or "Complete Streets" in anchor_name
+                or "Freight" in anchor_name
+            ):
+                has_transit = True
+            elif "Campus" in anchor_name or "Hospital" in anchor_name or "Hub" in anchor_name:
+                has_commercial = True
+
+            if "Hospital" in anchor_name:
+                job_categories.update(["Clinical Healthcare", "Medical Admin", "Facilities Ops"])
+            elif "Grocery" in anchor_name:
+                job_categories.update(["Retail Sales", "Inventory Mgt", "Customer Service"])
+            elif "College" in anchor_name:
+                job_categories.update(["Higher Education", "Research", "Campus Admin"])
+            elif "Fulfillment" in anchor_name:
+                job_categories.update(["Logistics", "Warehousing", "Supply Chain Ops"])
+            elif "Bank" in anchor_name:
+                job_categories.update(["Financial Services", "Wealth Mgt", "Retail Banking"])
+            elif "Childcare" in anchor_name:
+                job_categories.update(["Early Education", "Caregiving"])
+            elif "Manufacturing" in anchor_name:
+                job_categories.update(["Precision Manufacturing", "Engineering", "Assembly"])
+            elif "Tech" in anchor_name:
+                job_categories.update(["Software Engineering", "R&D", "Data Science"])
+            elif (
+                "Transit" in anchor_name
+                or "BRT" in anchor_name
+                or "Rail" in anchor_name
+                or "Complete Streets" in anchor_name
+            ):
+                job_categories.update(
+                    ["Transit Operations", "Fleet Maintenance", "Civil Engineering"]
+                )
+
+            d = io_matrix[anchor_name]
+            base_capex += float(d["capex"])
+            base_const += float(d["const"])
+            base_direct += float(d["direct"])
+            base_indirect += float(d["indirect"])
+            base_induced += float(d["induced"])
+            base_tax += float(d["tax"])
+            base_retail += float(d["retail"])
+            base_housing_pct += float(d["housing"])
+
+    override_dict = overrides if isinstance(overrides, dict) else {}
+    multiplier_scale = float(override_dict.get("multiplier_scale", 1.0))
+
+    if override_dict.get("capex") is not None:
+        tot_capex = float(override_dict["capex"])
+    else:
+        tot_capex = float(base_capex)
+
+    capex_ratio = (tot_capex / base_capex) if base_capex > 0 else 0.0
+    tot_const = round(base_const * capex_ratio)
+
+    if override_dict.get("direct") is not None:
+        tot_direct_pre = float(override_dict["direct"])
+    else:
+        tot_direct_pre = float(base_direct)
+
+    direct_ratio = (tot_direct_pre / base_direct) if base_direct > 0 else 0.0
+    secondary_scale = direct_ratio * multiplier_scale
+
+    tot_indirect_pre = base_indirect * secondary_scale
+    tot_induced_pre = base_induced * secondary_scale
+    tot_retail_pre = base_retail * secondary_scale
+    tot_tax_pre = base_tax * secondary_scale
+    tot_housing_pre = base_housing_pct * secondary_scale
+
+    synergy_active = has_commercial and has_transit
+    synergy_multiplier = 1.25 if synergy_active else 1.0
+
+    tot_direct = int(tot_direct_pre * synergy_multiplier)
+    tot_indirect = int(tot_indirect_pre * synergy_multiplier)
+    tot_induced = int(tot_induced_pre * synergy_multiplier)
+    tot_retail = int(tot_retail_pre * synergy_multiplier)
+    tot_tax = int(tot_tax_pre * synergy_multiplier)
+    tot_housing_pct = tot_housing_pre * synergy_multiplier
+
+    local_capture, halo_capture = 0.40, 0.60
+    primary_indirect = tot_indirect * local_capture
+    primary_induced = tot_induced * local_capture
+    primary_retail = tot_retail * local_capture
+    primary_jobs_created = tot_direct + primary_indirect + primary_induced + primary_retail
+    primary_proj_jobs = base_j + primary_jobs_created
+    primary_proj_val = np.nan if base_val_is_na else base_val * (1 + tot_housing_pct)
+
+    halo_indirect = tot_indirect * halo_capture
+    halo_induced = tot_induced * halo_capture
+    halo_retail = tot_retail * halo_capture
+    halo_total_jobs = halo_indirect + halo_induced + halo_retail
+    halo_tax = tot_tax * 0.35
+
+    return {
+        "plausible_flags": plausible_flags,
+        "stretch_flags": stretch_flags,
+        "dream_flags": dream_flags,
+        "synergy_active": synergy_active,
+        "synergy_multiplier": synergy_multiplier,
+        "multiplier_scale": multiplier_scale,
+        "max_build_years": max_build_years,
+        "job_categories": sorted(job_categories),
+        "tot_capex": round(tot_capex, 2),
+        "tot_const": int(tot_const),
+        "tot_direct": int(tot_direct),
+        "tot_indirect": int(tot_indirect),
+        "tot_induced": int(tot_induced),
+        "tot_retail": int(tot_retail),
+        "tot_tax": int(tot_tax),
+        "tot_housing_pct": tot_housing_pct,
+        "primary_indirect": primary_indirect,
+        "primary_induced": primary_induced,
+        "primary_retail": primary_retail,
+        "primary_jobs_created": primary_jobs_created,
+        "primary_proj_jobs": primary_proj_jobs,
+        "primary_proj_val": primary_proj_val,
+        "halo_indirect": halo_indirect,
+        "halo_induced": halo_induced,
+        "halo_retail": halo_retail,
+        "halo_total_jobs": halo_total_jobs,
+        "halo_tax": halo_tax,
+        "halo_housing_pct": tot_housing_pct * 0.35,
+    }
+
+
 def build_data_config() -> dict:
     """Centralized dataset vintages and endpoint URLs with env var / st.secrets overrides."""
-    lodes_base_url = get_config_value("LODES_BASE_URL", "https://lehd.ces.census.gov/data/lodes/LODES8/pa").rstrip("/")
+    lodes_base_url = get_config_value(
+        "LODES_BASE_URL", "https://lehd.ces.census.gov/data/lodes/LODES8/pa"
+    ).rstrip("/")
     lodes_start_year = get_config_value("LODES_START_YEAR", "2018")
     lodes_end_year = get_config_value("LODES_END_YEAR", "2023")
     tiger_year = get_config_value("TIGER_YEAR", "2024")
@@ -328,7 +696,9 @@ def build_data_config() -> dict:
             "ACS_API_URL",
             f"https://api.census.gov/data/{acs_year}/acs/acs5",
         ),
-        "acs_timeout_seconds": _parse_positive_int(get_config_value("ACS_TIMEOUT_SECONDS", "15"), 15),
+        "acs_timeout_seconds": _parse_positive_int(
+            get_config_value("ACS_TIMEOUT_SECONDS", "15"), 15
+        ),
         "census_api_key": get_config_value("CENSUS_API_KEY", ""),
         "qct_vintage": qct_vintage,
         "qct_service_url": get_config_value(
@@ -339,8 +709,12 @@ def build_data_config() -> dict:
             "OZ_SERVICE_URL",
             "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/Opportunity_Zones/FeatureServer/0/query",
         ),
-        "wprdc_url": get_config_value("WPRDC_URL", "https://data.wprdc.org/api/3/action/datastore_search"),
-        "wprdc_resource_id": get_config_value("WPRDC_RESOURCE_ID", "20162fb2-7a09-43c1-b0b3-34e87754d9a8"),
+        "wprdc_url": get_config_value(
+            "WPRDC_URL", "https://data.wprdc.org/api/3/action/datastore_search"
+        ),
+        "wprdc_resource_id": get_config_value(
+            "WPRDC_RESOURCE_ID", "20162fb2-7a09-43c1-b0b3-34e87754d9a8"
+        ),
         "cache_ttl_seconds": CACHE_TTL_SECONDS,
     }
 
@@ -397,7 +771,9 @@ def add_tract_display_columns(gdf_mapped: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
         namelsad = row["NAMELSAD"] if has_namelsad else None
         name = row["NAME"] if has_name else None
         cfp = row["COUNTYFP"] if has_countyfp else None
-        c_name, d_name = format_tract_display_name(geoid_str, namelsad=namelsad, name=name, county_fp=cfp)
+        c_name, d_name = format_tract_display_name(
+            geoid_str, namelsad=namelsad, name=name, county_fp=cfp
+        )
         county_names.append(c_name)
         display_names.append(d_name)
         tooltip_labels.append(f"{d_name} (GEOID: {geoid_str})")
@@ -450,7 +826,9 @@ def compute_modeled_home_value(high_wage_growth: pd.Series, baseline_jobs: pd.Se
     return estimate.clip(lower=95000, upper=650000)
 
 
-def merge_acs_home_values(gdf_mapped: gpd.GeoDataFrame, acs_result: dict, acs_year: str) -> gpd.GeoDataFrame:
+def merge_acs_home_values(
+    gdf_mapped: gpd.GeoDataFrame, acs_result: dict, acs_year: str
+) -> gpd.GeoDataFrame:
     """Merge live ACS B25077_001E median home values into gdf_mapped with explicit proxy labeling."""
     result = gdf_mapped.copy()
     result["GEOID"] = result["GEOID"].astype(str)
@@ -471,7 +849,9 @@ def merge_acs_home_values(gdf_mapped: gpd.GeoDataFrame, acs_result: dict, acs_ye
         result["acs_home_value"] = np.nan
 
     valid_acs_mask = result["acs_home_value"].notna() & (result["acs_home_value"] > 0)
-    result["baseline_home_value"] = np.where(valid_acs_mask, result["acs_home_value"], modeled_values)
+    result["baseline_home_value"] = np.where(
+        valid_acs_mask, result["acs_home_value"], modeled_values
+    )
     result["home_value_is_verified"] = valid_acs_mask
     result["home_value_source"] = np.where(
         valid_acs_mask,
@@ -479,10 +859,12 @@ def merge_acs_home_values(gdf_mapped: gpd.GeoDataFrame, acs_result: dict, acs_ye
         "Job-Based Modeled Proxy (Modeled Home Value Estimate)",
     )
     result["home_value_display"] = [
-        f"${int(round(val)):,} (ACS {acs_year} B25077_001E)"
+        f"${round(val):,} (ACS {acs_year} B25077_001E)"
         if verified
-        else f"${int(round(val)):,} (Job-Based Proxy — Modeled Home Value Estimate)"
-        for val, verified in zip(result["baseline_home_value"], result["home_value_is_verified"])
+        else f"${round(val):,} (Job-Based Proxy — Modeled Home Value Estimate)"
+        for val, verified in zip(
+            result["baseline_home_value"], result["home_value_is_verified"], strict=False
+        )
     ]
     return result
 
@@ -554,7 +936,9 @@ def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger
         )
         del xwalk_map
 
-    df_jobs = pd.merge(tract_end, tract_start, on="trct", suffixes=("_end", "_start"), how="outer").fillna(0)
+    df_jobs = pd.merge(
+        tract_end, tract_start, on="trct", suffixes=("_end", "_start"), how="outer"
+    ).fillna(0)
     df_jobs["baseline_jobs"] = df_jobs["C000_end"]
     df_jobs["C000_21"] = df_jobs["C000_end"]
     df_jobs["job_growth"] = df_jobs["C000_end"] - df_jobs["C000_start"]
@@ -701,7 +1085,9 @@ def load_permit_data(wprdc_url: str, resource_id: str):
             df_permits = pd.DataFrame(response.json()["result"]["records"])
         if df_permits.empty:
             return gpd.GeoDataFrame(), loaded_at
-        df_permits["cost"] = pd.to_numeric(df_permits.get("estimated_cost", 0), errors="coerce").fillna(0)
+        df_permits["cost"] = pd.to_numeric(
+            df_permits.get("estimated_cost", 0), errors="coerce"
+        ).fillna(0)
         lat_col = "latitude" if "latitude" in df_permits.columns else "y"
         lon_col = "longitude" if "longitude" in df_permits.columns else "x"
         if lat_col not in df_permits.columns or lon_col not in df_permits.columns:
@@ -713,7 +1099,7 @@ def load_permit_data(wprdc_url: str, resource_id: str):
             crs="EPSG:4326",
         )[lambda x: x["cost"] > 0]
         return gdf, loaded_at
-    except Exception:
+    except (requests.RequestException, ValueError, KeyError, TypeError, OSError):
         return gpd.GeoDataFrame(), loaded_at
 
 
@@ -726,21 +1112,33 @@ def load_osm_regional(query_str: Optional[str]):
         gdf = ox.features_from_place(query_str, tags=OSM_TAGS)
         if not gdf.empty:
             return gdf.to_crs(epsg=4326)
-    except Exception:
-        pass
+    except (
+        requests.RequestException,
+        ValueError,
+        KeyError,
+        TypeError,
+        OSError,
+        RuntimeError,
+    ) as exc:
+        logger.debug("OSM regional fetch failed for %s: %s", query_str, exc)
     return gpd.GeoDataFrame()
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_osm_tract(wkt_polygon: str):
-    from shapely import wkt
-
     try:
         gdf = ox.features_from_polygon(wkt.loads(wkt_polygon), tags=OSM_TAGS)
         if not gdf.empty:
             return gdf.to_crs(epsg=4326)
-    except Exception:
-        pass
+    except (
+        requests.RequestException,
+        ValueError,
+        KeyError,
+        TypeError,
+        OSError,
+        RuntimeError,
+    ) as exc:
+        logger.debug("OSM tract fetch failed: %s", exc)
     return gpd.GeoDataFrame()
 
 
@@ -776,14 +1174,18 @@ def load_federal_boundaries(layer_type: str, service_url: str):
                     offset += 1000
                 else:
                     break
-        except Exception:
+        except (requests.RequestException, ValueError, KeyError, TypeError, OSError):
             break
     if all_features:
-        gdf = gpd.GeoDataFrame.from_features({"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326")
+        gdf = gpd.GeoDataFrame.from_features(
+            {"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326"
+        )
         if not gdf.empty:
             gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
             gdf["Designation"] = (
-                "Low-Income Qualified Census Tract (HUD)" if layer_type == "QCT" else "Federal Opportunity Zone"
+                "Low-Income Qualified Census Tract (HUD)"
+                if layer_type == "QCT"
+                else "Federal Opportunity Zone"
             )
             return gdf, loaded_at
     return gpd.GeoDataFrame(), loaded_at
@@ -844,7 +1246,15 @@ def load_startup_data(
             acs_result = futures["acs"].result()
             if not isinstance(acs_result, dict):
                 raise TypeError("Unexpected ACS response format")
-        except Exception as exc:
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("ACS startup loader failed; falling back: %s", exc)
             acs_result = _fallback_acs_result(data_config, exc)
 
         def _safe_gdf_with_timestamp(key: str):
@@ -857,8 +1267,15 @@ def load_startup_data(
                     return (gdf if isinstance(gdf, gpd.GeoDataFrame) else gpd.GeoDataFrame()), ts
                 if isinstance(result, gpd.GeoDataFrame):
                     return result, _utc_now_str()
-            except Exception:
-                pass
+            except (
+                requests.RequestException,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                KeyError,
+                OSError,
+            ) as exc:
+                logger.warning("Non-core startup loader '%s' failed: %s", key, exc)
             return gpd.GeoDataFrame(), _utc_now_str()
 
         gdf_qct, load_timestamps["qct"] = _safe_gdf_with_timestamp("qct")
@@ -870,10 +1287,60 @@ def load_startup_data(
         try:
             infra_res = futures["infra"].result()
             gdf_infra = infra_res if isinstance(infra_res, gpd.GeoDataFrame) else gpd.GeoDataFrame()
-        except Exception:
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("Regional OSM startup loader failed: %s", exc)
             gdf_infra = gpd.GeoDataFrame()
 
     return gdf_base, acs_result, gdf_qct, gdf_oz, gdf_permits, gdf_infra, load_timestamps
+
+
+def evaluate_investment_risk(
+    row: Any,
+    qct_ids: Set[str],
+    oz_ids: Set[str],
+    high_wage_threshold: float,
+    qct_available: bool = True,
+    oz_available: bool = True,
+) -> str:
+    """Classify tract risk while marking federal distress as unverified if QCT or OZ failed."""
+    geoid, growth, high_wage = str(row["GEOID"]), row["job_growth"], row["high_wage_growth"]
+    is_distressed = (
+        (geoid in qct_ids) or (geoid in oz_ids) or any(geoid.endswith(t) for t in oz_ids)
+    )
+    job_str, hw_str = f"Net job change: {int(growth):+d}", f"High-Wage change: {int(high_wage):+d}"
+    federal_verified = bool(qct_available and oz_available)
+
+    if growth <= -30:
+        return f"⚠️ Severely Disadvantaged | {job_str} | {hw_str}."
+    if is_distressed:
+        return (
+            f"🔴 High-Risk / Caution | {job_str} | {hw_str}."
+            if growth < -10
+            else f"🟡 Distressed / Stagnant | {job_str} | {hw_str}."
+            if growth < 20
+            else f"🟢 Distressed / High-Growth | {job_str} | {hw_str}."
+        )
+    if not federal_verified:
+        if high_wage >= high_wage_threshold and growth > 10:
+            return f"⚠️ Federal Distress Unverified (High-Wage Growth) | {job_str} | {hw_str}."
+        if growth < -10:
+            return f"⚠️ Declining Tract (Federal Distress Unverified) | {job_str} | {hw_str}."
+        return f"❓ Federal Distress Unverified | {job_str} | {hw_str}."
+
+    return (
+        f"🌟 High Opportunity Hub | {job_str} | {hw_str}."
+        if (high_wage >= high_wage_threshold and growth > 10)
+        else f"⚠️ Declining Standard Tract | {job_str} | {hw_str}."
+        if growth < -10
+        else f"⚪ Stable | {job_str} | {hw_str}."
+    )
 
 
 def score_investment_risk(gdf_mapped, gdf_qct, gdf_oz):
@@ -894,7 +1361,9 @@ def score_investment_risk(gdf_mapped, gdf_qct, gdf_oz):
     )
 
     valid_high_wage = scored["high_wage_growth"].dropna()
-    high_wage_threshold = np.percentile(valid_high_wage, 75) if not valid_high_wage.empty else np.inf
+    high_wage_threshold = (
+        np.percentile(valid_high_wage, 75) if not valid_high_wage.empty else np.inf
+    )
 
     geoid_s = scored["GEOID"].astype(str)
     is_distressed = geoid_s.isin(qct_ids) if qct_ids else pd.Series(False, index=scored.index)
@@ -931,7 +1400,7 @@ def score_investment_risk(gdf_mapped, gdf_qct, gdf_oz):
     hw_ints = scored["high_wage_growth"].fillna(0).astype(int).to_numpy()
     scored["Investment_Rating"] = [
         f"{prefix} | Net job change: {g:+d} | High-Wage change: {hw:+d}."
-        for prefix, g, hw in zip(prefixes, growth_ints, hw_ints)
+        for prefix, g, hw in zip(prefixes, growth_ints, hw_ints, strict=False)
     ]
 
     gdf_high_opp = scored.loc[prefixes == "🌟 High Opportunity Hub"].copy()
@@ -977,7 +1446,15 @@ def load_scored_core_data(
             acs_result = fut_acs.result()
             if not isinstance(acs_result, dict):
                 raise TypeError("Unexpected ACS response format")
-        except Exception as exc:
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("ACS core loader failed; falling back: %s", exc)
             acs_result = {
                 "data": pd.DataFrame(columns=["GEOID", "acs_home_value"]),
                 "status": "fallback",
@@ -988,11 +1465,27 @@ def load_scored_core_data(
             }
         try:
             gdf_qct, qct_loaded_at = fut_qct.result()
-        except Exception:
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("QCT core loader failed: %s", exc)
             gdf_qct, qct_loaded_at = gpd.GeoDataFrame(), _utc_now_str()
         try:
             gdf_oz, oz_loaded_at = fut_oz.result()
-        except Exception:
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("OZ core loader failed: %s", exc)
             gdf_oz, oz_loaded_at = gpd.GeoDataFrame(), _utc_now_str()
 
     gdf_merged = merge_acs_home_values(gdf_base, acs_result, acs_year)
@@ -1118,7 +1611,9 @@ def render_methodology_expander(
 ) -> None:
     """Render the collapsible Data Sources and Assumptions expander with proxy and I-O disclosures."""
     with st.expander("Data Sources and Assumptions (Methodology)", expanded=False):
-        render_heading("1. Active Dataset Vintages, Endpoints & Cache Freshness", level=3, visual_level=4)
+        render_heading(
+            "1. Active Dataset Vintages, Endpoints & Cache Freshness", level=3, visual_level=4
+        )
         st.markdown(
             f"All remote data loaders use `@st.cache_data(ttl={config['cache_ttl_seconds']})` "
             "(24-hour automatic refresh) so switching cities never re-downloads Census job or tract files. "
@@ -1129,7 +1624,7 @@ def render_methodology_expander(
             [
                 {
                     "Dataset": "U.S. Census LODES8 Workplace Area Characteristics (Jobs & High-Wage)",
-                    "Active Vintage": f"{config['lodes_start_year']}–{config['lodes_end_year']}",
+                    "Active Vintage": f"{config['lodes_start_year']}-{config['lodes_end_year']}",
                     "Endpoint / Source": config["lodes_end_wac_url"],
                     "Loaded At": load_timestamps.get("census", "Not loaded"),
                 },
@@ -1161,7 +1656,9 @@ def render_methodology_expander(
                     "Dataset": "Western PA Regional Data Center Commercial Building Permits (Pittsburgh)",
                     "Active Vintage": f"Resource {config['wprdc_resource_id']}",
                     "Endpoint / Source": config["wprdc_url"],
-                    "Loaded At": load_timestamps.get("permits", "Pittsburgh (Allegheny County) only"),
+                    "Loaded At": load_timestamps.get(
+                        "permits", "Pittsburgh (Allegheny County) only"
+                    ),
                 },
             ]
         )
@@ -1173,7 +1670,9 @@ def render_methodology_expander(
             empty_message="No active dataset sources recorded.",
         )
 
-        render_heading("2. Home Value Proxy Formula & Provenance Disclosure", level=3, visual_level=4)
+        render_heading(
+            "2. Home Value Proxy Formula & Provenance Disclosure", level=3, visual_level=4
+        )
         acs_status = acs_result.get("status", "fallback")
         if acs_status == "live":
             st.markdown(
@@ -1191,12 +1690,16 @@ def render_methodology_expander(
         st.markdown(
             "- **Job-Based Modeled Proxy Formula (`Modeled Home Value Estimate`):** Whenever live ACS data is unavailable "
             "or suppressed/missing (`<= 0` or null) for a tract, the app computes a synthetic job-based proxy:\n"
-            "  `baseline_home_value = clip(180,000 + 1,200 × high_wage_growth + 45 × baseline_jobs, 95,000, 650,000)`.\n"
+            "  `baseline_home_value = clip(180,000 + 1,200 * high_wage_growth + 45 * baseline_jobs, 95,000, 650,000)`.\n"
             "  All modeled values are explicitly labeled as job-based modeled proxies across map tooltips, the Tract Inspector, "
             "and the Local Host Impact tab."
         )
 
-        render_heading("3. Stylized Input-Output (I-O) Simulation Multipliers & Assumptions", level=3, visual_level=4)
+        render_heading(
+            "3. Stylized Input-Output (I-O) Simulation Multipliers & Assumptions",
+            level=3,
+            visual_level=4,
+        )
         st.markdown(
             "Projected impact figures use **29 stylized heuristic anchor profiles (`IO_MATRIX`)** rather than live "
             "BEA RIMS II, IMPLAN, or REMI econometric models. Treat outputs as directional planning scenarios:"
@@ -1420,6 +1923,439 @@ def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
                 st.error(f"Could not import scenario bundle: {exc}")
 
 
+def format_signed_int(value: Any) -> str:
+    """Format a numeric value as a signed integer string for map tooltips."""
+    if value is None or pd.isna(value):
+        return "N/A"
+    return f"{round(float(value)):+,d}"
+
+
+def format_currency(value: Any) -> str:
+    """Format a numeric value as a US currency string for map tooltips."""
+    if value is None or pd.isna(value):
+        return "N/A"
+    return f"${round(float(value)):,}"
+
+
+def add_formatted_tooltip_columns(df: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Return a copy with formatted signed-integer and currency tooltip display columns."""
+    formatted = df.copy()
+    formatted["job_growth_display"] = formatted["job_growth"].apply(format_signed_int)
+    formatted["high_wage_growth_display"] = formatted["high_wage_growth"].apply(format_signed_int)
+    if "home_value_display" not in formatted.columns:
+        home_col = (
+            "median_home_value"
+            if "median_home_value" in formatted.columns
+            else next((col for col in formatted.columns if col.endswith("_home_value")), None)
+        )
+        if home_col is not None:
+            formatted["home_value_display"] = formatted[home_col].apply(format_home_value)
+        else:
+            formatted["home_value_display"] = ACS_UNAVAILABLE_LABEL
+    return formatted
+
+
+def sync_map_viewport_from_output(
+    map_output: Optional[dict],
+    key_prefix: str = "econ_map_view",
+    session_state: Optional[dict] = None,
+) -> bool:
+    """Persist center and zoom returned by st_folium into session_state."""
+    state = st.session_state if session_state is None else session_state
+    if not isinstance(map_output, dict):
+        return False
+
+    updated = False
+    center = map_output.get("center")
+    if isinstance(center, dict) and center.get("lat") is not None and center.get("lng") is not None:
+        try:
+            state[f"{key_prefix}_lat"] = round(float(center["lat"]), 6)
+            state[f"{key_prefix}_lon"] = round(float(center["lng"]), 6)
+            updated = True
+        except (TypeError, ValueError):
+            pass
+
+    zoom = map_output.get("zoom")
+    if zoom is not None:
+        try:
+            state[f"{key_prefix}_zoom"] = float(zoom)
+            updated = True
+        except (TypeError, ValueError):
+            pass
+
+    return updated
+
+
+@st.cache_data(ttl=86400)
+def load_census_snapshot(snapshot_id: str, file_name: str) -> Tuple[gpd.GeoDataFrame, str]:
+    """Load prebuilt versioned GeoParquet snapshot for PA Census tracts, LODES8, and ACS B25077."""
+    source = "Census LODES & TIGER/Line"
+    snapshot_path = DATA_DIR / file_name
+    try:
+        gdf_mapped = gpd.read_parquet(snapshot_path)
+        gdf_mapped["GEOID"] = gdf_mapped["GEOID"].astype(str)
+        for col in ["job_growth", "high_wage_growth", "baseline_jobs"]:
+            gdf_mapped[col] = gdf_mapped[col].fillna(0)
+        if "median_home_value" not in gdf_mapped.columns:
+            gdf_mapped["median_home_value"] = np.nan
+        gdf_mapped["home_value_is_verified"] = gdf_mapped["median_home_value"].notna() & (
+            gdf_mapped["median_home_value"] > 0
+        )
+        gdf_mapped["home_value_display"] = gdf_mapped["median_home_value"].apply(format_home_value)
+        if gdf_mapped.empty:
+            raise CensusDataError(
+                source, "Core Pennsylvania Census tract snapshot returned an empty dataset."
+            )
+        return gdf_mapped, snapshot_id
+    except CensusDataError:
+        raise
+    except Exception as exc:
+        raise CensusDataError(
+            source,
+            "Unable to load core Pennsylvania Census tract and employment snapshot right now. Please retry.",
+        ) from exc
+
+
+@st.cache_data(ttl=86400)
+def load_federal_boundaries_snapshot(
+    layer_type: str, snapshot_id: str, file_name: str
+) -> Tuple[gpd.GeoDataFrame, str]:
+    """Load prebuilt versioned GeoParquet snapshot for HUD QCT or Federal OZ boundaries."""
+    source = (
+        "HUD Qualified Census Tracts (QCT)"
+        if layer_type == "QCT"
+        else "Federal Opportunity Zones (OZ)"
+    )
+    snapshot_path = DATA_DIR / file_name
+    try:
+        if not snapshot_path.exists():
+            raise FederalBoundaryError(source, f"{source} snapshot file is unavailable.")
+        gdf = gpd.read_parquet(snapshot_path)
+        return gdf, snapshot_id
+    except FederalBoundaryError:
+        raise
+    except Exception as exc:
+        raise FederalBoundaryError(source, f"{source} snapshot could not be read.") from exc
+
+
+def make_fetch_status(
+    source: str,
+    data: Any,
+    status: str = "ok",
+    message: str = "",
+    loaded_at: Optional[str] = None,
+    skipped: bool = False,
+) -> Dict[str, Any]:
+    """Build a uniform uncached status envelope with status in {'ok', 'degraded', 'unavailable'}."""
+    return {
+        "source": source,
+        "data": data,
+        "status": status,
+        "message": message,
+        "loaded_at": loaded_at,
+        "skipped": bool(skipped),
+    }
+
+
+def fetch_census_with_status(data_config: dict) -> Dict[str, Any]:
+    source = "Census LODES & TIGER/Line"
+    try:
+        gdf, loaded_at = load_census_data(
+            data_config["lodes_xwalk_url"],
+            data_config["lodes_start_wac_url"],
+            data_config["lodes_end_wac_url"],
+            data_config["tiger_tract_url"],
+        )
+        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=loaded_at)
+    except ExternalDataError as exc:
+        return make_fetch_status(
+            source=exc.source, data=None, status=exc.status, message=exc.user_message
+        )
+    except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
+        return make_fetch_status(
+            source=source,
+            data=None,
+            status="unavailable",
+            message="Core Pennsylvania Census tract and employment data could not be loaded right now.",
+        )
+
+
+def fetch_census_snapshot_with_status(snapshot_id: str, file_name: str) -> Dict[str, Any]:
+    source = "Census LODES & TIGER/Line"
+    try:
+        gdf, loaded_at = load_census_snapshot(snapshot_id, file_name)
+        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=loaded_at)
+    except ExternalDataError as exc:
+        return make_fetch_status(
+            source=exc.source, data=None, status=exc.status, message=exc.user_message
+        )
+    except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
+        return make_fetch_status(
+            source=source,
+            data=None,
+            status="unavailable",
+            message="Core Pennsylvania Census tract and employment snapshot could not be loaded right now.",
+        )
+
+
+def fetch_federal_boundaries_with_status(layer_type: str, service_url: str) -> Dict[str, Any]:
+    source = (
+        "HUD Qualified Census Tracts (QCT)"
+        if layer_type == "QCT"
+        else "Federal Opportunity Zones (OZ)"
+    )
+    try:
+        gdf, loaded_at = load_federal_boundaries(layer_type, service_url)
+        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=loaded_at)
+    except ExternalDataError as exc:
+        return make_fetch_status(
+            source=exc.source,
+            data=gpd.GeoDataFrame(),
+            status=exc.status,
+            message=exc.user_message,
+        )
+    except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
+        return make_fetch_status(
+            source=source,
+            data=gpd.GeoDataFrame(),
+            status="unavailable",
+            message=f"{source} could not be loaded right now.",
+        )
+
+
+def fetch_federal_boundaries_snapshot_with_status(
+    layer_type: str, snapshot_id: str, file_name: str
+) -> Dict[str, Any]:
+    source = (
+        "HUD Qualified Census Tracts (QCT)"
+        if layer_type == "QCT"
+        else "Federal Opportunity Zones (OZ)"
+    )
+    try:
+        gdf, loaded_at = load_federal_boundaries_snapshot(layer_type, snapshot_id, file_name)
+        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=loaded_at)
+    except ExternalDataError as exc:
+        return make_fetch_status(
+            source=exc.source,
+            data=gpd.GeoDataFrame(),
+            status=exc.status,
+            message=exc.user_message,
+        )
+    except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
+        return make_fetch_status(
+            source=source,
+            data=gpd.GeoDataFrame(),
+            status="unavailable",
+            message=f"{source} snapshot could not be loaded right now.",
+        )
+
+
+def fetch_permit_data_with_status(wprdc_url: str, resource_id: str) -> Dict[str, Any]:
+    source = "WPRDC Commercial Permits"
+    try:
+        gdf, loaded_at = load_permit_data(wprdc_url, resource_id)
+        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=loaded_at)
+    except ExternalDataError as exc:
+        return make_fetch_status(
+            source=exc.source,
+            data=gpd.GeoDataFrame(),
+            status=exc.status,
+            message=exc.user_message,
+        )
+    except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
+        return make_fetch_status(
+            source=source,
+            data=gpd.GeoDataFrame(),
+            status="unavailable",
+            message="Pittsburgh commercial permit data could not be loaded right now.",
+        )
+
+
+def fetch_osm_regional_with_status(query_str: Optional[str]) -> Dict[str, Any]:
+    source = "OpenStreetMap (Regional)"
+    if not query_str:
+        return make_fetch_status(source=source, data=gpd.GeoDataFrame(), status="ok", skipped=True)
+    try:
+        gdf = load_osm_regional(query_str)
+        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=_utc_now_str())
+    except ExternalDataError as exc:
+        return make_fetch_status(
+            source=exc.source,
+            data=gpd.GeoDataFrame(),
+            status=exc.status,
+            message=exc.user_message,
+        )
+    except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
+        return make_fetch_status(
+            source=source,
+            data=gpd.GeoDataFrame(),
+            status="unavailable",
+            message="OpenStreetMap regional infrastructure data could not be loaded right now.",
+        )
+
+
+def fetch_osm_tract_with_status(wkt_polygon: str) -> Dict[str, Any]:
+    source = "OpenStreetMap (Tract)"
+    try:
+        gdf = load_osm_tract(wkt_polygon)
+        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=_utc_now_str())
+    except ExternalDataError as exc:
+        return make_fetch_status(
+            source=exc.source,
+            data=gpd.GeoDataFrame(),
+            status=exc.status,
+            message=exc.user_message,
+        )
+    except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
+        return make_fetch_status(
+            source=source,
+            data=gpd.GeoDataFrame(),
+            status="unavailable",
+            message="OpenStreetMap tract infrastructure data could not be loaded right now.",
+        )
+
+
+def format_data_health_banner(statuses: List[Dict[str, Any]]) -> Optional[str]:
+    """Build a compact plain-language status banner message for any degraded/unavailable sources."""
+    issues = [
+        item
+        for item in statuses
+        if item and not item.get("skipped") and item.get("status") in {"degraded", "unavailable"}
+    ]
+    if not issues:
+        return None
+
+    lines = ["**Data Health Notice — Some external layers could not be loaded:**"]
+    for item in issues:
+        badge = "Degraded" if item.get("status") == "degraded" else "Unavailable"
+        detail = item.get("message") or "Service temporarily unreachable."
+        lines.append(f"- **{item.get('source', 'External Source')} ({badge}):** {detail}")
+    return "\n".join(lines)
+
+
+def apply_anchor_to_tract(
+    tract_modifications: Dict[str, List[str]],
+    geoid: str,
+    anchor: str,
+) -> List[str]:
+    """Idempotently deploy a canonical anchor onto a tract in tract_modifications."""
+    if anchor not in IO_MATRIX:
+        raise ValueError(f"Anchor '{anchor}' is not in the canonical IO_MATRIX catalog.")
+    geoid_key = str(geoid)
+    existing = list(tract_modifications.get(geoid_key, []))
+    if anchor not in existing:
+        existing.append(anchor)
+    tract_modifications[geoid_key] = existing
+    return existing
+
+
+def get_objective_overlay_defaults(analysis_mode: str) -> Tuple[bool, bool, bool, bool]:
+    """Return default (high_opp, high_risk, qct, oz) overlay flags for a map objective."""
+    if "Severely Disadvantaged" in analysis_mode:
+        return False, True, True, True
+    if "Turnaround" in analysis_mode:
+        return False, True, True, True
+    if "High-Growth" in analysis_mode:
+        return True, False, False, False
+    if "Counterfactual Simulation" in analysis_mode:
+        return False, False, False, False
+    return True, True, True, True
+
+
+def filter_simulation_map_tracts(
+    gdf_mapped: gpd.GeoDataFrame,
+    simulated_geoids: List[str],
+    spillover_geoids: List[str],
+    selected_geoid: str,
+) -> Tuple[gpd.GeoDataFrame, bool]:
+    """Focus map tracts in Counterfactual Simulation mode.
+
+    When at least one tract has modifications, returns only modified tracts, their spillover
+    halos, and the currently selected tract. When no tracts have modifications yet, returns
+    all tracts so they remain clickable and sets needs_initial_prompt=True.
+    """
+    if not simulated_geoids:
+        return gdf_mapped, True
+
+    target_ids = {str(g) for g in simulated_geoids} | {str(g) for g in spillover_geoids}
+    if selected_geoid:
+        target_ids.add(str(selected_geoid))
+    geoid_series = gdf_mapped["GEOID"].astype(str)
+    return gdf_mapped[geoid_series.isin(target_ids)], False
+
+
+BASE_MAP_GEOJSON_PROPERTIES: Tuple[str, ...] = (
+    "GEOID",
+    "tract_tooltip_label",
+    "job_growth",
+    "high_wage_growth",
+    "home_value_display",
+    "Investment_Rating",
+)
+_EMPTY_FEATURE_COLLECTION_JSON: str = '{"type": "FeatureCollection", "features": []}'
+
+
+def project_geojson_columns(
+    gdf: Optional[gpd.GeoDataFrame],
+    columns: Tuple[str, ...] = (),
+) -> gpd.GeoDataFrame:
+    """Return a GeoDataFrame projected to geometry plus existing requested columns."""
+    if gdf is None or gdf.empty:
+        return gpd.GeoDataFrame()
+
+    geom_col = getattr(gdf, "active_geometry_name", None) or "geometry"
+    selected_cols: List[str] = []
+    seen: Set[str] = set()
+    for col in columns:
+        if col != geom_col and col in gdf.columns and col not in seen:
+            selected_cols.append(col)
+            seen.add(col)
+
+    if geom_col in gdf.columns:
+        selected_cols.append(geom_col)
+
+    return gdf[selected_cols]
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def serialize_overlay_geojson(
+    _gdf: Optional[gpd.GeoDataFrame],
+    layer_name: str,
+    row_count: int,
+    load_timestamp: Optional[str] = None,
+) -> str:
+    """Serialize a static overlay GeoDataFrame to a geometry-only GeoJSON string."""
+    if _gdf is None or _gdf.empty:
+        return _EMPTY_FEATURE_COLLECTION_JSON
+    projected = project_geojson_columns(_gdf, ())
+    return projected.to_json(drop_id=True)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def serialize_base_tracts_geojson(
+    _gdf: Optional[gpd.GeoDataFrame],
+    geoid_key: Tuple[str, ...],
+    metric_col: str,
+    load_timestamp: Optional[str] = None,
+) -> str:
+    """Serialize trimmed base tract features to a cached GeoJSON string."""
+    if _gdf is None or _gdf.empty:
+        return _EMPTY_FEATURE_COLLECTION_JSON
+
+    required_cols = (
+        BASE_MAP_GEOJSON_PROPERTIES
+        if metric_col in BASE_MAP_GEOJSON_PROPERTIES
+        else (*BASE_MAP_GEOJSON_PROPERTIES, metric_col)
+    )
+    projected = project_geojson_columns(_gdf, required_cols)
+    missing_base_cols = [col for col in BASE_MAP_GEOJSON_PROPERTIES if col not in projected.columns]
+    if missing_base_cols:
+        projected = projected.copy()
+        for col in missing_base_cols:
+            projected[col] = ""
+    return projected.to_json(drop_id=True)
+
+
 def main() -> None:
     st.set_page_config(page_title="PA Economic Gap Analysis", layout="wide")
     inject_a11y_styles(theme="light")
@@ -1501,18 +2437,22 @@ def main() -> None:
             # Synchronize selected_geoid when region changes BEFORE running spatial intersections
             valid_geoids = set(gdf_mapped["GEOID"].astype(str)) if not gdf_mapped.empty else set()
             region_changed = selected_region != st.session_state.last_region
-            if region_changed or (valid_geoids and str(st.session_state.selected_geoid) not in valid_geoids):
+            if region_changed or (
+                valid_geoids and str(st.session_state.selected_geoid) not in valid_geoids
+            ):
                 resolved_geoid = resolve_geoid_for_region(gdf_mapped, region_cfg)
                 if resolved_geoid:
                     st.session_state.selected_geoid = resolved_geoid
                     st.session_state["econ_tract_selector"] = resolved_geoid
                 st.session_state.last_region = selected_region
 
-            if (
-                not gdf_mapped.empty
-                and (gdf_infra.empty or not tract_matches_region(str(st.session_state.selected_geoid), region_cfg))
+            if not gdf_mapped.empty and (
+                gdf_infra.empty
+                or not tract_matches_region(str(st.session_state.selected_geoid), region_cfg)
             ):
-                active_row = gdf_mapped[gdf_mapped["GEOID"].astype(str) == str(st.session_state.selected_geoid)]
+                active_row = gdf_mapped[
+                    gdf_mapped["GEOID"].astype(str) == str(st.session_state.selected_geoid)
+                ]
                 if not active_row.empty:
                     gdf_infra = fetch_tract_osm_features(active_row.geometry.iloc[0])
         except Exception:
@@ -1546,18 +2486,30 @@ def main() -> None:
         )
 
     # --- SEARCHABLE SIDEBAR TRACT SELECTOR (SYNCED WITH selected_geoid) ---
-    sidebar_tract_options = sorted(gdf_mapped["GEOID"].astype(str).tolist()) if not gdf_mapped.empty else []
+    sidebar_tract_options = (
+        sorted(gdf_mapped["GEOID"].astype(str).tolist()) if not gdf_mapped.empty else []
+    )
     sidebar_tract_labels = (
-        dict(zip(gdf_mapped["GEOID"].astype(str), gdf_mapped["tract_tooltip_label"].astype(str)))
+        dict(
+            zip(
+                gdf_mapped["GEOID"].astype(str),
+                gdf_mapped["tract_tooltip_label"].astype(str),
+                strict=False,
+            )
+        )
         if not gdf_mapped.empty
         else {}
     )
     if sidebar_tract_options:
         if str(st.session_state.selected_geoid) not in sidebar_tract_labels:
             st.session_state.selected_geoid = sidebar_tract_options[0]
-        if str(st.session_state.selected_geoid) != st.session_state.get("econ_sidebar_tract_synced_geoid"):
+        if str(st.session_state.selected_geoid) != st.session_state.get(
+            "econ_sidebar_tract_synced_geoid"
+        ):
             st.session_state["econ_keyboard_tract_selector"] = str(st.session_state.selected_geoid)
-            st.session_state["econ_sidebar_tract_synced_geoid"] = str(st.session_state.selected_geoid)
+            st.session_state["econ_sidebar_tract_synced_geoid"] = str(
+                st.session_state.selected_geoid
+            )
         current_tract_idx = sidebar_tract_options.index(str(st.session_state.selected_geoid))
         chosen_sidebar_geoid = st.sidebar.selectbox(
             "Jump to Census Tract (Name, County, or GEOID)",
@@ -1756,17 +2708,23 @@ def main() -> None:
         label="Census Tract Map Navigation (Keyboard & Single-Pointer)",
     )
 
-    highlighted_halos = set(all_spillover_geoids) if is_counterfactual_mode else set(spillover_geoids)
+    highlighted_halos = (
+        set(all_spillover_geoids) if is_counterfactual_mode else set(spillover_geoids)
+    )
 
     try:
-        m = folium.Map(location=[map_lat, map_lon], zoom_start=int(round(map_zoom)), tiles="OpenStreetMap")
+        m = folium.Map(
+            location=[map_lat, map_lon], zoom_start=round(map_zoom), tiles="OpenStreetMap"
+        )
         colormap = None
 
         if not filtered_tracts.empty:
             vmin, vmax = compute_percentile_bounds(gdf_mapped[metric_col])
-            colormap = cm.LinearColormap(colors=["#B2182B", "#F7F7F7", "#2166AC"], vmin=vmin, vmax=vmax)
+            colormap = cm.LinearColormap(
+                colors=["#B2182B", "#F7F7F7", "#2166AC"], vmin=vmin, vmax=vmax
+            )
             short_metric = "Total Job Growth" if "Total" in base_metric else "High-Wage Job Growth"
-            colormap.caption = f"{short_metric} (Clipped 5th–95th Percentile)"
+            colormap.caption = f"{short_metric} (Clipped 5th-95th Percentile)"
 
             def style_job_base(feature):
                 geoid = str(feature["properties"].get("GEOID"))
@@ -1778,7 +2736,12 @@ def main() -> None:
                 is_halo = geoid in highlighted_halos
 
                 if has_mod:
-                    return {"fillColor": "#005A32", "color": "#111111", "weight": 3.5, "fillOpacity": 0.85}
+                    return {
+                        "fillColor": "#005A32",
+                        "color": "#111111",
+                        "weight": 3.5,
+                        "fillOpacity": 0.85,
+                    }
                 elif is_halo:
                     return {
                         "fillColor": "#004C97",
@@ -1788,7 +2751,12 @@ def main() -> None:
                         "fillOpacity": 0.35,
                     }
                 elif is_selected:
-                    return {"fillColor": "#9400D3", "color": "#111111", "weight": 3.5, "fillOpacity": 0.85}
+                    return {
+                        "fillColor": "#9400D3",
+                        "color": "#111111",
+                        "weight": 3.5,
+                        "fillOpacity": 0.85,
+                    }
                 else:
                     clamped = clamp_value(feature["properties"].get(metric_col), vmin, vmax)
                     return {
@@ -1844,7 +2812,10 @@ def main() -> None:
 
         if show_permits and not gdf_permits.empty:
             HeatMap(
-                [[row.geometry.y, row.geometry.x, row["cost"]] for _, row in gdf_permits.iterrows()],
+                [
+                    [row.geometry.y, row.geometry.x, row["cost"]]
+                    for _, row in gdf_permits.iterrows()
+                ],
                 name="Commercial Building Permits",
                 radius=15,
                 blur=10,
@@ -1908,12 +2879,12 @@ def main() -> None:
                     f"""
                     <div style="width: 100%; max-width: 100%; box-sizing: border-box;">
                         <div style="font-size: 0.875rem; font-weight: 600; margin-bottom: 6px;">{colormap.caption}</div>
-                        <div role="img" aria-label="{colormap.caption}: {int(round(colormap.vmin)):,} to {int(round(colormap.vmax)):,}"
+                        <div role="img" aria-label="{colormap.caption}: {round(colormap.vmin):,} to {round(colormap.vmax):,}"
                              style="width: 100%; max-width: 100%; height: 14px; border-radius: 4px; border: 1px solid #595959; background: linear-gradient(to right, #B2182B, #767676, #2166AC);"></div>
                         <div style="display: flex; justify-content: space-between; font-size: 0.75rem; margin-top: 4px; width: 100%; max-width: 100%;">
-                            <span>{int(round(colormap.vmin)):,}</span>
-                            <span>{int(round(vmid)):,}</span>
-                            <span>{int(round(colormap.vmax)):,}</span>
+                            <span>{round(colormap.vmin):,}</span>
+                            <span>{round(vmid):,}</span>
+                            <span>{round(colormap.vmax):,}</span>
                         </div>
                     </div>
                     """,
@@ -1921,7 +2892,10 @@ def main() -> None:
                 )
 
         if map_output and map_output.get("last_clicked"):
-            click_lat, click_lng = map_output["last_clicked"]["lat"], map_output["last_clicked"]["lng"]
+            click_lat, click_lng = (
+                map_output["last_clicked"]["lat"],
+                map_output["last_clicked"]["lng"],
+            )
             click_sig = (round(float(click_lat), 6), round(float(click_lng), 6))
             if click_sig != st.session_state.get("econ_map_last_click"):
                 st.session_state["econ_map_last_click"] = click_sig
@@ -1962,7 +2936,9 @@ def main() -> None:
 
     selected_row = gdf_mapped[gdf_mapped["GEOID"].astype(str) == primary_geoid]
     selected_display_name = (
-        str(selected_row.iloc[0]["tract_display_name"]) if not selected_row.empty else f"Census Tract {primary_geoid}"
+        str(selected_row.iloc[0]["tract_display_name"])
+        if not selected_row.empty
+        else f"Census Tract {primary_geoid}"
     )
 
     deployed_tract_count = sum(1 for mods in st.session_state.tract_modifications.values() if mods)
@@ -2012,13 +2988,18 @@ def main() -> None:
             "home_value_display",
             "Investment_Rating",
         ]
-        table_tracts = filtered_tracts[table_cols].copy() if not filtered_tracts.empty else pd.DataFrame()
+        table_tracts = (
+            filtered_tracts[table_cols].copy() if not filtered_tracts.empty else pd.DataFrame()
+        )
         if not table_tracts.empty and tract_search.strip():
             q = tract_search.strip().lower()
             table_tracts = table_tracts[
                 table_tracts["tract_display_name"].astype(str).str.lower().str.contains(q, na=False)
                 | table_tracts["GEOID"].astype(str).str.lower().str.contains(q, na=False)
-                | table_tracts["Investment_Rating"].astype(str).str.lower().str.contains(q, na=False)
+                | table_tracts["Investment_Rating"]
+                .astype(str)
+                .str.lower()
+                .str.contains(q, na=False)
             ]
         if not table_tracts.empty:
             table_tracts = table_tracts.sort_values(by=metric_col, ascending=False)
@@ -2098,7 +3079,9 @@ def main() -> None:
             external_state_key="selected_geoid",
         )
     else:
-        st.info("No census tracts match the current filter. Adjust sidebar filters to populate the keyboard tract selector.")
+        st.info(
+            "No census tracts match the current filter. Adjust sidebar filters to populate the keyboard tract selector."
+        )
 
     if not selected_row.empty:
         row_data = selected_row.iloc[0]
@@ -2134,7 +3117,9 @@ def main() -> None:
         else:
             trend_word, trend_color = "Rapid Economic Expansion", "green"
 
-        has_med = any(x in detected_features for x in ["Hospital", "Clinic", "Dentist", "Doctors", "Pharmacy"])
+        has_med = any(
+            x in detected_features for x in ["Hospital", "Clinic", "Dentist", "Doctors", "Pharmacy"]
+        )
         has_food = any(x in detected_features for x in ["Supermarket", "Convenience", "Mall"])
         has_edu = any(x in detected_features for x in ["University", "College"])
         has_fin = any(x in detected_features for x in ["Bank"])
@@ -2185,16 +3170,18 @@ def main() -> None:
 
         col_info, col_controls = st.columns([1, 1.2])
 
-        job_growth_label = get_job_growth_label(data_config["lodes_start_year"], data_config["lodes_end_year"])
+        job_growth_label = get_job_growth_label(
+            data_config["lodes_start_year"], data_config["lodes_end_year"]
+        )
         if is_verified_home_val:
             home_value_line = (
                 f"- **Median Home Value (ACS {data_config['acs_year']} B25077_001E):** "
-                f"`${int(round(base_val)):,}` "
+                f"`${round(base_val):,}` "
                 "*(see Data Sources and Assumptions below)*"
             )
         else:
             home_value_line = (
-                f"- **Modeled Home Value Estimate (Job-Based Proxy):** `${int(round(base_val)):,}` "
+                f"- **Modeled Home Value Estimate (Job-Based Proxy):** `${round(base_val):,}` "
                 "*(synthetic job-based proxy — see Data Sources and Assumptions below)*"
             )
 
@@ -2204,11 +3191,17 @@ def main() -> None:
                 f"- **{job_growth_label}:** `{jg:+d}` (:{trend_color}[{trend_word}])\n"
                 f"{home_value_line}"
             )
-            render_heading("Existing Community Amenities & Anchors (OpenStreetMap)", level=3, emoji="🔍")
+            render_heading(
+                "Existing Community Amenities & Anchors (OpenStreetMap)", level=3, emoji="🔍"
+            )
             if detected_features:
                 render_semantic_list([f"✅ Detected: `{feat}`" for feat in detected_features])
             else:
-                render_semantic_list(["*No major commercial anchors detected via OpenStreetMap in this census tract.*"])
+                render_semantic_list(
+                    [
+                        "*No major commercial anchors detected via OpenStreetMap in this census tract.*"
+                    ]
+                )
             st.success(f"**Suggested Next Anchor (Based on Local Amenity Gaps):** {likely_anchor}")
             st.info(f"**Long-Term Catalyst Scenario:** {dream_anchor}")
 
@@ -2332,7 +3325,9 @@ def main() -> None:
 
         # --- I-O MATH ---
         st.markdown("---")
-        render_heading("Projected Economic Impact (Stylized Input-Output Model)", level=2, emoji="📊")
+        render_heading(
+            "Projected Economic Impact (Stylized Input-Output Model)", level=2, emoji="📊"
+        )
         st.caption(
             "Input-Output (I-O) estimates model direct facility jobs, supplier (indirect) jobs, and "
             "worker-spending (induced) jobs using stylized planning multipliers. See **Data Sources and Assumptions** below."
@@ -2350,7 +3345,9 @@ def main() -> None:
                 st.error(f"**Dream Scenario:** {', '.join(projection['dream_flags'])}")
 
         if projection["synergy_active"]:
-            st.success("**Transit-Oriented Development Synergy Activated!** Labor pool expands by 25%.")
+            st.success(
+                "**Transit-Oriented Development Synergy Activated!** Labor pool expands by 25%."
+            )
 
         tot_capex = projection["tot_capex"]
         tot_const = projection["tot_const"]
@@ -2390,14 +3387,14 @@ def main() -> None:
                 if is_verified_home_val
                 else (
                     "Baseline uses the job-based modeled home value proxy "
-                    "(clip(180,000 + 1,200 × high_wage_growth + 45 × baseline_jobs, 95,000, 650,000)) "
+                    "(clip(180,000 + 1,200 * high_wage_growth + 45 * baseline_jobs, 95,000, 650,000)) "
                     "adjusted by stylized housing lift multipliers. See Data Sources and Assumptions below."
                 )
             )
             d4.metric(
                 get_tab1_home_value_label(is_verified_home_val, data_config["acs_year"]),
-                f"${int(round(primary_proj_val)):,}",
-                delta=f"${int(round(primary_proj_val - base_val)):+,} ({tot_housing_pct * 100:+.1f}%)",
+                f"${round(primary_proj_val):,}",
+                delta=f"${round(primary_proj_val - base_val):+,} ({tot_housing_pct * 100:+.1f}%)",
                 help=hv_metric_help,
             )
             if not is_verified_home_val:
@@ -2415,10 +3412,10 @@ def main() -> None:
                 io_summary = (
                     f"Projected local and regional job creation breakdown for {selected_display_name}: "
                     f"Direct {int(projection['tot_direct']):,}, "
-                    f"Indirect {int(round(projection['primary_indirect'])):,}, "
-                    f"Induced {int(round(projection['primary_induced'])):,}, "
-                    f"Retail/Service {int(round(projection['primary_retail'])):,}, and "
-                    f"Regional Spillover Halo {int(round(projection['halo_total_jobs'])):,} jobs."
+                    f"Indirect {round(projection['primary_indirect']):,}, "
+                    f"Induced {round(projection['primary_induced']):,}, "
+                    f"Retail/Service {round(projection['primary_retail']):,}, and "
+                    f"Regional Spillover Halo {round(projection['halo_total_jobs']):,} jobs."
                 )
                 render_accessible_chart(
                     lambda: st.bar_chart(io_breakdown_df),
@@ -2440,16 +3437,19 @@ def main() -> None:
             h1.metric("Spillover Job Creation", f"+{int(halo_total_jobs)} jobs")
             h2.metric("Halo Retail/Dining Lift", f"+{int(halo_retail)} service jobs")
             h3.metric("Halo Municipal Tax Lift", f"+${halo_tax:,.0f}")
-            h4.metric("Secondary Housing Bump", f"+{tot_housing_pct * 100 * HALO_HOUSING_FACTOR:.1f}% avg lift")
+            h4.metric(
+                "Secondary Housing Bump",
+                f"+{tot_housing_pct * 100 * HALO_HOUSING_FACTOR:.1f}% avg lift",
+            )
             if current_mods:
                 render_heading("Regional Halo Spillover Breakdown", level=3, visual_level=4)
                 halo_breakdown_df = build_halo_breakdown_df(projection)
                 halo_summary = (
                     f"Regional spillover breakdown across {len(spillover_geoids)} neighboring tract(s) "
                     f"within {halo_radius_miles} miles: "
-                    f"Halo Indirect {int(round(projection['halo_indirect'])):,}, "
-                    f"Halo Induced {int(round(projection['halo_induced'])):,}, and "
-                    f"Halo Retail/Dining {int(round(projection['halo_retail'])):,} jobs."
+                    f"Halo Indirect {round(projection['halo_indirect']):,}, "
+                    f"Halo Induced {round(projection['halo_induced']):,}, and "
+                    f"Halo Retail/Dining {round(projection['halo_retail']):,} jobs."
                 )
                 render_accessible_chart(
                     lambda: st.bar_chart(halo_breakdown_df),
@@ -2463,7 +3463,11 @@ def main() -> None:
 
         with t3:
             if current_mods:
-                core_sectors = ", ".join(job_categories[:6]) if job_categories else "Mixed Commercial Operations"
+                core_sectors = (
+                    ", ".join(job_categories[:6])
+                    if job_categories
+                    else "Mixed Commercial Operations"
+                )
                 c1, c2, c3 = st.columns(3)
                 with c1:
                     render_heading(f"Phase 1: Years 0 - {max_build_years} (Development)", level=3)
@@ -2475,7 +3479,10 @@ def main() -> None:
                         ]
                     )
                 with c2:
-                    render_heading(f"Phase 2: Years {max_build_years + 1} - {max_build_years + 3} (Ramp-Up)", level=3)
+                    render_heading(
+                        f"Phase 2: Years {max_build_years + 1} - {max_build_years + 3} (Ramp-Up)",
+                        level=3,
+                    )
                     render_semantic_list(
                         [
                             f"**Emerging Sectors:** Initial facility hiring focusing on **{core_sectors}**.",
@@ -2503,7 +3510,9 @@ def main() -> None:
                     f"{int(timeline_df['Indirect, Induced & Halo Jobs'].iloc[-1]):,} jobs (dotted line, triangles)."
                 )
                 render_accessible_chart(
-                    lambda: st.altair_chart(build_phase_timeline_chart(timeline_df), width="stretch"),
+                    lambda: st.altair_chart(
+                        build_phase_timeline_chart(timeline_df), width="stretch"
+                    ),
                     timeline_df,
                     title="Multi-Year Phased Workforce Trajectory",
                     summary_text=timeline_summary,
@@ -2558,7 +3567,11 @@ def main() -> None:
             precomputed_halos={primary_geoid: active_halo},
             precomputed_projections={primary_geoid: projection},
         )
-        file_suffix = f"tract_{primary_geoid}" if export_scope == "active" else f"multi_tract_{len(export_records)}"
+        file_suffix = (
+            f"tract_{primary_geoid}"
+            if export_scope == "active"
+            else f"multi_tract_{len(export_records)}"
+        )
 
         exp_col1, exp_col2 = st.columns(2)
         with exp_col1:
