@@ -64,10 +64,6 @@ from simulation_utils import (
 
 logger = logging.getLogger(__name__)
 
-DATA_DIR = Path(__file__).resolve().parent / "data"
-MANIFEST_PATH = DATA_DIR / "data_manifest.json"
-ACS_UNAVAILABLE_LABEL = "Unavailable (ACS Suppressed)"
-
 # Prevent OpenStreetMap from hanging the cloud server
 ox.settings.timeout = 20
 
@@ -76,10 +72,6 @@ DATA_DIR = Path(__file__).resolve().parent / "data"
 MANIFEST_PATH = DATA_DIR / "data_manifest.json"
 ACS_UNAVAILABLE_LABEL = "Unavailable (ACS Suppressed)"
 
-# Cache TTL (24 hours) for all live dataset loaders
-CACHE_TTL_SECONDS = 86400
-
-# Fixed Input-Output (I-O) simulation model factors (disclosed in Data Sources & I-O Methodology Disclosures)
 # Cache TTL (24 hours) for all live dataset loaders
 CACHE_TTL_SECONDS = 86400
 
