@@ -58,3 +58,12 @@ def test_econ_dev_app_wires_tract_selector_and_map_nav():
     assert "econ_tract_selector" in source
     assert "econ_map_last_click" in source
     assert 'external_state_key="selected_geoid"' in source
+
+
+def test_map_navigation_controls_live_region_and_plain_labels():
+    source = (REPO_ROOT / "a11y_controls.py").read_text(encoding="utf-8")
+    assert "queue_live_announcement(" in source
+    assert "flush_live_announcement(" in source
+    assert "mount_live_region(" in source
+    for emoji in ('"🧭 ', '"\u2795 ', '"\u2796 ', '"🔄 ', '"⬆️ ', '"⬇️ ', '"⬅️ ', '"➡️ '):
+        assert emoji not in source
