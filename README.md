@@ -33,7 +33,7 @@ An interactive **Streamlit + Folium + GeoPandas + OSMnx** spatial analytics and 
 | [`scenario_snapshots.py`](scenario_snapshots.py) | Scenario snapshot serialization and comparison utilities. |
 | [`a11y_controls.py`](a11y_controls.py) | Keyboard-accessible map navigation controls and synchronized tract selector helpers. |
 | [`a11y_helpers.py`](a11y_helpers.py) | Accessible summary cards, companion HTML tables, and WCAG-aligned helper styles. |
-| [`data_manifest.json`](data_manifest.json) | Machine-readable upstream feed status, timestamps, and verified counts. |
+| [`data/data_manifest.json`](data/data_manifest.json) | Machine-readable Parquet snapshot manifest recording dataset versions, timestamps, and verified counts. |
 | [`portfolio-metadata.json`](portfolio-metadata.json) | Standardized GitHub repository metadata manifest (`description`, `topics`, `homepage_url`, `entrypoint`, `live_demo_status`). |
 | [`scripts/validate_readme_and_metadata.py`](scripts/validate_readme_and_metadata.py) | Zero-dependency CI validator checking README structure and `portfolio-metadata.json`. |
 | [`scripts/sync_github_metadata.py`](scripts/sync_github_metadata.py) | Manual-dispatch script syncing `portfolio-metadata.json` to GitHub repository settings. |
@@ -114,7 +114,7 @@ All datasets are queried live at runtime and cached in memory via `@st.cache_dat
 
 ### Automated & Manual Refresh
 
-- **Automated Endpoint Verification:** Runs on a weekly schedule (and manually via `workflow_dispatch`) in `.github/workflows/data-refresh.yml`, recording feed status, timestamps, and verified counts in [`data_manifest.json`](data_manifest.json).
+- **Automated Snapshot Refresh:** Runs on a monthly schedule (and manually via `workflow_dispatch`) in `.github/workflows/refresh_data.yml`, publishing validated Parquet snapshots and recording dataset status, timestamps, and verified counts in [`data/data_manifest.json`](data/data_manifest.json).
 - **Clear Runtime Cache:** Restart the Streamlit server or press **C** in the running app to clear `@st.cache_data` and fetch fresh upstream responses.
 - **Override Vintages:** Set `LODES_START_YEAR`, `LODES_END_YEAR`, `TIGER_YEAR`, `ACS_YEAR`, or `QCT_VINTAGE` in your environment or `.streamlit/secrets.toml` without modifying `app.py`.
 
