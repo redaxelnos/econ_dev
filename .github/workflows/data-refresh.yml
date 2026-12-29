@@ -46,6 +46,7 @@ jobs:
       - name: Open Pull Request for snapshot and manifest updates
         uses: peter-evans/create-pull-request@v7
         with:
+          add-paths: data/
           commit-message: "chore(data): refresh upstream data snapshots and manifest"
           branch: "automated/data-refresh"
           title: "chore(data): scheduled upstream data snapshot and manifest refresh"

@@ -3,8 +3,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import geopandas as gpd
-import pandas as pd
-import pytest
 import requests
 from shapely.errors import GEOSException
 from shapely.geometry import Polygon
@@ -22,7 +20,15 @@ def _sample_feature(geoid: str = "42003010300") -> dict:
         "properties": {"GEOID": geoid, "TRACT": geoid[-6:], "NAME": "103"},
         "geometry": {
             "type": "Polygon",
-            "coordinates": [[[-80.02, 40.42], [-79.97, 40.42], [-79.97, 40.46], [-80.02, 40.46], [-80.02, 40.42]]],
+            "coordinates": [
+                [
+                    [-80.02, 40.42],
+                    [-79.97, 40.42],
+                    [-79.97, 40.46],
+                    [-80.02, 40.46],
+                    [-80.02, 40.42],
+                ]
+            ],
         },
     }
 
@@ -39,15 +45,21 @@ def test_permit_loader_raises_typed_error_and_does_not_cache_failure():
         }
     }
 
-    with patch("app.requests.get", side_effect=[requests.Timeout("timed out"), success_resp]) as mock_get:
-        res_fail = app.fetch_permit_data_with_status("https://data.wprdc.org/api/3/action/datastore_search", "res-1")
+    with patch(
+        "app.requests.get", side_effect=[requests.Timeout("timed out"), success_resp]
+    ) as mock_get:
+        res_fail = app.fetch_permit_data_with_status(
+            "https://data.wprdc.org/api/3/action/datastore_search", "res-1"
+        )
         assert res_fail["status"] == "unavailable"
         assert res_fail["data"].empty
         assert "https://" not in res_fail["message"]
         assert "Traceback" not in res_fail["message"]
 
         # Because the failed call raised PermitDataError, Streamlit did not cache an empty GeoDataFrame.
-        res_ok = app.fetch_permit_data_with_status("https://data.wprdc.org/api/3/action/datastore_search", "res-1")
+        res_ok = app.fetch_permit_data_with_status(
+            "https://data.wprdc.org/api/3/action/datastore_search", "res-1"
+        )
         assert res_ok["status"] == "ok"
         assert len(res_ok["data"]) == 1
         assert mock_get.call_count == 2
@@ -114,7 +126,9 @@ def test_osm_loaders_distinguish_outage_from_empty_and_do_not_cache_failures():
         assert len(res_ok["data"]) == 1
         assert fake_ox.features_from_place.call_count == 2
 
-        poly_wkt = "POLYGON ((-80.02 40.42, -79.97 40.42, -79.97 40.46, -80.02 40.46, -80.02 40.42))"
+        poly_wkt = (
+            "POLYGON ((-80.02 40.42, -79.97 40.42, -79.97 40.46, -80.02 40.46, -80.02 40.42))"
+        )
         tract_fail = app.fetch_osm_tract_with_status(poly_wkt)
         assert tract_fail["status"] == "unavailable"
 
@@ -128,7 +142,10 @@ def test_census_loader_raises_plain_language_error_without_urls():
     app.load_census_data.clear()
     config = app.build_data_config()
 
-    with patch("app.pd.read_csv", side_effect=requests.ConnectionError("https://lehd.ces.census.gov/secret-path 500")):
+    with patch(
+        "app.pd.read_csv",
+        side_effect=requests.ConnectionError("https://lehd.ces.census.gov/secret-path 500"),
+    ):
         res = app.fetch_census_with_status(config)
         assert res["status"] == "unavailable"
         assert res["data"] is None
@@ -144,14 +161,26 @@ def test_evaluate_investment_risk_marks_unverified_when_qct_or_oz_unavailable():
 
     # When both QCT and OZ are available, non-distressed tracts get normal labels
     assert "Stable" in app.evaluate_investment_risk(row_stable, set(), set(), 20.0, True, True)
-    assert "High Opportunity Hub" in app.evaluate_investment_risk(row_high_opp, set(), set(), 20.0, True, True)
-    assert "Declining Standard Tract" in app.evaluate_investment_risk(row_declining, set(), set(), 20.0, True, True)
+    assert "High Opportunity Hub" in app.evaluate_investment_risk(
+        row_high_opp, set(), set(), 20.0, True, True
+    )
+    assert "Declining Standard Tract" in app.evaluate_investment_risk(
+        row_declining, set(), set(), 20.0, True, True
+    )
 
     # When QCT fails to load, unmatched tracts must be flagged as Unverified instead of non-distressed
-    r_stable = app.evaluate_investment_risk(row_stable, set(), set(), 20.0, qct_available=False, oz_available=True)
-    r_high = app.evaluate_investment_risk(row_high_opp, set(), set(), 20.0, qct_available=True, oz_available=False)
-    r_dec = app.evaluate_investment_risk(row_declining, set(), set(), 20.0, qct_available=False, oz_available=False)
-    r_sev = app.evaluate_investment_risk(row_severe, set(), set(), 20.0, qct_available=False, oz_available=False)
+    r_stable = app.evaluate_investment_risk(
+        row_stable, set(), set(), 20.0, qct_available=False, oz_available=True
+    )
+    r_high = app.evaluate_investment_risk(
+        row_high_opp, set(), set(), 20.0, qct_available=True, oz_available=False
+    )
+    r_dec = app.evaluate_investment_risk(
+        row_declining, set(), set(), 20.0, qct_available=False, oz_available=False
+    )
+    r_sev = app.evaluate_investment_risk(
+        row_severe, set(), set(), 20.0, qct_available=False, oz_available=False
+    )
 
     assert "Unverified" in r_stable and "Stable" not in r_stable
     assert "Unverified" in r_high and "High Opportunity Hub" not in r_high
@@ -168,7 +197,9 @@ def test_evaluate_investment_risk_marks_unverified_when_qct_or_oz_unavailable():
 def test_format_data_health_banner_reports_only_degraded_or_unavailable():
     statuses = [
         app.make_fetch_status("HUD Qualified Census Tracts (QCT)", gpd.GeoDataFrame(), status="ok"),
-        app.make_fetch_status("WPRDC Commercial Permits", gpd.GeoDataFrame(), status="ok", skipped=True),
+        app.make_fetch_status(
+            "WPRDC Commercial Permits", gpd.GeoDataFrame(), status="ok", skipped=True
+        ),
         app.make_fetch_status(
             "Federal Opportunity Zones (OZ)",
             gpd.GeoDataFrame(),
@@ -196,7 +227,9 @@ def test_spillover_halo_reports_geometry_error_instead_of_swallowing():
     gdf = gpd.GeoDataFrame({"GEOID": ["42003010300"]}, geometry=[poly], crs="EPSG:4326")
 
     with patch.object(gpd.GeoDataFrame, "to_crs", side_effect=GEOSException("Invalid topology")):
-        halo = compute_spillover_halo(gdf, "42003010300", ["Medium / Regional-Scale Hospital / Medical Center"])
+        halo = compute_spillover_halo(
+            gdf, "42003010300", ["Medium / Regional-Scale Hospital / Medical Center"]
+        )
 
     assert halo["zone_type"] == "Unknown"
     assert halo["error"] is not None
@@ -236,7 +269,9 @@ def test_stateful_map_viewport_persists_on_click_and_resets_on_region_change():
             "zoom": 14,
             "last_clicked": {"lat": 40.451, "lng": -79.981},
         }
-        updated = app.sync_map_viewport_from_output(map_output, key_prefix="econ_map_view", session_state=fake_state)
+        updated = app.sync_map_viewport_from_output(
+            map_output, key_prefix="econ_map_view", session_state=fake_state
+        )
         assert updated is True
 
         # On rerun in the same region, viewport is preserved
