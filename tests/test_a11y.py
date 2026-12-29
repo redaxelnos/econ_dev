@@ -113,3 +113,67 @@ def test_econ_dev_marker_includes_alt_text_and_keyboard_selector():
     ).add_to(m)
     rendered = m._repr_html_()
     assert "Simulated intervention marker for Census Tract 42003010300: Hospital" in rendered
+
+
+def _relative_luminance(hex_color: str) -> float:
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+    def _linearize(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _linearize(r) + 0.7152 * _linearize(g) + 0.0722 * _linearize(b)
+
+
+def _contrast_ratio(fg: str, bg: str) -> float:
+    l1 = _relative_luminance(fg)
+    l2 = _relative_luminance(bg)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_econ_dev_contrast_tokens_and_click_popup_compliance():
+    light_css = a11y_helpers.get_a11y_css(theme="light")
+    assert "#d1d5db" not in light_css
+    assert "#6c757d" in light_css
+    assert _contrast_ratio("#6c757d", "#f8f9fa") >= 3.0
+    assert _contrast_ratio("#6c757d", "#ffffff") >= 3.0
+    assert _contrast_ratio("#1f6feb", "#ffffff") >= 3.0
+
+    source = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+    assert "folium.features.GeoJsonTooltip(" not in source
+    assert "folium.features.GeoJsonPopup(" in source
+    assert "font-size: 12px" not in source
+    assert "font-size: 0.75rem" in source
+    assert "border: 1px solid rgba(0, 0, 0, 0.2)" not in source
+    assert "border: 1px solid #595959" in source
+    assert "linear-gradient(to right, #B2182B, #767676, #2166AC)" in source
+    assert _contrast_ratio("#595959", "#f8f9fa") >= 3.0
+    assert _contrast_ratio("#767676", "#f8f9fa") >= 3.0
+
+    # Verify GeoJsonPopup renders cleanly in Folium with rem styling
+    m = folium.Map(location=[40.44, -79.99], zoom_start=12)
+    geojson_data = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[-80.0, 40.4], [-79.9, 40.4], [-79.9, 40.5], [-80.0, 40.5], [-80.0, 40.4]]],
+                },
+                "properties": {"tract_tooltip_label": "Census Tract 103 (Allegheny)", "job_growth": 42},
+            }
+        ],
+    }
+    folium.GeoJson(
+        geojson_data,
+        popup=folium.features.GeoJsonPopup(
+            fields=["tract_tooltip_label", "job_growth"],
+            aliases=["Census Tract:", "Total Job Growth:"],
+            style="background-color: white; color: #333333; font-family: arial; font-size: 0.75rem; line-height: 1.4; padding: 0.625rem;",
+        ),
+    ).add_to(m)
+    rendered = m._repr_html_()
+    assert "bindPopup" in rendered
+    assert "font-size: 0.75rem" in rendered
