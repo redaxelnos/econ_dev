@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import altair as alt
 import branca.colormap as cm
 import folium
 import geopandas as gpd
@@ -27,8 +28,11 @@ from a11y_controls import (
     render_synced_selectbox,
 )
 from a11y_helpers import (
+    flush_live_announcement,
     inject_a11y_styles,
     mount_live_region,
+    queue_live_announcement,
+    render_accessible_chart,
     render_accessible_table,
     render_heading,
     render_semantic_list,
@@ -36,6 +40,7 @@ from a11y_helpers import (
 )
 from lodes_aggregation import aggregate_wac_chunks, build_xwalk_map
 from scenario_snapshots import (
+    build_intervention_marker_labels,
     build_scenario_comparison,
     delete_scenario_snapshot,
     export_comparison_csv,
@@ -1914,6 +1919,97 @@ def fetch_tract_osm_features(tract_geom) -> gpd.GeoDataFrame:
     return status["data"]
 
 
+def build_phase_timeline_chart(timeline_df: pd.DataFrame) -> alt.LayerChart:
+    """Build a multi-series Altair chart using color, strokeDash, point shapes, and text labels (WCAG 1.4.1)."""
+    series_order = [
+        "Construction Jobs (Temporary)",
+        "Direct Permanent Jobs",
+        "Indirect, Induced & Halo Jobs",
+    ]
+    color_range = ["#0072B2", "#009E73", "#D55E00"]
+    dash_range = [[1, 0], [6, 3], [2, 2]]
+    shape_range = ["circle", "square", "triangle-up"]
+
+    if "Year" in timeline_df.columns:
+        reset_df = timeline_df.copy()
+        year_col = "Year"
+    else:
+        reset_df = timeline_df.reset_index()
+        year_col = reset_df.columns[0]
+    value_cols = [c for c in series_order if c in reset_df.columns]
+    if not value_cols:
+        value_cols = [c for c in reset_df.columns if c != year_col]
+        series_order = value_cols
+
+    long_df = reset_df.melt(
+        id_vars=[year_col],
+        value_vars=value_cols,
+        var_name="Series",
+        value_name="Jobs",
+    )
+
+    label_rows = []
+    for series_name in value_cols:
+        sub = long_df[long_df["Series"] == series_name]
+        non_zero = sub[sub["Jobs"] > 0]
+        target_row = non_zero.iloc[-1] if not non_zero.empty else sub.iloc[-1]
+        label_rows.append(
+            {
+                year_col: target_row[year_col],
+                "Series": series_name,
+                "Jobs": target_row["Jobs"],
+                "Label": f"{series_name}: {int(target_row['Jobs']):,}",
+            }
+        )
+    label_df = pd.DataFrame(label_rows)
+
+    base = alt.Chart(long_df).encode(
+        x=alt.X(f"{year_col}:O", title="Project Year", sort=list(reset_df[year_col])),
+        y=alt.Y("Jobs:Q", title="Projected Jobs"),
+        color=alt.Color(
+            "Series:N",
+            scale=alt.Scale(domain=series_order, range=color_range[: len(series_order)]),
+            legend=alt.Legend(title="Workforce Series", orient="bottom"),
+        ),
+        tooltip=[
+            alt.Tooltip(f"{year_col}:O", title="Year"),
+            alt.Tooltip("Series:N", title="Workforce Series"),
+            alt.Tooltip("Jobs:Q", title="Projected Jobs", format=","),
+        ],
+    )
+
+    lines = base.mark_line(strokeWidth=2.5).encode(
+        strokeDash=alt.StrokeDash(
+            "Series:N",
+            scale=alt.Scale(domain=series_order, range=dash_range[: len(series_order)]),
+            legend=alt.Legend(title="Workforce Series", orient="bottom"),
+        )
+    )
+    points = base.mark_point(size=75, filled=True).encode(
+        shape=alt.Shape(
+            "Series:N",
+            scale=alt.Scale(domain=series_order, range=shape_range[: len(series_order)]),
+            legend=alt.Legend(title="Workforce Series", orient="bottom"),
+        )
+    )
+    labels = (
+        alt.Chart(label_df)
+        .mark_text(align="left", dx=6, dy=-8, fontSize=11, fontWeight="bold")
+        .encode(
+            x=alt.X(f"{year_col}:O", sort=list(reset_df[year_col])),
+            y=alt.Y("Jobs:Q"),
+            text="Label:N",
+            color=alt.Color(
+                "Series:N",
+                scale=alt.Scale(domain=series_order, range=color_range[: len(series_order)]),
+                legend=None,
+            ),
+        )
+    )
+
+    return alt.layer(lines, points, labels).properties(height=320)
+
+
 def render_methodology_expander(
     config: dict,
     load_timestamps: dict,
@@ -1922,8 +2018,10 @@ def render_methodology_expander(
     total_tracts_count: int,
 ) -> None:
     """Render the collapsible Data Sources and Assumptions expander with proxy and I-O disclosures."""
-    with st.expander("📚 Data Sources and Assumptions (Methodology)", expanded=False):
-        st.markdown("#### 1. Active Dataset Vintages, Endpoints & Cache Freshness")
+    with st.expander("Data Sources and Assumptions (Methodology)", expanded=False):
+        render_heading(
+            "1. Active Dataset Vintages, Endpoints & Cache Freshness", level=3, visual_level=4
+        )
         st.markdown(
             f"All remote data loaders use `@st.cache_data(ttl={config['cache_ttl_seconds']})` "
             "(24-hour automatic refresh) so switching cities never re-downloads Census job or tract files. "
@@ -1973,8 +2071,16 @@ def render_methodology_expander(
             ]
         )
         st.dataframe(sources_df, width="stretch", hide_index=True)
+        render_accessible_table(
+            sources_df,
+            caption="Active Dataset Vintages, Endpoints & Cache Freshness",
+            key_prefix="econ_sources_table",
+            empty_message="No active dataset sources recorded.",
+        )
 
-        st.markdown("#### 2. Home Value Proxy Formula & Provenance Disclosure")
+        render_heading(
+            "2. Home Value Proxy Formula & Provenance Disclosure", level=3, visual_level=4
+        )
         acs_status = acs_result.get("status", "fallback")
         if acs_status == "live":
             st.markdown(
@@ -1997,7 +2103,11 @@ def render_methodology_expander(
             "and the Local Host Impact tab."
         )
 
-        st.markdown("#### 3. Stylized Input-Output (I-O) Simulation Multipliers & Assumptions")
+        render_heading(
+            "3. Stylized Input-Output (I-O) Simulation Multipliers & Assumptions",
+            level=3,
+            visual_level=4,
+        )
         st.markdown(
             "Projected impact figures use **29 stylized heuristic anchor profiles (`IO_MATRIX`)** rather than live "
             "BEA RIMS II, IMPLAN, or REMI econometric models. Treat outputs as directional planning scenarios:"
@@ -2032,7 +2142,15 @@ def render_methodology_expander(
             for name, vals in IO_MATRIX.items()
         ]
         st.markdown("**Active Stylized Anchor Profiles (29 profiles):**")
-        st.dataframe(pd.DataFrame(io_rows), width="stretch", hide_index=True)
+        io_profiles_df = pd.DataFrame(io_rows)
+        st.dataframe(io_profiles_df, width="stretch", hide_index=True)
+        render_accessible_table(
+            io_profiles_df,
+            caption="Active Stylized Anchor Profiles (29 profiles)",
+            page_size=15,
+            key_prefix="econ_io_profiles_table",
+            empty_message="No stylized anchor profiles available.",
+        )
 
 
 def render_data_load_error_banner(
@@ -2113,6 +2231,13 @@ def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
         )
 
         st.dataframe(comparison["comparison_df"], width="stretch", hide_index=True)
+        with st.expander("Accessible Scenario Comparison Table", expanded=False):
+            render_accessible_table(
+                comparison["comparison_df"],
+                caption="Side-by-Side Scenario Comparison",
+                key_prefix="econ_scenario_comparison_table",
+                empty_message="No scenario comparison metrics available.",
+            )
 
         # Export controls (CSV comparison table + JSON scenario bundle)
         csv_payload = export_comparison_csv(comparison["comparison_records"]).encode("utf-8")
@@ -2144,7 +2269,7 @@ def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
 
         # On-demand per-tract portfolio breakdown
         with st.expander("🔍 Per-Tract Portfolio Breakdown by Scenario", expanded=False):
-            for scen_name in comparison["scenario_names"]:
+            for scen_idx, scen_name in enumerate(comparison["scenario_names"]):
                 snap_meta = snapshots[scen_name]
                 port = comparison["portfolios"][scen_name]
                 st.markdown(
@@ -2156,6 +2281,12 @@ def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
                     st.caption("No modified tracts in this scenario.")
                 else:
                     st.dataframe(tract_df, width="stretch", hide_index=True)
+                    render_accessible_table(
+                        tract_df,
+                        caption=f"Per-Tract Portfolio Breakdown — {scen_name}",
+                        key_prefix=f"econ_tract_breakdown_{scen_idx}",
+                        empty_message="No modified tracts in this scenario.",
+                    )
     else:
         st.info(
             "No scenario snapshots saved yet. Configure anchors in the **Tract Inspector** above and click "
@@ -2205,7 +2336,9 @@ def main() -> None:
     st.title("Pennsylvania Economic & Infrastructure Gap Analysis")
     sim_live_region = mount_live_region("econ-sim-status", politeness="polite")
     kpi_live_region = mount_live_region("econ-kpi-status", politeness="polite")
+    filter_live_region = mount_live_region("econ-filter-status", politeness="polite")
     alert_live_region = mount_live_region("econ-alert-status", politeness="assertive")
+    flush_live_announcement(sim_live_region, "econ_pending_sim_status")
 
     data_config = build_data_config()
 
@@ -2426,7 +2559,7 @@ def main() -> None:
         )
         default_high_opp, default_high_risk, default_qct, default_oz = False, False, False, False
 
-        st.sidebar.markdown("#### Active Simulation Summary")
+        render_heading("Active Simulation Summary", level=2, visual_level=4, sidebar=True)
         total_deployed_anchors = sum(
             len(mods) for mods in st.session_state.tract_modifications.values() if mods
         )
@@ -2447,7 +2580,11 @@ def main() -> None:
             )
 
         if st.sidebar.button("Clear All Simulated Tracts", disabled=not all_simulated_geoids):
+            cleared_count = len(all_simulated_geoids)
             st.session_state.tract_modifications = {}
+            clear_msg = f"Cleared all simulated anchors across {cleared_count} tract(s)."
+            st.session_state.sim_status_message = clear_msg
+            queue_live_announcement("econ_pending_sim_status", clear_msg)
             st.rerun()
     else:
         min_growth = st.sidebar.slider(
@@ -2472,7 +2609,7 @@ def main() -> None:
         st.session_state["overlay_permits"] = True
 
     st.sidebar.markdown("---")
-    st.sidebar.markdown("#### Map Overlays")
+    render_heading("Map Overlays", level=2, visual_level=4, sidebar=True)
     is_pittsburgh = selected_region == "Pittsburgh"
     if is_pittsburgh:
         show_permits = st.sidebar.checkbox(
@@ -2611,7 +2748,7 @@ def main() -> None:
                 base_tracts_geojson,
                 name="Job Growth Heatmap",
                 style_function=style_job_base,
-                tooltip=folium.features.GeoJsonTooltip(
+                popup=folium.features.GeoJsonPopup(
                     fields=[
                         "tract_tooltip_label",
                         "job_growth",
@@ -2626,7 +2763,7 @@ def main() -> None:
                         home_val_alias,
                         "Rating:",
                     ],
-                    style="background-color: white; color: #333333; font-family: arial; font-size: 12px; padding: 10px;",
+                    style="background-color: white; color: #333333; font-family: arial; font-size: 0.75rem; line-height: 1.4; padding: 0.625rem;",
                 ),
             ).add_to(m)
 
@@ -2637,11 +2774,13 @@ def main() -> None:
                 if not tract_geom.empty:
                     centroid = tract_geom.geometry.centroid.iloc[0]
                     t_label = str(tract_geom.iloc[0].get("tract_tooltip_label", f"Tract {geoid}"))
-                    marker_desc = f"Simulated intervention marker for {t_label}: {', '.join(mods)}"
+                    popup_html, tooltip_html, marker_desc = build_intervention_marker_labels(
+                        t_label, mods
+                    )
                     folium.Marker(
                         location=[centroid.y, centroid.x],
-                        popup=f"{t_label}: {', '.join(mods)}",
-                        tooltip=marker_desc,
+                        popup=popup_html,
+                        tooltip=tooltip_html,
                         alt=marker_desc,
                         icon=folium.Icon(color="green", icon="industry", prefix="fa"),
                     ).add_to(sim_group)
@@ -2741,7 +2880,7 @@ def main() -> None:
                     <div style="width: 100%; max-width: 100%; box-sizing: border-box;">
                         <div style="font-size: 0.875rem; font-weight: 600; margin-bottom: 6px;">{colormap.caption}</div>
                         <div role="img" aria-label="{colormap.caption}: {round(colormap.vmin):,} to {round(colormap.vmax):,}"
-                             style="width: 100%; max-width: 100%; height: 14px; border-radius: 4px; border: 1px solid rgba(0, 0, 0, 0.2); background: linear-gradient(to right, #B2182B, #F7F7F7, #2166AC);"></div>
+                             style="width: 100%; max-width: 100%; height: 14px; border-radius: 4px; border: 1px solid #595959; background: linear-gradient(to right, #B2182B, #767676, #2166AC);"></div>
                         <div style="display: flex; justify-content: space-between; font-size: 0.75rem; margin-top: 4px; width: 100%; max-width: 100%;">
                             <span>{round(colormap.vmin):,}</span>
                             <span>{round(vmid):,}</span>
@@ -2864,6 +3003,19 @@ def main() -> None:
             ]
         if not table_tracts.empty:
             table_tracts = table_tracts.sort_values(by=metric_col, ascending=False)
+
+        prev_search = st.session_state.get("_econ_last_tract_search", "")
+        if tract_search != prev_search or tract_search.strip():
+            st.session_state["_econ_last_tract_search"] = tract_search
+            if tract_search.strip():
+                filter_live_region.announce(
+                    f"Companion tract table filtered by '{tract_search.strip()}': "
+                    f"{len(table_tracts):,} matching tract(s)."
+                )
+            else:
+                filter_live_region.announce(
+                    f"Companion tract table filter cleared. Showing {len(table_tracts):,} tract(s)."
+                )
 
         render_accessible_table(
             table_tracts,
@@ -3039,7 +3191,7 @@ def main() -> None:
                     "Scenario Name",
                     placeholder="e.g., Transit Hospital Package",
                     key="new_scenario_name_input",
-                    label_visibility="collapsed",
+                    label_visibility="visible",
                 )
             with snap_btn_col:
                 save_snap_clicked = st.button(
@@ -3076,7 +3228,7 @@ def main() -> None:
                         "Saved Scenarios",
                         options=saved_names,
                         key="manage_scenario_select",
-                        label_visibility="collapsed",
+                        label_visibility="visible",
                     )
                 with mg_col2:
                     load_snap_clicked = st.button(
@@ -3202,10 +3354,29 @@ def main() -> None:
                     "Open **Data Sources and Assumptions** below to review the formula and stylized I-O multipliers."
                 )
             if current_mods:
-                st.markdown(
-                    "#### Job Creation Breakdown (Direct, Supplier, Worker-Spending, Retail & Halo)"
+                render_heading(
+                    "Job Creation Breakdown (Direct, Supplier, Worker-Spending, Retail & Halo)",
+                    level=3,
+                    visual_level=4,
                 )
-                st.bar_chart(build_io_breakdown_df(projection))
+                io_breakdown_df = build_io_breakdown_df(projection)
+                io_summary = (
+                    f"Projected local and regional job creation breakdown for {selected_display_name}: "
+                    f"Direct {int(projection['tot_direct']):,}, "
+                    f"Indirect {round(projection['primary_indirect']):,}, "
+                    f"Induced {round(projection['primary_induced']):,}, "
+                    f"Retail/Service {round(projection['primary_retail']):,}, and "
+                    f"Regional Spillover Halo {round(projection['halo_total_jobs']):,} jobs."
+                )
+                render_accessible_chart(
+                    lambda: st.bar_chart(io_breakdown_df),
+                    io_breakdown_df,
+                    title="Job Creation Breakdown",
+                    summary_text=io_summary,
+                    table_caption="Job Creation Breakdown (Direct, Supplier, Worker-Spending, Retail & Halo)",
+                    key_prefix="econ_io_breakdown_chart",
+                    expander_label="Accessible Job Creation Breakdown Table",
+                )
 
         with t2:
             if current_mods:
@@ -3222,8 +3393,24 @@ def main() -> None:
                 f"+{tot_housing_pct * 100 * HALO_HOUSING_FACTOR:.1f}% avg lift",
             )
             if current_mods:
-                st.markdown("#### Regional Halo Spillover Breakdown")
-                st.bar_chart(build_halo_breakdown_df(projection))
+                render_heading("Regional Halo Spillover Breakdown", level=3, visual_level=4)
+                halo_breakdown_df = build_halo_breakdown_df(projection)
+                halo_summary = (
+                    f"Regional spillover breakdown across {len(spillover_geoids)} neighboring tract(s) "
+                    f"within {halo_radius_miles} miles: "
+                    f"Halo Indirect {round(projection['halo_indirect']):,}, "
+                    f"Halo Induced {round(projection['halo_induced']):,}, and "
+                    f"Halo Retail/Dining {round(projection['halo_retail']):,} jobs."
+                )
+                render_accessible_chart(
+                    lambda: st.bar_chart(halo_breakdown_df),
+                    halo_breakdown_df,
+                    title="Regional Halo Spillover Breakdown",
+                    summary_text=halo_summary,
+                    table_caption="Regional Halo Spillover Breakdown",
+                    key_prefix="econ_halo_breakdown_chart",
+                    expander_label="Accessible Regional Halo Spillover Table",
+                )
 
         with t3:
             if current_mods:
@@ -3264,8 +3451,26 @@ def main() -> None:
                         ]
                     )
 
-                st.markdown("#### Multi-Year Phased Workforce Trajectory")
-                st.area_chart(build_phase_timeline_df(projection))
+                render_heading("Multi-Year Phased Workforce Trajectory", level=3, visual_level=4)
+                timeline_df = build_phase_timeline_df(projection)
+                timeline_summary = (
+                    f"Multi-year workforce trajectory across Years 00 to {timeline_df.index[-1]}: "
+                    f"Construction peaks at {tot_const:,} temporary jobs (solid line, circles), "
+                    f"Direct Permanent hiring ramps to {tot_direct:,} jobs (dashed line, squares), and "
+                    f"Indirect, Induced & Halo employment reaches "
+                    f"{int(timeline_df['Indirect, Induced & Halo Jobs'].iloc[-1]):,} jobs (dotted line, triangles)."
+                )
+                render_accessible_chart(
+                    lambda: st.altair_chart(
+                        build_phase_timeline_chart(timeline_df), width="stretch"
+                    ),
+                    timeline_df,
+                    title="Multi-Year Phased Workforce Trajectory",
+                    summary_text=timeline_summary,
+                    table_caption="Multi-Year Phased Workforce Trajectory (Jobs by Year)",
+                    key_prefix="econ_phase_timeline_chart",
+                    expander_label="Accessible Multi-Year Workforce Trajectory Table",
+                )
             else:
                 st.info(
                     "No anchors have been deployed for this tract yet. "
@@ -3276,10 +3481,11 @@ def main() -> None:
         with t4:
             render_scenario_comparison_tab(gdf_mapped)
 
-        if st.session_state.sim_status_message:
-            sim_live_region.announce(st.session_state.sim_status_message)
-        else:
-            sim_live_region.clear()
+        flush_live_announcement(
+            sim_live_region,
+            "econ_pending_sim_status",
+            default_message=st.session_state.sim_status_message,
+        )
 
         alert_live_region.clear()
         kpi_live_region.announce(

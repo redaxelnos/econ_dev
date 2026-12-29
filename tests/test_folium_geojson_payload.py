@@ -367,4 +367,5 @@ def test_app_map_builder_wires_trimmed_and_cached_geojson_and_keeps_layer_names(
     assert all(arg.startswith("serialize_overlay_geojson(") for arg in geojson_first_args[1:])
     assert "serialize_base_tracts_geojson(" in block
     assert "style_function=style_job_base" in block
-    assert "folium.features.GeoJsonTooltip(" in block
+    assert "folium.features.GeoJsonPopup(" in block
+    assert "folium.features.GeoJsonTooltip(" not in block

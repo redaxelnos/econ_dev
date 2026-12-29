@@ -5,6 +5,7 @@ side-by-side comparison deltas, and CSV/JSON serialization for PA Economic Gap A
 from __future__ import annotations
 
 import copy
+import html
 import json
 import re
 from datetime import datetime, timezone
@@ -49,17 +50,41 @@ def _utc_now_iso() -> str:
 def normalize_tract_modifications(
     tract_modifications: Optional[Dict[str, Iterable[str]]],
 ) -> Dict[str, List[str]]:
-    """Return a deep-copied dict of {geoid_str: [anchor, ...]} omitting empty lists."""
+    """Return a deep-copied dict of {geoid_str: [anchor, ...]} containing only IO_MATRIX anchors."""
     if not isinstance(tract_modifications, dict):
         return {}
     normalized: Dict[str, List[str]] = {}
     for geoid, anchors in tract_modifications.items():
         if not anchors:
             continue
-        cleaned = [str(a) for a in anchors if str(a).strip()]
+        cleaned = [
+            anchor_str
+            for a in anchors
+            if (anchor_str := str(a)) and anchor_str.strip() and anchor_str in IO_MATRIX
+        ]
         if cleaned:
             normalized[str(geoid)] = list(cleaned)
     return copy.deepcopy(normalized)
+
+
+def build_intervention_marker_labels(
+    tract_label: str,
+    mods: Iterable[str],
+) -> Tuple[str, str, str]:
+    """Return ``(popup_html, tooltip_html, alt_text)`` for a Folium intervention marker.
+
+    ``popup_html`` and ``tooltip_html`` escape ``tract_label`` and every anchor name
+    with ``html.escape(..., quote=True)`` so Folium never renders untrusted HTML.
+    ``alt_text`` remains plain text for Leaflet's JSON-encoded ``alt`` option.
+    """
+    raw_label = str(tract_label)
+    raw_mods = [str(mod) for mod in mods]
+    safe_label = html.escape(raw_label, quote=True)
+    safe_mods = ", ".join(html.escape(mod, quote=True) for mod in raw_mods)
+    popup_html = f"{safe_label}: {safe_mods}"
+    tooltip_html = f"Simulated intervention marker for {safe_label}: {safe_mods}"
+    alt_text = f"Simulated intervention marker for {raw_label}: {', '.join(raw_mods)}"
+    return popup_html, tooltip_html, alt_text
 
 
 def save_scenario_snapshot(
@@ -455,13 +480,14 @@ def import_scenarios_json(
                 anchor_str = str(anchor)
                 if anchor_str not in IO_MATRIX:
                     unknown_anchors.append(anchor_str)
+                    continue
                 valid_list.append(anchor_str)
             if valid_list:
                 cleaned_mods[str(geoid)] = valid_list
 
         if unknown_anchors:
             warnings.append(
-                f"Scenario '{name}' contains unrecognized anchor(s): {', '.join(sorted(set(unknown_anchors)))}."
+                f"Scenario '{name}' skipped unrecognized anchor(s): {', '.join(sorted(set(unknown_anchors)))}."
             )
 
         created_at = item.get("created_at")

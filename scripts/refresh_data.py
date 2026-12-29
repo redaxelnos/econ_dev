@@ -621,6 +621,7 @@ def main(argv: list[str] | None = None) -> int:
         RuntimeError,
         ValueError,
         KeyError,
+        TypeError,
         requests.RequestException,
     ) as exc:
         safe_details = redact_secrets(str(exc), api_key=api_key)
