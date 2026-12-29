@@ -63,6 +63,9 @@ def test_econ_dev_uses_shared_helpers_and_valid_heading_outline():
                 for kw in node.keywords
                 if kw.arg == "level" and isinstance(kw.value, ast.Constant)
             )
+            for kw in node.keywords:
+                if kw.arg == "level" and isinstance(kw.value, ast.Constant):
+                    heading_levels.append(kw.value.value)
     assert 2 in heading_levels
     assert 3 in heading_levels
     assert 4 not in heading_levels
@@ -119,3 +122,223 @@ def test_econ_dev_marker_includes_alt_text_and_keyboard_selector():
     ).add_to(m)
     rendered = m._repr_html_()
     assert "Simulated intervention marker for Census Tract 42003010300: Hospital" in rendered
+
+
+def test_a11y_helpers_has_single_inject_and_heading_definitions():
+    helper_source = (REPO_ROOT / "a11y_helpers.py").read_text(encoding="utf-8")
+    tree = ast.parse(helper_source)
+    func_names = [node.name for node in tree.body if isinstance(node, ast.FunctionDef)]
+    assert func_names.count("inject_a11y_styles") == 1
+    assert func_names.count("render_heading") == 1
+
+    for theme in ("light", "dark"):
+        fake_st = MagicMock()
+        orig_st = a11y_helpers.st
+        try:
+            a11y_helpers.st = fake_st
+            a11y_helpers.inject_a11y_styles(theme=theme)
+        finally:
+            a11y_helpers.st = orig_st
+        css = fake_st.markdown.call_args.args[0]
+        assert ".a11y-sr-only" in css
+        assert ".a11y-h-compact" in css
+
+
+def test_render_accessible_chart_renders_chart_summary_and_table():
+    df = pd.DataFrame(
+        {"Jobs": [10, 25]},
+        index=pd.Index(["Direct", "Indirect"], name="Category"),
+    )
+    rendered_charts = []
+    summaries = []
+    tables = []
+
+    orig_summary = a11y_helpers.render_viz_summary
+    orig_table = a11y_helpers.render_accessible_table
+    try:
+        a11y_helpers.render_viz_summary = lambda title, summary, **kw: summaries.append(
+            (title, summary, kw)
+        )
+        a11y_helpers.render_accessible_table = lambda data, **kw: tables.append((data.copy(), kw))
+        a11y_helpers.render_accessible_chart(
+            lambda: rendered_charts.append(df.copy()),
+            df,
+            title="Job Impact Summary",
+            summary_text="Direct: 10; Indirect: 25.",
+            table_caption="Job Impact Breakdown",
+            key_prefix="test_chart",
+            expander_label=None,
+        )
+    finally:
+        a11y_helpers.render_viz_summary = orig_summary
+        a11y_helpers.render_accessible_table = orig_table
+
+    assert len(rendered_charts) == 1
+    assert len(summaries) == 1
+    assert summaries[0][0] == "Job Impact Summary"
+    assert len(tables) == 1
+    table_df, table_kw = tables[0]
+    assert "Category" in table_df.columns
+    assert table_kw["caption"] == "Job Impact Breakdown"
+
+
+def test_queue_and_flush_live_announcement_across_rerun():
+    fake_state = {}
+    fake_placeholder = MagicMock()
+    fake_container = MagicMock()
+    fake_container.empty.return_value = fake_placeholder
+
+    orig_st = a11y_helpers.st
+    try:
+        a11y_helpers.st = MagicMock(session_state=fake_state)
+        a11y_helpers.queue_live_announcement(
+            "econ_pending_sim_status", "All interventions cleared."
+        )
+        assert fake_state["econ_pending_sim_status"] == "All interventions cleared."
+
+        region = a11y_helpers.mount_live_region(
+            "econ-sim-status", politeness="polite", container=fake_container
+        )
+        flushed = a11y_helpers.flush_live_announcement(region, "econ_pending_sim_status")
+        assert flushed == "All interventions cleared."
+        assert "econ_pending_sim_status" not in fake_state
+        rendered = fake_placeholder.markdown.call_args.args[0]
+        assert 'role="status"' in rendered
+        assert "All interventions cleared." in rendered
+    finally:
+        a11y_helpers.st = orig_st
+
+
+def test_econ_dev_primary_app_a11y_wiring_and_altair_encoding():
+    import altair as alt
+
+    source = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+    primary_end = source.index('if __name__ == "__main__":')
+    primary = source[:primary_end]
+    tree = ast.parse(primary)
+
+    # Headings: no skipped #### markdown headings in primary app
+    for skipped in ("#### 1.", "#### 2.", "#### 📊", "#### 📈", "#### 📅", "#### 📋", "#### 🗂️"):
+        assert skipped not in primary
+
+    # Visible labels for scenario controls
+    assert 'key="new_scenario_name_input"' in primary
+    assert 'key="manage_scenario_select"' in primary
+    assert 'label_visibility="collapsed"' not in primary
+
+    # Accessible charts, tables, and live regions wired
+    assert "render_accessible_chart(" in primary
+    assert 'key_prefix="econ_sources_table"' in primary
+    assert 'key_prefix="econ_io_profiles_table"' in primary
+    assert 'key_prefix="econ_scenario_comparison_table"' in primary
+    assert 'key_prefix=f"econ_tract_breakdown_{scen_idx}"' in primary
+    assert 'key_prefix="econ_io_breakdown_chart"' in primary
+    assert 'key_prefix="econ_halo_breakdown_chart"' in primary
+    assert 'key_prefix="econ_phase_timeline_chart"' in primary
+    assert 'mount_live_region("econ-filter-status"' in primary
+    assert '"econ_pending_sim_status"' in primary
+    assert "queue_live_announcement(" in primary
+
+    # Execute build_phase_timeline_chart from primary AST and verify multi-channel Altair spec
+    fn_node = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "build_phase_timeline_chart"
+    )
+    mod = ast.Module(body=[fn_node], type_ignores=[])
+    ns = {"alt": alt, "pd": pd}
+    exec(compile(mod, "<app.py>", "exec"), ns)
+
+    tl_df = pd.DataFrame(
+        {
+            "Year": ["Year 1", "Year 2", "Year 3"],
+            "Direct Jobs": [10, 20, 30],
+            "Indirect Jobs": [5, 10, 15],
+            "Induced Jobs": [3, 6, 9],
+        }
+    )
+    chart = ns["build_phase_timeline_chart"](tl_df)
+    spec = chart.to_dict()
+    assert "layer" in spec and len(spec["layer"]) >= 3
+    layer_marks = [
+        layer["mark"] if isinstance(layer["mark"], str) else layer["mark"]["type"]
+        for layer in spec["layer"]
+    ]
+    assert "line" in layer_marks
+    assert "point" in layer_marks
+    assert "text" in layer_marks
+    line_layer = next(
+        layer
+        for layer in spec["layer"]
+        if (layer["mark"] if isinstance(layer["mark"], str) else layer["mark"]["type"]) == "line"
+    )
+    point_layer = next(
+        layer
+        for layer in spec["layer"]
+        if (layer["mark"] if isinstance(layer["mark"], str) else layer["mark"]["type"]) == "point"
+    )
+    assert "strokeDash" in line_layer["encoding"]
+    assert "shape" in point_layer["encoding"]
+    assert "color" in line_layer["encoding"]
+def _relative_luminance(hex_color: str) -> float:
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+    def _linearize(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _linearize(r) + 0.7152 * _linearize(g) + 0.0722 * _linearize(b)
+
+
+def _contrast_ratio(fg: str, bg: str) -> float:
+    l1 = _relative_luminance(fg)
+    l2 = _relative_luminance(bg)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_econ_dev_contrast_tokens_and_click_popup_compliance():
+    light_css = a11y_helpers.get_a11y_css(theme="light")
+    assert "#d1d5db" not in light_css
+    assert "#6c757d" in light_css
+    assert _contrast_ratio("#6c757d", "#f8f9fa") >= 3.0
+    assert _contrast_ratio("#6c757d", "#ffffff") >= 3.0
+    assert _contrast_ratio("#1f6feb", "#ffffff") >= 3.0
+
+    source = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+    assert "folium.features.GeoJsonTooltip(" not in source
+    assert "folium.features.GeoJsonPopup(" in source
+    assert "font-size: 12px" not in source
+    assert "font-size: 0.75rem" in source
+    assert "border: 1px solid rgba(0, 0, 0, 0.2)" not in source
+    assert "border: 1px solid #595959" in source
+    assert "linear-gradient(to right, #B2182B, #767676, #2166AC)" in source
+    assert _contrast_ratio("#595959", "#f8f9fa") >= 3.0
+    assert _contrast_ratio("#767676", "#f8f9fa") >= 3.0
+
+    # Verify GeoJsonPopup renders cleanly in Folium with rem styling
+    m = folium.Map(location=[40.44, -79.99], zoom_start=12)
+    geojson_data = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[-80.0, 40.4], [-79.9, 40.4], [-79.9, 40.5], [-80.0, 40.5], [-80.0, 40.4]]],
+                },
+                "properties": {"tract_tooltip_label": "Census Tract 103 (Allegheny)", "job_growth": 42},
+            }
+        ],
+    }
+    folium.GeoJson(
+        geojson_data,
+        popup=folium.features.GeoJsonPopup(
+            fields=["tract_tooltip_label", "job_growth"],
+            aliases=["Census Tract:", "Total Job Growth:"],
+            style="background-color: white; color: #333333; font-family: arial; font-size: 0.75rem; line-height: 1.4; padding: 0.625rem;",
+        ),
+    ).add_to(m)
+    rendered = m._repr_html_()
+    assert "bindPopup" in rendered
+    assert "font-size: 0.75rem" in rendered
