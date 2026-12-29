@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, MutableMapping, Optional, Tuple
 
@@ -857,11 +858,10 @@ def compute_tract_io_projection(
     )
     raw_home_val = (
         row_data["median_home_value"]
-        if "median_home_value" in row_data
+        if "median_home_value" in row_data and pd.notna(row_data["median_home_value"])
         else row_data.get("baseline_home_value", 0.0)
     )
     base_val = float(raw_home_val) if pd.notna(raw_home_val) and float(raw_home_val) > 0 else 0.0
-    base_val = float(row_data["baseline_home_value"])
     job_growth = int(row_data["job_growth"])
     high_wage_growth = int(row_data["high_wage_growth"])
 
@@ -1132,35 +1132,25 @@ def build_scenario_export_records(
     else:
         target_geoids = [str(selected_geoid)]
 
-    spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
-    geoid_to_pos: Dict[str, int] = spatial_lookup["geoid_to_pos"]
-
-    records: List[Dict[str, Any]] = []
-    for geoid in target_geoids:
-        row_pos = geoid_to_pos.get(geoid)
-        if row_pos is None:
-            continue
-        row_data = gdf_mapped.iloc[row_pos]
-        anchors = tract_modifications.get(geoid, [])
-        halo_info = compute_spillover_halo(
-            gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
-        )
-        proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
-    geoid_col = None
+    spatial_lookup = None
+    geoid_to_pos: Dict[str, int] = {}
     records: List[Dict[str, Any]] = []
     for geoid in target_geoids:
         proj = precomputed_projections.get(geoid) if precomputed_projections is not None else None
         if proj is None:
-            if geoid_col is None:
-                geoid_col = gdf_mapped["GEOID"].astype(str)
-            row_df = gdf_mapped[geoid_col == geoid]
-            if row_df.empty:
+            if spatial_lookup is None:
+                spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
+                geoid_to_pos = spatial_lookup["geoid_to_pos"]
+            row_pos = geoid_to_pos.get(geoid)
+            if row_pos is None:
                 continue
-            row_data = row_df.iloc[0]
+            row_data = gdf_mapped.iloc[row_pos]
             anchors = tract_modifications.get(geoid, [])
             halo_info = precomputed_halos.get(geoid) if precomputed_halos is not None else None
             if halo_info is None:
-                halo_info = compute_spillover_halo(gdf_mapped, geoid, anchors)
+                halo_info = compute_spillover_halo(
+                    gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
+                )
             proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
         records.append(
             {
@@ -1209,6 +1199,49 @@ def build_scenario_export_records(
     return records
 
 
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_PLAIN_NEGATIVE_NUMBER_RE = re.compile(r"-\d+(?:\.\d+)?")
+_EMBEDDED_NEWLINE_FORMULA_RE = re.compile(r"(\r\n|\r|\n)(?=[ ]*[=+\-@\t\r])")
+
+
+def sanitize_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula triggers in CSV string cells.
+
+    Non-string values (such as ``int`` and ``float``) and plain negative numeric
+    strings (such as ``"-12.5"``) are preserved unchanged so numeric columns and
+    deltas remain numeric in exported CSV files.
+    """
+    if not isinstance(value, str) or not value:
+        return value
+
+    sanitized = _EMBEDDED_NEWLINE_FORMULA_RE.sub(r"\1'", value)
+
+    if _PLAIN_NEGATIVE_NUMBER_RE.fullmatch(sanitized):
+        return sanitized
+
+    stripped_spaces = sanitized.lstrip(" ")
+    stripped_ws = sanitized.lstrip()
+    if (
+        sanitized.startswith(CSV_FORMULA_PREFIXES)
+        or (stripped_spaces and stripped_spaces.startswith(CSV_FORMULA_PREFIXES))
+        or (stripped_ws and stripped_ws.startswith(CSV_FORMULA_PREFIXES))
+    ):
+        return f"'{sanitized}"
+
+    return sanitized
+
+
+def sanitize_dataframe_for_csv(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of ``df`` with string cells and headers neutralized for CSV export."""
+    sanitized = df.copy()
+    sanitized.columns = [sanitize_csv_cell(col) for col in sanitized.columns]
+    for col in sanitized.columns:
+        dtype = sanitized[col].dtype
+        if pd.api.types.is_object_dtype(dtype) or pd.api.types.is_string_dtype(dtype):
+            sanitized[col] = sanitized[col].map(sanitize_csv_cell)
+    return sanitized
+
+
 def export_scenario_csv(records: List[Dict[str, Any]]) -> str:
     """Serialize scenario export records to a flat CSV string."""
     flat_rows = []
@@ -1220,7 +1253,7 @@ def export_scenario_csv(records: List[Dict[str, Any]]) -> str:
             else:
                 flat[key] = val
         flat_rows.append(flat)
-    return pd.DataFrame(flat_rows).to_csv(index=False)
+    return sanitize_dataframe_for_csv(pd.DataFrame(flat_rows)).to_csv(index=False)
 
 
 def export_scenario_json(
