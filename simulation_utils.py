@@ -1225,12 +1225,9 @@ def build_scenario_export_records(
     else:
         target_geoids = [str(selected_geoid)]
 
-    spatial_lookup = None
-    geoid_to_pos: dict[str, int] = {}
+    spatial_lookup: dict[str, Any] | None = None
+    geoid_to_pos: dict[str, int] | None = None
     records: list[dict[str, Any]] = []
-    spatial_lookup: Optional[Dict[str, Any]] = None
-    geoid_to_pos: Optional[Dict[str, int]] = None
-    records: List[Dict[str, Any]] = []
     for geoid in target_geoids:
         proj = precomputed_projections.get(geoid) if precomputed_projections is not None else None
         if proj is None:
