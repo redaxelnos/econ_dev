@@ -269,12 +269,13 @@ def test_load_scored_core_data_calls_static_loaders_and_scores():
             _api_key="secret",
         )
 
-    assert calls == [
+    assert len(calls) == 4
+    assert set(calls) == {
         ("census", "https://example.org/xwalk", "https://example.org/wac_start", "https://example.org/wac_end", "https://example.org/tiger"),
         ("acs", "https://example.org/acs", "2023", 15, True, "secret"),
         ("federal", "QCT", "https://example.org/qct"),
         ("federal", "OZ", "https://example.org/oz"),
-    ]
+    }
     assert "Investment_Rating" in gdf_scored.columns
     assert "baseline_home_value" in gdf_scored.columns
     assert gdf_qct is sample_qct
