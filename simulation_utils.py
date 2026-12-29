@@ -64,35 +64,296 @@ FEATURE_OPTIONS = [
 ]
 
 IO_MATRIX = {
-    "Small / Community-Scale Hospital / Medical Center": {"capex": 15, "const": 45, "direct": 50, "indirect": 15, "induced": 20, "tax": 450000, "retail": 12, "housing": 0.025},
-    "Medium / Regional-Scale Hospital / Medical Center": {"capex": 150, "const": 400, "direct": 300, "indirect": 120, "induced": 150, "tax": 3500000, "retail": 75, "housing": 0.080},
-    "Large / Enterprise Mega-Scale Hospital / Medical Center": {"capex": 500, "const": 1400, "direct": 700, "indirect": 350, "induced": 420, "tax": 12000000, "retail": 190, "housing": 0.160},
-    "Small / Community-Scale Grocery Store / Supermarket": {"capex": 2, "const": 10, "direct": 25, "indirect": 6, "induced": 10, "tax": 60000, "retail": 5, "housing": 0.015},
-    "Medium / Regional-Scale Grocery Store / Supermarket": {"capex": 18, "const": 50, "direct": 90, "indirect": 28, "induced": 35, "tax": 280000, "retail": 22, "housing": 0.045},
-    "Large / Enterprise Mega-Scale Grocery Store / Supermarket": {"capex": 45, "const": 120, "direct": 210, "indirect": 75, "induced": 85, "tax": 750000, "retail": 55, "housing": 0.075},
-    "Small / Community-Scale College / University": {"capex": 40, "const": 110, "direct": 120, "indirect": 45, "induced": 70, "tax": 150000, "retail": 40, "housing": 0.050},
-    "Medium / Regional-Scale College / University": {"capex": 180, "const": 500, "direct": 350, "indirect": 160, "induced": 240, "tax": 600000, "retail": 120, "housing": 0.100},
-    "Large / Enterprise Mega-Scale College / University": {"capex": 600, "const": 1800, "direct": 800, "indirect": 420, "induced": 650, "tax": 2200000, "retail": 320, "housing": 0.180},
-    "Small / Community-Scale Fulfillment / Logistics Hub": {"capex": 25, "const": 70, "direct": 75, "indirect": 30, "induced": 25, "tax": 400000, "retail": 14, "housing": 0.020},
-    "Medium / Regional-Scale Fulfillment / Logistics Hub": {"capex": 120, "const": 350, "direct": 250, "indirect": 115, "induced": 90, "tax": 1800000, "retail": 50, "housing": 0.060},
-    "Large / Enterprise Mega-Scale Fulfillment / Logistics Hub": {"capex": 350, "const": 1000, "direct": 500, "indirect": 260, "induced": 190, "tax": 4500000, "retail": 110, "housing": 0.110},
-    "Small / Community-Scale Bank / Financial Institution": {"capex": 2, "const": 8, "direct": 6, "indirect": 2, "induced": 3, "tax": 25000, "retail": 1, "housing": 0.005},
-    "Medium / Regional-Scale Bank / Financial Institution": {"capex": 10, "const": 30, "direct": 22, "indirect": 8, "induced": 10, "tax": 150000, "retail": 4, "housing": 0.020},
-    "Large / Enterprise Mega-Scale Bank / Financial Institution": {"capex": 75, "const": 250, "direct": 180, "indirect": 75, "induced": 90, "tax": 1200000, "retail": 25, "housing": 0.055},
-    "Small / Community-Scale Childcare Facility": {"capex": 0.3, "const": 3, "direct": 8, "indirect": 2, "induced": 3, "tax": 8000, "retail": 2, "housing": 0.010},
-    "Medium / Regional-Scale Childcare Facility": {"capex": 2, "const": 15, "direct": 28, "indirect": 8, "induced": 12, "tax": 45000, "retail": 6, "housing": 0.025},
-    "Large / Enterprise Mega-Scale Childcare Facility": {"capex": 8, "const": 40, "direct": 85, "indirect": 25, "induced": 35, "tax": 180000, "retail": 18, "housing": 0.050},
-    "Small / Community-Scale Advanced Manufacturing": {"capex": 20, "const": 60, "direct": 40, "indirect": 35, "induced": 20, "tax": 200000, "retail": 8, "housing": 0.030},
-    "Medium / Regional-Scale Advanced Manufacturing": {"capex": 85, "const": 250, "direct": 180, "indirect": 160, "induced": 85, "tax": 900000, "retail": 35, "housing": 0.075},
-    "Large / Enterprise Mega-Scale Advanced Manufacturing": {"capex": 400, "const": 1100, "direct": 600, "indirect": 550, "induced": 320, "tax": 3800000, "retail": 140, "housing": 0.140},
-    "Small / Community-Scale Tech / R&D Campus": {"capex": 12, "const": 35, "direct": 60, "indirect": 15, "induced": 45, "tax": 350000, "retail": 18, "housing": 0.040},
-    "Medium / Regional-Scale Tech / R&D Campus": {"capex": 80, "const": 220, "direct": 300, "indirect": 80, "induced": 240, "tax": 1600000, "retail": 90, "housing": 0.110},
-    "Large / Enterprise Mega-Scale Tech / R&D Campus": {"capex": 300, "const": 850, "direct": 950, "indirect": 260, "induced": 750, "tax": 5500000, "retail": 280, "housing": 0.210},
-    "Small / Community EV Charging & Micro-Grid Hub": {"capex": 5, "const": 15, "direct": 5, "indirect": 5, "induced": 5, "tax": 40000, "retail": 10, "housing": 0.015},
-    "Medium / Regional Complete Streets & Pedestrianization": {"capex": 45, "const": 150, "direct": 20, "indirect": 15, "induced": 50, "tax": 800000, "retail": 350, "housing": 0.060},
-    "Medium / Regional Bus Rapid Transit (BRT) Corridor": {"capex": 120, "const": 400, "direct": 150, "indirect": 60, "induced": 90, "tax": 1500000, "retail": 200, "housing": 0.080},
-    "Large / Enterprise Smart Freight Corridor": {"capex": 600, "const": 1800, "direct": 150, "indirect": 800, "induced": 200, "tax": 5000000, "retail": 100, "housing": 0.050},
-    "Large / Enterprise High-Speed Rail & Transit Hub": {"capex": 800, "const": 2500, "direct": 400, "indirect": 200, "induced": 300, "tax": 8000000, "retail": 500, "housing": 0.250},
+    "Small / Community-Scale Hospital / Medical Center": {
+        "capex": 15,
+        "const": 45,
+        "direct": 50,
+        "indirect": 15,
+        "induced": 20,
+        "tax": 450000,
+        "retail": 12,
+        "housing": 0.025,
+    },
+    "Medium / Regional-Scale Hospital / Medical Center": {
+        "capex": 150,
+        "const": 400,
+        "direct": 300,
+        "indirect": 120,
+        "induced": 150,
+        "tax": 3500000,
+        "retail": 75,
+        "housing": 0.080,
+    },
+    "Large / Enterprise Mega-Scale Hospital / Medical Center": {
+        "capex": 500,
+        "const": 1400,
+        "direct": 700,
+        "indirect": 350,
+        "induced": 420,
+        "tax": 12000000,
+        "retail": 190,
+        "housing": 0.160,
+    },
+    "Small / Community-Scale Grocery Store / Supermarket": {
+        "capex": 2,
+        "const": 10,
+        "direct": 25,
+        "indirect": 6,
+        "induced": 10,
+        "tax": 60000,
+        "retail": 5,
+        "housing": 0.015,
+    },
+    "Medium / Regional-Scale Grocery Store / Supermarket": {
+        "capex": 18,
+        "const": 50,
+        "direct": 90,
+        "indirect": 28,
+        "induced": 35,
+        "tax": 280000,
+        "retail": 22,
+        "housing": 0.045,
+    },
+    "Large / Enterprise Mega-Scale Grocery Store / Supermarket": {
+        "capex": 45,
+        "const": 120,
+        "direct": 210,
+        "indirect": 75,
+        "induced": 85,
+        "tax": 750000,
+        "retail": 55,
+        "housing": 0.075,
+    },
+    "Small / Community-Scale College / University": {
+        "capex": 40,
+        "const": 110,
+        "direct": 120,
+        "indirect": 45,
+        "induced": 70,
+        "tax": 150000,
+        "retail": 40,
+        "housing": 0.050,
+    },
+    "Medium / Regional-Scale College / University": {
+        "capex": 180,
+        "const": 500,
+        "direct": 350,
+        "indirect": 160,
+        "induced": 240,
+        "tax": 600000,
+        "retail": 120,
+        "housing": 0.100,
+    },
+    "Large / Enterprise Mega-Scale College / University": {
+        "capex": 600,
+        "const": 1800,
+        "direct": 800,
+        "indirect": 420,
+        "induced": 650,
+        "tax": 2200000,
+        "retail": 320,
+        "housing": 0.180,
+    },
+    "Small / Community-Scale Fulfillment / Logistics Hub": {
+        "capex": 25,
+        "const": 70,
+        "direct": 75,
+        "indirect": 30,
+        "induced": 25,
+        "tax": 400000,
+        "retail": 14,
+        "housing": 0.020,
+    },
+    "Medium / Regional-Scale Fulfillment / Logistics Hub": {
+        "capex": 120,
+        "const": 350,
+        "direct": 250,
+        "indirect": 115,
+        "induced": 90,
+        "tax": 1800000,
+        "retail": 50,
+        "housing": 0.060,
+    },
+    "Large / Enterprise Mega-Scale Fulfillment / Logistics Hub": {
+        "capex": 350,
+        "const": 1000,
+        "direct": 500,
+        "indirect": 260,
+        "induced": 190,
+        "tax": 4500000,
+        "retail": 110,
+        "housing": 0.110,
+    },
+    "Small / Community-Scale Bank / Financial Institution": {
+        "capex": 2,
+        "const": 8,
+        "direct": 6,
+        "indirect": 2,
+        "induced": 3,
+        "tax": 25000,
+        "retail": 1,
+        "housing": 0.005,
+    },
+    "Medium / Regional-Scale Bank / Financial Institution": {
+        "capex": 10,
+        "const": 30,
+        "direct": 22,
+        "indirect": 8,
+        "induced": 10,
+        "tax": 150000,
+        "retail": 4,
+        "housing": 0.020,
+    },
+    "Large / Enterprise Mega-Scale Bank / Financial Institution": {
+        "capex": 75,
+        "const": 250,
+        "direct": 180,
+        "indirect": 75,
+        "induced": 90,
+        "tax": 1200000,
+        "retail": 25,
+        "housing": 0.055,
+    },
+    "Small / Community-Scale Childcare Facility": {
+        "capex": 0.3,
+        "const": 3,
+        "direct": 8,
+        "indirect": 2,
+        "induced": 3,
+        "tax": 8000,
+        "retail": 2,
+        "housing": 0.010,
+    },
+    "Medium / Regional-Scale Childcare Facility": {
+        "capex": 2,
+        "const": 15,
+        "direct": 28,
+        "indirect": 8,
+        "induced": 12,
+        "tax": 45000,
+        "retail": 6,
+        "housing": 0.025,
+    },
+    "Large / Enterprise Mega-Scale Childcare Facility": {
+        "capex": 8,
+        "const": 40,
+        "direct": 85,
+        "indirect": 25,
+        "induced": 35,
+        "tax": 180000,
+        "retail": 18,
+        "housing": 0.050,
+    },
+    "Small / Community-Scale Advanced Manufacturing": {
+        "capex": 20,
+        "const": 60,
+        "direct": 40,
+        "indirect": 35,
+        "induced": 20,
+        "tax": 200000,
+        "retail": 8,
+        "housing": 0.030,
+    },
+    "Medium / Regional-Scale Advanced Manufacturing": {
+        "capex": 85,
+        "const": 250,
+        "direct": 180,
+        "indirect": 160,
+        "induced": 85,
+        "tax": 900000,
+        "retail": 35,
+        "housing": 0.075,
+    },
+    "Large / Enterprise Mega-Scale Advanced Manufacturing": {
+        "capex": 400,
+        "const": 1100,
+        "direct": 600,
+        "indirect": 550,
+        "induced": 320,
+        "tax": 3800000,
+        "retail": 140,
+        "housing": 0.140,
+    },
+    "Small / Community-Scale Tech / R&D Campus": {
+        "capex": 12,
+        "const": 35,
+        "direct": 60,
+        "indirect": 15,
+        "induced": 45,
+        "tax": 350000,
+        "retail": 18,
+        "housing": 0.040,
+    },
+    "Medium / Regional-Scale Tech / R&D Campus": {
+        "capex": 80,
+        "const": 220,
+        "direct": 300,
+        "indirect": 80,
+        "induced": 240,
+        "tax": 1600000,
+        "retail": 90,
+        "housing": 0.110,
+    },
+    "Large / Enterprise Mega-Scale Tech / R&D Campus": {
+        "capex": 300,
+        "const": 850,
+        "direct": 950,
+        "indirect": 260,
+        "induced": 750,
+        "tax": 5500000,
+        "retail": 280,
+        "housing": 0.210,
+    },
+    "Small / Community EV Charging & Micro-Grid Hub": {
+        "capex": 5,
+        "const": 15,
+        "direct": 5,
+        "indirect": 5,
+        "induced": 5,
+        "tax": 40000,
+        "retail": 10,
+        "housing": 0.015,
+    },
+    "Medium / Regional Complete Streets & Pedestrianization": {
+        "capex": 45,
+        "const": 150,
+        "direct": 20,
+        "indirect": 15,
+        "induced": 50,
+        "tax": 800000,
+        "retail": 350,
+        "housing": 0.060,
+    },
+    "Medium / Regional Bus Rapid Transit (BRT) Corridor": {
+        "capex": 120,
+        "const": 400,
+        "direct": 150,
+        "indirect": 60,
+        "induced": 90,
+        "tax": 1500000,
+        "retail": 200,
+        "housing": 0.080,
+    },
+    "Large / Enterprise Smart Freight Corridor": {
+        "capex": 600,
+        "const": 1800,
+        "direct": 150,
+        "indirect": 800,
+        "induced": 200,
+        "tax": 5000000,
+        "retail": 100,
+        "housing": 0.050,
+    },
+    "Large / Enterprise High-Speed Rail & Transit Hub": {
+        "capex": 800,
+        "const": 2500,
+        "direct": 400,
+        "indirect": 200,
+        "induced": 300,
+        "tax": 8000000,
+        "retail": 500,
+        "housing": 0.250,
+    },
 }
 
 
@@ -204,7 +465,9 @@ def _is_osm_empty_response(exc: Exception, ox_module: Any) -> bool:
     return exc.__class__.__name__ == "InsufficientResponseError"
 
 
-def fetch_osm_regional(query_str: Optional[str], ox_module: Any) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_osm_regional(
+    query_str: Optional[str], ox_module: Any
+) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
     """Fetch regional OpenStreetMap amenities with explicit error vs empty handling."""
     source = "OpenStreetMap (Regional)"
     if not query_str:
@@ -333,9 +596,7 @@ def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[st
             crs="EPSG:4326",
         )
         if not gdf.empty:
-            gdf["geometry"] = gdf["geometry"].simplify(
-                tolerance=0.001, preserve_topology=True
-            )
+            gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
             is_partial = error_msg is not None
             return gdf, make_loader_status(
                 source,
@@ -476,9 +737,7 @@ def compute_spillover_halo(
         return result
 
     lookup = (
-        spatial_lookup
-        if spatial_lookup is not None
-        else build_spillover_spatial_lookup(gdf_mapped)
+        spatial_lookup if spatial_lookup is not None else build_spillover_spatial_lookup(gdf_mapped)
     )
     geoid_to_pos: Dict[str, int] = lookup["geoid_to_pos"]
     geoid_values: List[str] = lookup["geoid_values"]
@@ -667,15 +926,13 @@ def compute_tract_io_projection(
                     or "Freight" in anchor_name
                 ):
                     has_transit = True
-                elif (
-                    "Campus" in anchor_name
-                    or "Hospital" in anchor_name
-                    or "Hub" in anchor_name
-                ):
+                elif "Campus" in anchor_name or "Hospital" in anchor_name or "Hub" in anchor_name:
                     has_commercial = True
 
                 if "Hospital" in anchor_name:
-                    job_categories.update(["Clinical Healthcare", "Medical Admin", "Facilities Ops"])
+                    job_categories.update(
+                        ["Clinical Healthcare", "Medical Admin", "Facilities Ops"]
+                    )
                 elif "Grocery" in anchor_name:
                     job_categories.update(["Retail Sales", "Inventory Mgt", "Customer Service"])
                 elif "College" in anchor_name:
@@ -696,7 +953,9 @@ def compute_tract_io_projection(
                     or "Rail" in anchor_name
                     or "Complete Streets" in anchor_name
                 ):
-                    job_categories.update(["Transit Operations", "Fleet Maintenance", "Civil Engineering"])
+                    job_categories.update(
+                        ["Transit Operations", "Fleet Maintenance", "Civil Engineering"]
+                    )
 
                 d = IO_MATRIX[anchor_name]
                 tot_capex += d["capex"]
@@ -782,10 +1041,19 @@ def build_io_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
     """Build DataFrame for the interactive I-O job breakdown chart."""
     rows = [
         {"Category": "Direct (Local)", "Projected Jobs": round(projection["tot_direct"], 1)},
-        {"Category": "Indirect (Local)", "Projected Jobs": round(projection["primary_indirect"], 1)},
+        {
+            "Category": "Indirect (Local)",
+            "Projected Jobs": round(projection["primary_indirect"], 1),
+        },
         {"Category": "Induced (Local)", "Projected Jobs": round(projection["primary_induced"], 1)},
-        {"Category": "Retail/Service (Local)", "Projected Jobs": round(projection["primary_retail"], 1)},
-        {"Category": "Spillover Halo (Regional)", "Projected Jobs": round(projection["halo_total_jobs"], 1)},
+        {
+            "Category": "Retail/Service (Local)",
+            "Projected Jobs": round(projection["primary_retail"], 1),
+        },
+        {
+            "Category": "Spillover Halo (Regional)",
+            "Projected Jobs": round(projection["halo_total_jobs"], 1),
+        },
     ]
     return pd.DataFrame(rows).set_index("Category")
 
@@ -793,9 +1061,18 @@ def build_io_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
 def build_halo_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
     """Build DataFrame for the regional halo spillover job breakdown chart."""
     rows = [
-        {"Spillover Channel": "Halo Indirect", "Projected Jobs": round(projection["halo_indirect"], 1)},
-        {"Spillover Channel": "Halo Induced", "Projected Jobs": round(projection["halo_induced"], 1)},
-        {"Spillover Channel": "Halo Retail / Dining", "Projected Jobs": round(projection["halo_retail"], 1)},
+        {
+            "Spillover Channel": "Halo Indirect",
+            "Projected Jobs": round(projection["halo_indirect"], 1),
+        },
+        {
+            "Spillover Channel": "Halo Induced",
+            "Projected Jobs": round(projection["halo_induced"], 1),
+        },
+        {
+            "Spillover Channel": "Halo Retail / Dining",
+            "Projected Jobs": round(projection["halo_retail"], 1),
+        },
     ]
     return pd.DataFrame(rows).set_index("Spillover Channel")
 
@@ -805,16 +1082,13 @@ def build_phase_timeline_df(projection: Dict[str, Any]) -> pd.DataFrame:
     max_build = int(projection["max_build_years"])
     tot_const = int(projection["tot_const"])
     tot_direct = int(projection["tot_direct"])
-    secondary_stabilized = int(
-        round(
-            projection["primary_indirect"]
-            + projection["primary_induced"]
-            + projection["primary_retail"]
-            + projection["halo_total_jobs"]
-        )
+    secondary_stabilized = round(
+        projection["primary_indirect"]
+        + projection["primary_induced"]
+        + projection["primary_retail"]
+        + projection["halo_total_jobs"]
     )
 
-    ramp_start = max_build + 1
     ramp_end = max_build + 3
     horizon_end = max_build + 6
 
@@ -827,8 +1101,8 @@ def build_phase_timeline_df(projection: Dict[str, Any]) -> pd.DataFrame:
         elif yr <= ramp_end:
             step = yr - max_build  # 1, 2, 3
             construction = 0
-            direct = int(round(tot_direct * (step / 3.0)))
-            secondary = int(round(secondary_stabilized * (step / 4.0)))
+            direct = round(tot_direct * (step / 3.0))
+            secondary = round(secondary_stabilized * (step / 4.0))
         else:
             construction = 0
             direct = tot_direct
@@ -857,9 +1131,7 @@ def build_scenario_export_records(
 ) -> List[Dict[str, Any]]:
     """Build exportable scenario records for either the active tract or all simulated tracts."""
     if scope == "all":
-        target_geoids = sorted(
-            str(g) for g, mods in tract_modifications.items() if mods
-        )
+        target_geoids = sorted(str(g) for g, mods in tract_modifications.items() if mods)
         if not target_geoids:
             target_geoids = [str(selected_geoid)]
     else:
@@ -869,11 +1141,7 @@ def build_scenario_export_records(
     geoid_to_pos: Dict[str, int] = {}
     records: List[Dict[str, Any]] = []
     for geoid in target_geoids:
-        proj = (
-            precomputed_projections.get(geoid)
-            if precomputed_projections is not None
-            else None
-        )
+        proj = precomputed_projections.get(geoid) if precomputed_projections is not None else None
         if proj is None:
             if spatial_lookup is None:
                 spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
@@ -883,11 +1151,7 @@ def build_scenario_export_records(
                 continue
             row_data = gdf_mapped.iloc[row_pos]
             anchors = tract_modifications.get(geoid, [])
-            halo_info = (
-                precomputed_halos.get(geoid)
-                if precomputed_halos is not None
-                else None
-            )
+            halo_info = precomputed_halos.get(geoid) if precomputed_halos is not None else None
             if halo_info is None:
                 halo_info = compute_spillover_halo(
                     gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
@@ -1164,9 +1428,7 @@ BASE_METRIC_SLUGS: Dict[str, str] = {
 }
 _SLUG_TO_BASE_METRIC: Dict[str, str] = {v: k for k, v in BASE_METRIC_SLUGS.items()}
 
-FEATURE_INDEX_BY_NAME: Dict[str, int] = {
-    name: idx for idx, name in enumerate(FEATURE_OPTIONS)
-}
+FEATURE_INDEX_BY_NAME: Dict[str, int] = {name: idx for idx, name in enumerate(FEATURE_OPTIONS)}
 
 URL_STATE_PARAM_KEYS: Tuple[str, ...] = (
     "region",
@@ -1296,8 +1558,7 @@ def encode_scenario_url_state(
         params["anchors"] = ",".join(str(i) for i in normalized_mods[geoid_str])
     elif normalized_mods:
         compact_parts = [
-            f"{g}:{','.join(str(i) for i in idxs)}"
-            for g, idxs in normalized_mods.items()
+            f"{g}:{','.join(str(i) for i in idxs)}" for g, idxs in normalized_mods.items()
         ]
         compact_text = ";".join(compact_parts)
         compressed_val = _compress_mods_payload(compact_text)
@@ -1441,9 +1702,7 @@ def decode_scenario_url_state(
         warnings.extend(f"Ignored unrecognized anchor '{bad}'." for bad in invalid_anchors)
         if valid_anchors:
             if valid_geoid_set is not None and selected_geoid not in valid_geoid_set:
-                warnings.append(
-                    f"Ignored anchors for unknown tract GEOID '{selected_geoid}'."
-                )
+                warnings.append(f"Ignored anchors for unknown tract GEOID '{selected_geoid}'.")
             else:
                 tract_modifications[selected_geoid] = valid_anchors
 
@@ -1484,8 +1743,7 @@ def validate_hydrated_geoids(
             continue
         cleaned_anchors, bad_anchors = _decode_anchor_tokens(anchors or [])
         warnings.extend(
-            f"Ignored unrecognized anchor '{bad}' for tract '{g_str}'."
-            for bad in bad_anchors
+            f"Ignored unrecognized anchor '{bad}' for tract '{g_str}'." for bad in bad_anchors
         )
         if cleaned_anchors:
             validated_mods[g_str] = cleaned_anchors
@@ -1538,8 +1796,10 @@ def export_scenario_html_brief(
     All dynamic tract names, region labels, anchor names, and provenance metadata
     are escaped with ``html.escape(..., quote=True)``.
     """
+
     def esc(value: Any) -> str:
         return html.escape(str(value), quote=True)
+
     names_lookup = {str(k): str(v) for k, v in (tract_display_names or {}).items()}
     prov = data_provenance or {}
 
@@ -1611,9 +1871,7 @@ def export_scenario_html_brief(
             f"({tract_count} Tract{'s' if tract_count != 1 else ''}, {region_safe})"
         )
         footer_badge_safe = f"{tract_count} Simulated Tract{'s' if tract_count != 1 else ''}"
-        zone_summary = (
-            f"{len(unique_spillover_geoids):,} unique intersecting neighbor tracts"
-        )
+        zone_summary = f"{len(unique_spillover_geoids):,} unique intersecting neighbor tracts"
 
     # Executive Summary Prose
     if total_anchors == 0:
@@ -1717,7 +1975,7 @@ def export_scenario_html_brief(
             t_label = names_lookup.get(g) or f"Census Tract {g}"
             tract_rows.append(
                 "<tr>"
-                f"<td><strong>{esc(t_label)}</strong><div class=\"sub-meta\">{esc(g)}</div></td>"
+                f'<td><strong>{esc(t_label)}</strong><div class="sub-meta">{esc(g)}</div></td>'
                 f'<td class="num">{int(rec.get("anchor_count", 0))}</td>'
                 f'<td class="num">{_format_capex_millions(float(rec.get("capex_millions", 0.0)))}</td>'
                 f'<td class="num">{int(rec.get("construction_jobs", 0)):,}</td>'
@@ -2241,7 +2499,7 @@ def export_scenario_html_brief(
               </tr>
             </thead>
             <tbody>
-              {''.join(timeline_rows_html)}
+              {"".join(timeline_rows_html)}
             </tbody>
           </table>
         </div>
