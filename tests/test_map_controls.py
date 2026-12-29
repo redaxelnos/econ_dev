@@ -36,9 +36,13 @@ def test_overlay_layer_names_are_concise():
             func = node.func
             func_name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
             if func_name in {"GeoJson", "FeatureGroup", "HeatMap"}:
-                for kw in node.keywords:
-                    if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                        layer_names.append(kw.value.value)
+                layer_names.extend(
+                    kw.value.value
+                    for kw in node.keywords
+                    if kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, str)
+                )
 
     assert len(layer_names) == 7
     for name in layer_names:

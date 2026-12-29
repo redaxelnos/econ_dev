@@ -513,7 +513,7 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
                 "end_year": lodes_end,
                 "source_agency": "U.S. Census Bureau (LEHD)",
                 "upstream_endpoint": lodes_endpoint,
-                "record_count": int(len(df_jobs)),
+                "record_count": len(df_jobs),
                 "refreshed_at_utc": refreshed_at_utc,
                 "file": tracts_filename,
             },
@@ -522,7 +522,7 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
                 "vintage": str(tiger_year),
                 "source_agency": "U.S. Census Bureau (Geography Division)",
                 "upstream_endpoint": tiger_endpoint,
-                "record_count": int(len(gdf_tracts)),
+                "record_count": len(gdf_tracts),
                 "refreshed_at_utc": refreshed_at_utc,
                 "file": tracts_filename,
             },
@@ -532,7 +532,7 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
                 "year": acs_year,
                 "source_agency": "U.S. Census Bureau (American Community Survey)",
                 "upstream_endpoint": acs_endpoint,
-                "record_count": int(len(df_acs)),
+                "record_count": len(df_acs),
                 "valid_value_count": acs_valid_count,
                 "suppressed_count": acs_suppressed_count,
                 "refreshed_at_utc": refreshed_at_utc,
@@ -543,7 +543,7 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
                 "vintage": qct_vintage,
                 "source_agency": "U.S. Department of Housing and Urban Development (HUD)",
                 "upstream_endpoint": qct_endpoint,
-                "record_count": int(len(gdf_qct)),
+                "record_count": len(gdf_qct),
                 "refreshed_at_utc": refreshed_at_utc,
                 "file": qct_filename,
             },
@@ -552,7 +552,7 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
                 "vintage": oz_vintage,
                 "source_agency": "U.S. Department of Housing and Urban Development (HUD) / U.S. Treasury",
                 "upstream_endpoint": oz_endpoint,
-                "record_count": int(len(gdf_oz)),
+                "record_count": len(gdf_oz),
                 "refreshed_at_utc": refreshed_at_utc,
                 "file": oz_filename,
             },
@@ -615,7 +615,14 @@ def main(argv: list[str] | None = None) -> int:
     api_key = os.environ.get("CENSUS_API_KEY") or None
     try:
         build_and_write_snapshots(args.output_dir, api_key=api_key)
-    except Exception as exc:
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError,
+        requests.RequestException,
+    ) as exc:
         safe_details = redact_secrets(str(exc), api_key=api_key)
         print(
             f"ERROR: Data refresh failed; existing snapshots were preserved. Details: {safe_details}",

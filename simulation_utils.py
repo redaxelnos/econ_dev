@@ -1078,16 +1078,13 @@ def build_phase_timeline_df(projection: dict[str, Any]) -> pd.DataFrame:
     max_build = int(projection["max_build_years"])
     tot_const = int(projection["tot_const"])
     tot_direct = int(projection["tot_direct"])
-    secondary_stabilized = int(
-        round(
-            projection["primary_indirect"]
-            + projection["primary_induced"]
-            + projection["primary_retail"]
-            + projection["halo_total_jobs"]
-        )
+    secondary_stabilized = round(
+        projection["primary_indirect"]
+        + projection["primary_induced"]
+        + projection["primary_retail"]
+        + projection["halo_total_jobs"]
     )
 
-    ramp_start = max_build + 1
     ramp_end = max_build + 3
     horizon_end = max_build + 6
 
@@ -1100,8 +1097,8 @@ def build_phase_timeline_df(projection: dict[str, Any]) -> pd.DataFrame:
         elif yr <= ramp_end:
             step = yr - max_build  # 1, 2, 3
             construction = 0
-            direct = int(round(tot_direct * (step / 3.0)))
-            secondary = int(round(secondary_stabilized * (step / 4.0)))
+            direct = round(tot_direct * (step / 3.0))
+            secondary = round(secondary_stabilized * (step / 4.0))
         else:
             construction = 0
             direct = tot_direct
