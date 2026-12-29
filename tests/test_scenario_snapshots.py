@@ -570,3 +570,54 @@ class TestCsvFormulaInjectionProtection:
         assert "T" in snapshots["Only Control Chars"]["created_at"]
         assert "\t" not in snapshots["Only Control Chars"]["created_at"]
         assert "\r" not in snapshots["Only Control Chars"]["created_at"]
+
+
+class TestPortfolioOverridesAndSensitivity:
+    def test_compute_scenario_portfolio_applies_tract_input_overrides(self):
+        gdf = _make_sample_gdf()
+        mods = {
+            "42003010301": ["Medium / Regional-Scale Hospital / Medical Center"],
+        }
+        overrides = {
+            "42003010301": {
+                "capex": 42.0,
+                "direct": 140,
+                "local_capture": 0.55,
+            }
+        }
+        portfolio = compute_scenario_portfolio(gdf, mods, tract_input_overrides=overrides)
+        assert portfolio["capex_millions"] == pytest.approx(42.0)
+        assert portfolio["direct_jobs"] == 140
+        assert portfolio["overrides_applied"]["42003010301"]["capex"] == pytest.approx(42.0)
+        assert portfolio["sensitivity_band"]["local_jobs_created"]["low"] == pytest.approx(
+            round(portfolio["local_jobs_created"] * 0.8, 2)
+        )
+        assert portfolio["sensitivity_band"]["local_jobs_created"]["high"] == pytest.approx(
+            round(portfolio["local_jobs_created"] * 1.2, 2)
+        )
+        breakdown = portfolio["tract_breakdowns"][0]
+        assert breakdown["overrides_active"] is True
+        assert breakdown["local_capture_share"] == pytest.approx(0.55)
+        assert breakdown["halo_capture_share"] == pytest.approx(0.45)
+
+    def test_snapshot_json_roundtrip_preserves_tract_input_overrides(self):
+        gdf = _make_sample_gdf()
+        snapshots = {}
+        ok, _ = save_scenario_snapshot(
+            snapshots,
+            "Calibrated Hospital",
+            {"42003010301": ["Medium / Regional-Scale Hospital / Medical Center"]},
+            tract_input_overrides={"42003010301": {"capex": 42.0, "direct": 140, "local_capture": 0.55}},
+        )
+        assert ok is True
+
+        exported = export_scenarios_json(gdf, snapshots)
+        parsed = json.loads(exported)
+        assert parsed["scenarios"][0]["portfolio_totals"]["capex_millions"] == pytest.approx(42.0)
+        assert parsed["scenarios"][0]["tract_input_overrides"]["42003010301"]["direct"] == 140.0
+
+        restored, imported_names, warnings = import_scenarios_json(exported, {})
+        assert imported_names == ["Calibrated Hospital"]
+        assert warnings == []
+        assert restored["Calibrated Hospital"]["tract_input_overrides"]["42003010301"]["capex"] == pytest.approx(42.0)
+

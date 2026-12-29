@@ -19,11 +19,14 @@ from simulation_utils import (
     build_io_breakdown_df,
     build_phase_timeline_df,
     build_scenario_export_records,
+    build_sensitivity_summary_df,
     build_spillover_spatial_lookup,
     build_tract_labels,
     clamp_value,
     compute_multi_tract_spillover,
     compute_percentile_bounds,
+    compute_preset_baseline_totals,
+    compute_sensitivity_band,
     compute_spillover_halo,
     compute_tract_io_projection,
     export_scenario_csv,
@@ -39,6 +42,7 @@ from simulation_utils import (
     resolve_region_geoid,
     sanitize_csv_cell,
     sanitize_dataframe_for_csv,
+    sanitize_tract_overrides,
 )
 
 
@@ -763,3 +767,234 @@ class TestCsvFormulaSanitization:
         assert row["multiline"] == "ok\n'=1+1"
         assert row["delta_capex_millions"] == "-12.5"
         assert row["delta_jobs"] == "-7"
+
+
+class TestInlineOverridesAndSensitivityBands:
+    def test_default_parity_when_overrides_omitted_or_empty(self):
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010300"].iloc[0]
+        anchors = [
+            "Medium / Regional-Scale Hospital / Medical Center",
+            "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+        ]
+        halo = compute_spillover_halo(gdf, "42003010300", anchors)
+
+        default_proj = compute_tract_io_projection("42003010300", row, anchors, halo)
+        empty_proj = compute_tract_io_projection("42003010300", row, anchors, halo, overrides={})
+        none_proj = compute_tract_io_projection("42003010300", row, anchors, halo, overrides=None)
+
+        assert default_proj == empty_proj == none_proj
+        assert default_proj["local_capture"] == pytest.approx(0.40)
+        assert default_proj["halo_capture"] == pytest.approx(0.60)
+        assert default_proj["halo_tax_ratio"] == pytest.approx(0.35)
+        assert default_proj["multiplier_scale"] == pytest.approx(1.0)
+        assert default_proj["overrides_applied"] == {}
+
+    def test_custom_capex_and_direct_jobs_scale_proportionally(self):
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010300"].iloc[0]
+        anchors = ["Medium / Regional-Scale Hospital / Medical Center"]
+        # Preset: capex=150, const=400, direct=300, indirect=120, induced=150, tax=3500000, retail=75, housing=0.080
+        proj = compute_tract_io_projection(
+            "42003010300",
+            row,
+            anchors,
+            overrides={"capex": 42.0, "direct": 140},
+        )
+        assert proj["tot_capex"] == pytest.approx(42.0)
+        assert proj["tot_const"] == round(400 * (42.0 / 150.0))
+        assert proj["tot_direct"] == 140
+        assert proj["tot_indirect"] == int(120 * (140 / 300))
+        assert proj["tot_induced"] == int(150 * (140 / 300))
+        assert proj["tot_retail"] == int(75 * (140 / 300))
+        assert proj["tot_tax"] == int(3500000 * (140 / 300))
+        assert proj["tot_housing_pct"] == pytest.approx(0.080 * (140 / 300))
+        assert proj["overrides_applied"]["capex"] == pytest.approx(42.0)
+        assert proj["overrides_applied"]["direct"] == pytest.approx(140.0)
+
+    def test_local_capture_share_shifts_secondary_jobs_preserving_combined_sum(self):
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010300"].iloc[0]
+        anchors = ["Medium / Regional-Scale Hospital / Medical Center"]
+
+        base_proj = compute_tract_io_projection("42003010300", row, anchors)
+        shifted_proj = compute_tract_io_projection(
+            "42003010300",
+            row,
+            anchors,
+            overrides={"local_capture": 0.55},
+        )
+
+        assert shifted_proj["local_capture"] == pytest.approx(0.55)
+        assert shifted_proj["halo_capture"] == pytest.approx(0.45)
+
+        base_secondary_sum = (
+            base_proj["primary_indirect"]
+            + base_proj["primary_induced"]
+            + base_proj["primary_retail"]
+            + base_proj["halo_total_jobs"]
+        )
+        shifted_secondary_sum = (
+            shifted_proj["primary_indirect"]
+            + shifted_proj["primary_induced"]
+            + shifted_proj["primary_retail"]
+            + shifted_proj["halo_total_jobs"]
+        )
+        assert shifted_secondary_sum == pytest.approx(base_secondary_sum)
+        assert shifted_proj["primary_jobs_created"] > base_proj["primary_jobs_created"]
+        assert shifted_proj["halo_total_jobs"] < base_proj["halo_total_jobs"]
+
+    def test_multiplier_scale_and_halo_tax_ratio_overrides(self):
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010300"].iloc[0]
+        anchors = ["Medium / Regional-Scale Hospital / Medical Center"]
+
+        proj = compute_tract_io_projection(
+            "42003010300",
+            row,
+            anchors,
+            overrides={"multiplier_scale": 1.5, "halo_tax_ratio": 0.50},
+        )
+        assert proj["tot_direct"] == 300
+        assert proj["tot_indirect"] == int(120 * 1.5)
+        assert proj["tot_induced"] == int(150 * 1.5)
+        assert proj["tot_retail"] == int(75 * 1.5)
+        assert proj["tot_tax"] == int(3500000 * 1.5)
+        assert proj["halo_tax"] == pytest.approx(proj["tot_tax"] * 0.50)
+        assert proj["halo_housing_pct"] == pytest.approx(proj["tot_housing_pct"] * 0.50)
+
+    def test_edge_case_clamping_and_zero_baseline_division_guard(self):
+        clamped = sanitize_tract_overrides(
+            {
+                "capex": -50,
+                "direct": -120,
+                "multiplier_scale": 9.9,
+                "local_capture": 0.01,
+                "halo_tax_ratio": 2.5,
+            }
+        )
+        assert clamped["capex"] == 0.0
+        assert clamped["direct"] == 0.0
+        assert clamped["multiplier_scale"] == 2.0
+        assert clamped["local_capture"] == 0.10
+        assert clamped["halo_tax_ratio"] == 1.0
+
+        clamped_low = sanitize_tract_overrides(
+            {
+                "multiplier_scale": 0.1,
+                "local_capture": 0.99,
+                "halo_tax_ratio": -0.2,
+                "capex": float("nan"),
+                "direct": "not-a-number",
+            }
+        )
+        assert clamped_low["multiplier_scale"] == 0.5
+        assert clamped_low["local_capture"] == 0.90
+        assert clamped_low["halo_tax_ratio"] == 0.0
+        assert "capex" not in clamped_low
+        assert "direct" not in clamped_low
+
+        # Zero-baseline (empty anchors) must not raise ZeroDivisionError
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010300"].iloc[0]
+        zero_proj = compute_tract_io_projection(
+            "42003010300",
+            row,
+            [],
+            overrides={"capex": 42.0, "direct": 140, "multiplier_scale": 1.25},
+        )
+        assert zero_proj["tot_capex"] == pytest.approx(42.0)
+        assert zero_proj["tot_const"] == 0
+        assert zero_proj["tot_direct"] == 140
+        assert zero_proj["tot_indirect"] == 0
+        assert zero_proj["tot_tax"] == 0
+
+    def test_sensitivity_band_and_summary_df(self):
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010300"].iloc[0]
+        anchors = ["Medium / Regional-Scale Hospital / Medical Center"]
+        proj = compute_tract_io_projection(
+            "42003010300",
+            row,
+            anchors,
+            overrides={"capex": 42.0, "direct": 140, "local_capture": 0.55},
+        )
+        band = compute_sensitivity_band(proj)
+        assert band == proj["sensitivity_band"]
+        assert band["local_jobs_created"]["low"] == pytest.approx(
+            round(proj["primary_jobs_created"] * 0.8, 2)
+        )
+        assert band["local_jobs_created"]["base"] == pytest.approx(
+            round(proj["primary_jobs_created"], 2)
+        )
+        assert band["local_jobs_created"]["high"] == pytest.approx(
+            round(proj["primary_jobs_created"] * 1.2, 2)
+        )
+        assert band["halo_jobs"]["low"] == pytest.approx(round(proj["halo_total_jobs"] * 0.8, 2))
+        assert band["halo_jobs"]["high"] == pytest.approx(round(proj["halo_total_jobs"] * 1.2, 2))
+
+        local_df = build_sensitivity_summary_df(proj, focus="local")
+        assert list(local_df.columns) == ["Metric", "Low (0.8x)", "Base (1.0x)", "High (1.2x)"]
+        assert "Local Jobs Created" in list(local_df["Metric"])
+        assert "Halo Jobs" in list(local_df["Metric"])
+
+        halo_df = build_sensitivity_summary_df(proj, focus="halo")
+        assert halo_df["Metric"].iloc[0] == "Halo Jobs"
+        assert compute_preset_baseline_totals(anchors)["capex"] == 150.0
+
+    def test_exports_and_memoization_include_overrides_and_sensitivity(self):
+        gdf = _make_sample_gdf()
+        mods = {"42003010300": ["Medium / Regional-Scale Hospital / Medical Center"]}
+        overrides = {
+            "42003010300": {
+                "capex": 42.0,
+                "direct": 140,
+                "local_capture": 0.55,
+                "multiplier_scale": 1.1,
+            }
+        }
+        session_state = {}
+        records, csv_text, json_text = get_memoized_scenario_exports(
+            session_state=session_state,
+            gdf_mapped=gdf,
+            tract_modifications=mods,
+            selected_geoid="42003010300",
+            selected_region="Pittsburgh",
+            scope="active",
+            tract_input_overrides=overrides,
+        )
+        assert len(records) == 1
+        rec = records[0]
+        assert rec["overrides_active"] is True
+        assert rec["override_capex_millions"] == pytest.approx(42.0)
+        assert rec["override_direct_jobs"] == pytest.approx(140.0)
+        assert rec["local_capture_share"] == pytest.approx(0.55)
+        assert rec["halo_capture_share"] == pytest.approx(0.45)
+        assert rec["multiplier_scale"] == pytest.approx(1.1)
+        assert rec["sensitivity_local_jobs_low"] < rec["sensitivity_local_jobs_base"]
+        assert rec["sensitivity_local_jobs_high"] > rec["sensitivity_local_jobs_base"]
+
+        csv_rows = list(csv.DictReader(io.StringIO(csv_text)))
+        assert len(csv_rows) == 1
+        assert float(csv_rows[0]["override_capex_millions"]) == pytest.approx(42.0)
+        assert float(csv_rows[0]["local_capture_share"]) == pytest.approx(0.55)
+        assert "sensitivity_total_tax_high" in csv_rows[0]
+
+        parsed = json.loads(json_text)
+        assert parsed["summary"]["overrides_active_tract_count"] == 1
+        assert parsed["summary"]["sensitivity_band"]["local_jobs_created"]["high"] > 0
+
+        # Changing overrides must invalidate the memoization cache
+        updated_overrides = {"42003010300": {"capex": 60.0, "direct": 200}}
+        records2, _, _ = get_memoized_scenario_exports(
+            session_state=session_state,
+            gdf_mapped=gdf,
+            tract_modifications=mods,
+            selected_geoid="42003010300",
+            selected_region="Pittsburgh",
+            scope="active",
+            tract_input_overrides=updated_overrides,
+        )
+        assert records2[0]["capex_millions"] == pytest.approx(60.0)
+        assert records2[0]["direct_jobs"] == 200
+

@@ -47,20 +47,26 @@ from scenario_snapshots import (
     save_scenario_snapshot,
 )
 from simulation_utils import (
+    DEFAULT_LOCAL_CAPTURE,
+    DEFAULT_MULTIPLIER_SCALE,
     FEATURE_OPTIONS,
     IO_MATRIX,
     OSM_TAGS,
     build_halo_breakdown_df,
     build_io_breakdown_df,
     build_phase_timeline_df,
+    build_sensitivity_summary_df,
     clamp_value,
     compute_multi_tract_spillover,
     compute_percentile_bounds,
+    compute_preset_baseline_totals,
+    compute_sensitivity_band,
     compute_spillover_halo,
     compute_tract_io_projection,
     filter_counterfactual_tracts,
     get_memoized_scenario_exports,
     resolve_region_geoid,
+    sanitize_tract_overrides,
 )
 
 logger = logging.getLogger(__name__)
@@ -218,163 +224,6 @@ REGIONS = {
 
 def _utc_now_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-
-    for anchor_name in selected_anchors:
-        if ("Mega-Scale" in anchor_name or "High-Speed Rail" in anchor_name) and base_j < 1500:
-            dream_flags.append(anchor_name)
-        elif ("Regional" in anchor_name or "BRT" in anchor_name) and base_j < 500:
-            stretch_flags.append(anchor_name)
-        else:
-            plausible_flags.append(anchor_name)
-
-        if (
-            "Mega-Scale Hospital" in anchor_name
-            or "High-Speed Rail" in anchor_name
-            or "Mega-Scale College" in anchor_name
-            or "Mega-Scale Advanced Manufacturing" in anchor_name
-            or "Mega-Scale Tech" in anchor_name
-        ):
-            max_build_years = max(max_build_years, 5)
-        elif (
-            "Regional-Scale Hospital" in anchor_name
-            or "Smart Freight Corridor" in anchor_name
-            or "BRT" in anchor_name
-            or "Large / Enterprise" in anchor_name
-        ):
-            max_build_years = max(max_build_years, 3)
-        elif (
-            "Medium / Regional" in anchor_name
-            or "Small / Community-Scale Hospital" in anchor_name
-            or "University" in anchor_name
-            or "Manufacturing" in anchor_name
-        ):
-            max_build_years = max(max_build_years, 2)
-
-        if anchor_name in io_matrix:
-            if (
-                "Transit" in anchor_name
-                or "BRT" in anchor_name
-                or "Complete Streets" in anchor_name
-                or "Freight" in anchor_name
-            ):
-                has_transit = True
-            elif "Campus" in anchor_name or "Hospital" in anchor_name or "Hub" in anchor_name:
-                has_commercial = True
-
-            if "Hospital" in anchor_name:
-                job_categories.update(["Clinical Healthcare", "Medical Admin", "Facilities Ops"])
-            elif "Grocery" in anchor_name:
-                job_categories.update(["Retail Sales", "Inventory Mgt", "Customer Service"])
-            elif "College" in anchor_name:
-                job_categories.update(["Higher Education", "Research", "Campus Admin"])
-            elif "Fulfillment" in anchor_name:
-                job_categories.update(["Logistics", "Warehousing", "Supply Chain Ops"])
-            elif "Bank" in anchor_name:
-                job_categories.update(["Financial Services", "Wealth Mgt", "Retail Banking"])
-            elif "Childcare" in anchor_name:
-                job_categories.update(["Early Education", "Caregiving"])
-            elif "Manufacturing" in anchor_name:
-                job_categories.update(["Precision Manufacturing", "Engineering", "Assembly"])
-            elif "Tech" in anchor_name:
-                job_categories.update(["Software Engineering", "R&D", "Data Science"])
-            elif (
-                "Transit" in anchor_name
-                or "BRT" in anchor_name
-                or "Rail" in anchor_name
-                or "Complete Streets" in anchor_name
-            ):
-                job_categories.update(["Transit Operations", "Fleet Maintenance", "Civil Engineering"])
-
-            d = io_matrix[anchor_name]
-            base_capex += float(d["capex"])
-            base_const += float(d["const"])
-            base_direct += float(d["direct"])
-            base_indirect += float(d["indirect"])
-            base_induced += float(d["induced"])
-            base_tax += float(d["tax"])
-            base_retail += float(d["retail"])
-            base_housing_pct += float(d["housing"])
-
-    override_dict = overrides if isinstance(overrides, dict) else {}
-    multiplier_scale = float(override_dict.get("multiplier_scale", 1.0))
-
-    if override_dict.get("capex") is not None:
-        tot_capex = float(override_dict["capex"])
-    else:
-        tot_capex = float(base_capex)
-
-    capex_ratio = (tot_capex / base_capex) if base_capex > 0 else 0.0
-    tot_const = int(round(base_const * capex_ratio))
-
-    if override_dict.get("direct") is not None:
-        tot_direct_pre = float(override_dict["direct"])
-    else:
-        tot_direct_pre = float(base_direct)
-
-    direct_ratio = (tot_direct_pre / base_direct) if base_direct > 0 else 0.0
-    secondary_scale = direct_ratio * multiplier_scale
-
-    tot_indirect_pre = base_indirect * secondary_scale
-    tot_induced_pre = base_induced * secondary_scale
-    tot_retail_pre = base_retail * secondary_scale
-    tot_tax_pre = base_tax * secondary_scale
-    tot_housing_pre = base_housing_pct * secondary_scale
-
-    synergy_active = has_commercial and has_transit
-    synergy_multiplier = 1.25 if synergy_active else 1.0
-
-    tot_direct = int(tot_direct_pre * synergy_multiplier)
-    tot_indirect = int(tot_indirect_pre * synergy_multiplier)
-    tot_induced = int(tot_induced_pre * synergy_multiplier)
-    tot_retail = int(tot_retail_pre * synergy_multiplier)
-    tot_tax = int(tot_tax_pre * synergy_multiplier)
-    tot_housing_pct = tot_housing_pre * synergy_multiplier
-
-    local_capture, halo_capture = 0.40, 0.60
-    primary_indirect = tot_indirect * local_capture
-    primary_induced = tot_induced * local_capture
-    primary_retail = tot_retail * local_capture
-    primary_jobs_created = tot_direct + primary_indirect + primary_induced + primary_retail
-    primary_proj_jobs = base_j + primary_jobs_created
-    primary_proj_val = np.nan if base_val_is_na else base_val * (1 + tot_housing_pct)
-
-    halo_indirect = tot_indirect * halo_capture
-    halo_induced = tot_induced * halo_capture
-    halo_retail = tot_retail * halo_capture
-    halo_total_jobs = halo_indirect + halo_induced + halo_retail
-    halo_tax = tot_tax * 0.35
-
-    return {
-        "plausible_flags": plausible_flags,
-        "stretch_flags": stretch_flags,
-        "dream_flags": dream_flags,
-        "synergy_active": synergy_active,
-        "synergy_multiplier": synergy_multiplier,
-        "multiplier_scale": multiplier_scale,
-        "max_build_years": max_build_years,
-        "job_categories": sorted(job_categories),
-        "tot_capex": round(tot_capex, 2),
-        "tot_const": int(tot_const),
-        "tot_direct": int(tot_direct),
-        "tot_indirect": int(tot_indirect),
-        "tot_induced": int(tot_induced),
-        "tot_retail": int(tot_retail),
-        "tot_tax": int(tot_tax),
-        "tot_housing_pct": tot_housing_pct,
-        "primary_indirect": primary_indirect,
-        "primary_induced": primary_induced,
-        "primary_retail": primary_retail,
-        "primary_jobs_created": primary_jobs_created,
-        "primary_proj_jobs": primary_proj_jobs,
-        "primary_proj_val": primary_proj_val,
-        "halo_indirect": halo_indirect,
-        "halo_induced": halo_induced,
-        "halo_retail": halo_retail,
-        "halo_total_jobs": halo_total_jobs,
-        "halo_tax": halo_tax,
-        "halo_housing_pct": tot_housing_pct * 0.35,
-    }
 
 
 def get_config_value(key: str, default: str = "") -> str:
@@ -8256,8 +8105,6 @@ def _render_app() -> None:
             except Exception:
                 manifest = None
 
-    if "tract_input_overrides" not in st.session_state:
-        st.session_state.tract_input_overrides = {}
     if "map_center" not in st.session_state:
         st.session_state.map_center = None
     if "map_zoom" not in st.session_state:
@@ -9943,10 +9790,6 @@ def main() -> None:
 
     data_config = build_data_config()
 
-    selected_region = st.sidebar.selectbox("Select Target Analysis Region", list(REGIONS.keys()))
-    region_coords = REGIONS[selected_region]["coords"]
-    region_zoom = REGIONS[selected_region]["zoom"]
-    region_query = REGIONS[selected_region]["query"]
     selected_region = st.sidebar.selectbox(
         "Select Target Analysis Region",
         list(REGIONS.keys()),
@@ -9962,6 +9805,10 @@ def main() -> None:
         st.session_state.selected_geoid = "42003020100"
     if "tract_modifications" not in st.session_state:
         st.session_state.tract_modifications = {}
+    if "tract_input_overrides" not in st.session_state:
+        st.session_state.tract_input_overrides = {}
+    if "show_sensitivity_band" not in st.session_state:
+        st.session_state.show_sensitivity_band = False
     if "last_region" not in st.session_state:
         st.session_state.last_region = selected_region
     if "sim_status_message" not in st.session_state:
@@ -10865,7 +10712,10 @@ def main() -> None:
             with bar_col3:
                 if st.button("🧹 Clear All", key="sim_bar_clear_all", width="stretch"):
                     st.session_state.tract_modifications = {}
+                    st.session_state.tract_input_overrides = {}
                     st.session_state.pop(f"sim_anchors_{primary_geoid}", None)
+                    for suffix in ("capex", "direct", "mult", "local_cap"):
+                        st.session_state.pop(f"cal_{suffix}_{primary_geoid}", None)
                     st.session_state.sim_status_message = "Cleared all simulated interventions across all tracts."
                     st.rerun()
 
@@ -10942,10 +10792,26 @@ def main() -> None:
 
         with col_controls:
             current_mods = list(st.session_state.tract_modifications.get(primary_geoid, []))
+            active_overrides = dict(st.session_state.tract_input_overrides.get(primary_geoid, {}))
             feature_options = list(FEATURE_OPTIONS)
             multiselect_key = f"sim_anchors_{primary_geoid}"
             if multiselect_key not in st.session_state:
                 st.session_state[multiselect_key] = current_mods
+
+            capex_widget_key = f"cal_capex_{primary_geoid}"
+            direct_widget_key = f"cal_direct_{primary_geoid}"
+            mult_widget_key = f"cal_mult_{primary_geoid}"
+            capture_widget_key = f"cal_local_cap_{primary_geoid}"
+            sens_toggle_key = f"cal_sens_toggle_{primary_geoid}"
+
+            def _clear_tract_calibration_widgets() -> None:
+                for widget_key in (
+                    capex_widget_key,
+                    direct_widget_key,
+                    mult_widget_key,
+                    capture_widget_key,
+                ):
+                    st.session_state.pop(widget_key, None)
 
             st.markdown("**⚡ Quick-Apply Recommended Anchor:**")
             qa_col1, qa_col2 = st.columns(2)
@@ -10957,6 +10823,18 @@ def main() -> None:
             ):
                 updated = apply_anchor_to_tract(st.session_state.tract_modifications, primary_geoid, likely_anchor)
                 st.session_state[multiselect_key] = updated
+                if primary_geoid in st.session_state.tract_input_overrides:
+                    preserved = {
+                        k: v
+                        for k, v in st.session_state.tract_input_overrides[primary_geoid].items()
+                        if k not in ("capex", "direct")
+                    }
+                    if preserved:
+                        st.session_state.tract_input_overrides[primary_geoid] = preserved
+                    else:
+                        st.session_state.tract_input_overrides.pop(primary_geoid, None)
+                st.session_state.pop(capex_widget_key, None)
+                st.session_state.pop(direct_widget_key, None)
                 st.session_state.sim_status_message = (
                     f"Simulation loaded for tract {primary_geoid} with {len(updated)} deployed anchor(s)."
                 )
@@ -10970,60 +10848,156 @@ def main() -> None:
             ):
                 updated = apply_anchor_to_tract(st.session_state.tract_modifications, primary_geoid, dream_anchor)
                 st.session_state[multiselect_key] = updated
+                if primary_geoid in st.session_state.tract_input_overrides:
+                    preserved = {
+                        k: v
+                        for k, v in st.session_state.tract_input_overrides[primary_geoid].items()
+                        if k not in ("capex", "direct")
+                    }
+                    if preserved:
+                        st.session_state.tract_input_overrides[primary_geoid] = preserved
+                    else:
+                        st.session_state.tract_input_overrides.pop(primary_geoid, None)
+                st.session_state.pop(capex_widget_key, None)
+                st.session_state.pop(direct_widget_key, None)
                 st.session_state.sim_status_message = (
                     f"Simulation loaded for tract {primary_geoid} with {len(updated)} deployed anchor(s)."
                 )
                 st.rerun()
+
+            preset_totals = compute_preset_baseline_totals(current_mods)
+            init_capex = float(active_overrides.get("capex", preset_totals["capex"]))
+            init_direct = round(float(active_overrides.get("direct", preset_totals["direct"])))
+            init_mult = float(active_overrides.get("multiplier_scale", DEFAULT_MULTIPLIER_SCALE))
+            init_local_cap_pct = round(
+                float(active_overrides.get("local_capture", DEFAULT_LOCAL_CAPTURE)) * 100
+            )
 
             with st.form(key=f"sim_form_{primary_geoid}"):
                 selected_adds = st.multiselect(
                     "Select Anchors to Deploy:",
                     options=feature_options,
                     key=multiselect_key,
-                )
-                c1, c2 = st.columns([1, 1])
-                run_sim = c1.form_submit_button("🚀 Load Simulation", width="stretch")
-                clear_sim = c2.form_submit_button("🗑️ Clear Tract", width="stretch")
-
-            if run_sim:
-                if selected_adds:
-                    st.session_state.tract_modifications[primary_geoid] = list(selected_adds)
-                else:
-                    st.session_state.tract_modifications.pop(primary_geoid, None)
-                st.session_state.sim_status_message = (
-                    f"Simulation loaded for tract {primary_geoid} with {len(selected_adds)} deployed anchor(s)."
-                )
-                st.rerun()
-            if clear_sim:
-                st.session_state.tract_modifications.pop(primary_geoid, None)
-                st.session_state[multiselect_key] = []
-                st.session_state.sim_status_message = f"Simulation cleared for tract {primary_geoid}."
-                render_semantic_list(["*No major commercial anchors detected via OpenStreetMap in this census tract.*"])
-            st.success(f"**Suggested Next Anchor (Based on Local Amenity Gaps):** {likely_anchor}")
-            st.info(f"**Long-Term Catalyst Scenario:** {dream_anchor}")
-
-        with col_controls:
-            current_mods = st.session_state.tract_modifications.get(primary_geoid, [])
-            with st.form(key=f"sim_form_{primary_geoid}"):
-                selected_adds = st.multiselect(
-                    "Select Anchors to Deploy:",
-                    options=FEATURE_OPTIONS,
-                    default=current_mods,
                     help="Pick one or more civic, commercial, or transit investments to simulate in this tract.",
                 )
+
+                with st.expander(
+                    "Calibrate Project Inputs & Sensitivity",
+                    expanded=bool(active_overrides) or bool(st.session_state.show_sensitivity_band),
+                ):
+                    cal_col1, cal_col2 = st.columns(2)
+                    capex_input = cal_col1.number_input(
+                        "Capital Investment ($M)",
+                        min_value=0.0,
+                        value=init_capex,
+                        step=1.0,
+                        format="%.1f",
+                        key=capex_widget_key,
+                        help="Override total capital investment ($M). Scales temporary construction jobs proportionally.",
+                    )
+                    direct_input = cal_col2.number_input(
+                        "Direct Jobs",
+                        min_value=0,
+                        value=init_direct,
+                        step=5,
+                        key=direct_widget_key,
+                        help="Override permanent direct jobs. Scales indirect, induced, retail, tax, and housing impacts.",
+                    )
+
+                    sl_col1, sl_col2 = st.columns(2)
+                    mult_scale_input = sl_col1.slider(
+                        "Multiplier Scale",
+                        min_value=0.5,
+                        max_value=2.0,
+                        value=init_mult,
+                        step=0.05,
+                        format="%.2fx",
+                        key=mult_widget_key,
+                        help="Scale secondary indirect, induced, retail, tax, and housing multipliers (0.50x to 2.00x).",
+                    )
+                    local_cap_pct = sl_col2.slider(
+                        "Local Capture Share (%)",
+                        min_value=10,
+                        max_value=90,
+                        value=init_local_cap_pct,
+                        step=1,
+                        format="%d%%",
+                        key=capture_widget_key,
+                        help="Share of indirect, induced, and retail jobs retained inside the host tract.",
+                    )
+                    sl_col2.caption(f"Halo Capture: {100 - int(local_cap_pct)}%")
+
+                    tog_col, rst_col = st.columns([1.4, 1])
+                    show_band_input = tog_col.toggle(
+                        "Show Low / Base / High Sensitivity Band",
+                        value=bool(st.session_state.show_sensitivity_band),
+                        key=sens_toggle_key,
+                    )
+                    reset_defaults = rst_col.form_submit_button(
+                        "Reset to Preset Defaults",
+                        width="stretch",
+                    )
+
                 c1, c2 = st.columns([1, 1])
-                run_sim = c1.form_submit_button("Load Simulation")
-                clear_sim = c2.form_submit_button("Clear Tract")
+                run_sim = c1.form_submit_button("🚀 Load Simulation", type="primary", width="stretch")
+                clear_sim = c2.form_submit_button("🗑️ Clear Tract", width="stretch")
+
+            if reset_defaults:
+                st.session_state.tract_input_overrides.pop(primary_geoid, None)
+                _clear_tract_calibration_widgets()
+                st.session_state.show_sensitivity_band = bool(show_band_input)
+                st.session_state.sim_status_message = (
+                    f"Reset calibration inputs to preset defaults for {selected_display_name} (GEOID {primary_geoid})."
+                )
+                st.rerun()
 
             if run_sim:
-                st.session_state.tract_modifications[primary_geoid] = selected_adds
+                st.session_state.show_sensitivity_band = bool(show_band_input)
+                if selected_adds:
+                    st.session_state.tract_modifications[primary_geoid] = list(selected_adds)
+                    new_preset = compute_preset_baseline_totals(selected_adds)
+                    anchors_changed = list(selected_adds) != current_mods
+                    new_overrides: Dict[str, float] = {}
+
+                    capex_untouched = abs(float(capex_input) - init_capex) < 1e-6
+                    if anchors_changed and capex_untouched:
+                        st.session_state.pop(capex_widget_key, None)
+                    elif abs(float(capex_input) - float(new_preset["capex"])) > 1e-6:
+                        new_overrides["capex"] = float(capex_input)
+
+                    direct_untouched = int(direct_input) == int(init_direct)
+                    if anchors_changed and direct_untouched:
+                        st.session_state.pop(direct_widget_key, None)
+                    elif int(direct_input) != round(float(new_preset["direct"])):
+                        new_overrides["direct"] = float(direct_input)
+
+                    if abs(float(mult_scale_input) - DEFAULT_MULTIPLIER_SCALE) > 1e-6:
+                        new_overrides["multiplier_scale"] = float(mult_scale_input)
+
+                    if int(local_cap_pct) != round(DEFAULT_LOCAL_CAPTURE * 100):
+                        new_overrides["local_capture"] = float(local_cap_pct) / 100.0
+
+                    sanitized = sanitize_tract_overrides(new_overrides)
+                    if sanitized:
+                        st.session_state.tract_input_overrides[primary_geoid] = sanitized
+                    else:
+                        st.session_state.tract_input_overrides.pop(primary_geoid, None)
+                else:
+                    st.session_state.tract_modifications.pop(primary_geoid, None)
+                    st.session_state.tract_input_overrides.pop(primary_geoid, None)
+                    _clear_tract_calibration_widgets()
+
                 st.session_state.sim_status_message = (
                     f"Simulation loaded for {selected_display_name} (GEOID {primary_geoid}) "
                     f"with {len(selected_adds)} deployed anchor(s)."
                 )
                 st.rerun()
+
             if clear_sim:
-                st.session_state.tract_modifications[primary_geoid] = []
+                st.session_state.tract_modifications.pop(primary_geoid, None)
+                st.session_state.tract_input_overrides.pop(primary_geoid, None)
+                st.session_state[multiselect_key] = []
+                _clear_tract_calibration_widgets()
                 st.session_state.sim_status_message = (
                     f"Simulation cleared for {selected_display_name} (GEOID {primary_geoid})."
                 )
@@ -11031,14 +11005,20 @@ def main() -> None:
 
         # --- I-O MATH ---
         st.markdown("---")
-        render_heading("Projected Input-Output (I-O) Impact", level=2, emoji="📊")
         render_heading("Projected Economic Impact (Stylized Input-Output Model)", level=2, emoji="📊")
         st.caption(
             "Input-Output (I-O) estimates model direct facility jobs, supplier (indirect) jobs, and "
             "worker-spending (induced) jobs using stylized planning multipliers. See **Data Sources and Assumptions** below."
         )
 
-        projection = compute_tract_io_projection(primary_geoid, row_data, current_mods, active_halo)
+        active_tract_overrides = st.session_state.tract_input_overrides.get(primary_geoid)
+        projection = compute_tract_io_projection(
+            primary_geoid,
+            row_data,
+            current_mods,
+            active_halo,
+            overrides=active_tract_overrides,
+        )
 
         if current_mods:
             render_heading("Deployment Feasibility Analysis", level=3, emoji="🎯")
@@ -11066,6 +11046,9 @@ def main() -> None:
         max_build_years = projection["max_build_years"]
         job_categories = projection["job_categories"]
 
+        sensitivity_band = projection.get("sensitivity_band") or compute_sensitivity_band(projection)
+        show_sensitivity_band = bool(st.session_state.get("show_sensitivity_band", False))
+
         t1, t2, t3 = st.tabs(["Local Host Impact", "Regional Halo Impact", "Temporal Impact Horizon"])
 
         with t1:
@@ -11083,14 +11066,14 @@ def main() -> None:
                 if is_verified_home_val
                 else (
                     "Baseline uses the job-based modeled home value proxy "
-                    "(clip(180,000 + 1,200 × high_wage_growth + 45 × baseline_jobs, 95,000, 650,000)) "
+                    "(clip(180,000 + 1,200 x high_wage_growth + 45 x baseline_jobs, 95,000, 650,000)) "
                     "adjusted by stylized housing lift multipliers. See Data Sources and Assumptions below."
                 )
             )
             d4.metric(
                 get_tab1_home_value_label(is_verified_home_val, data_config["acs_year"]),
-                f"${int(round(primary_proj_val)):,}",
-                delta=f"${int(round(primary_proj_val - base_val)):+,} ({tot_housing_pct * 100:+.1f}%)",
+                f"${round(primary_proj_val):,}",
+                delta=f"${round(primary_proj_val - base_val):+,} ({tot_housing_pct * 100:+.1f}%)",
                 help=hv_metric_help,
             )
             if not is_verified_home_val:
@@ -11099,8 +11082,30 @@ def main() -> None:
                     "Open **Data Sources and Assumptions** below to review the formula and stylized I-O multipliers."
                 )
             if current_mods:
-                st.markdown("#### Job Creation Breakdown (Direct, Supplier, Worker-Spending, Retail & Halo)")
-                st.bar_chart(build_io_breakdown_df(projection))
+                if show_sensitivity_band:
+                    loc_b = sensitivity_band["local_jobs_created"]
+                    halo_b = sensitivity_band["halo_jobs"]
+                    tax_b = sensitivity_band["total_annual_tax_lift"]
+                    st.caption(
+                        f"**Sensitivity Range (0.8x / 1.0x / 1.2x):** "
+                        f"Local Jobs `{round(loc_b['low']):,} - {round(loc_b['high']):,}` · "
+                        f"Halo Jobs `{round(halo_b['low']):,} - {round(halo_b['high']):,}` · "
+                        f"Total Annual Tax Lift `${round(tax_b['low']):,} - ${round(tax_b['high']):,}`"
+                    )
+                    chart_col, sens_col = st.columns([1.15, 1])
+                    with chart_col:
+                        st.markdown("#### Job Creation Breakdown")
+                        st.bar_chart(build_io_breakdown_df(projection))
+                    with sens_col:
+                        st.markdown("#### Sensitivity Band (0.8x / 1.0x / 1.2x)")
+                        st.dataframe(
+                            build_sensitivity_summary_df(projection, focus="local"),
+                            hide_index=True,
+                            use_container_width=True,
+                        )
+                else:
+                    st.markdown("#### Job Creation Breakdown (Direct, Supplier, Worker-Spending, Retail & Halo)")
+                    st.bar_chart(build_io_breakdown_df(projection))
 
         with t2:
             if not current_mods:
@@ -11118,10 +11123,34 @@ def main() -> None:
                 h1.metric("Spillover Job Creation", f"+{int(halo_total_jobs)} jobs")
                 h2.metric("Halo Retail/Dining Lift", f"+{int(halo_retail)} service jobs")
                 h3.metric("Halo Municipal Tax Lift", f"+${halo_tax:,.0f}")
-                h4.metric("Secondary Housing Bump", f"+{tot_housing_pct * 100 * HALO_HOUSING_FACTOR:.1f}% avg lift")
-            if current_mods:
-                st.markdown("#### Regional Halo Spillover Breakdown")
-                st.bar_chart(build_halo_breakdown_df(projection))
+                h4.metric(
+                    "Secondary Housing Bump",
+                    f"+{projection['halo_housing_pct'] * 100:.1f}% avg lift",
+                )
+                if show_sensitivity_band:
+                    halo_b = sensitivity_band["halo_jobs"]
+                    htax_b = sensitivity_band["halo_tax_lift"]
+                    ttax_b = sensitivity_band["total_annual_tax_lift"]
+                    st.caption(
+                        f"**Regional Halo Sensitivity Range (0.8x / 1.0x / 1.2x):** "
+                        f"Halo Jobs `{round(halo_b['low']):,} - {round(halo_b['high']):,}` · "
+                        f"Halo Tax Lift `${round(htax_b['low']):,} - ${round(htax_b['high']):,}` · "
+                        f"Total Annual Tax Lift `${round(ttax_b['low']):,} - ${round(ttax_b['high']):,}`"
+                    )
+                    halo_chart_col, halo_sens_col = st.columns([1.15, 1])
+                    with halo_chart_col:
+                        st.markdown("#### Regional Halo Spillover Breakdown")
+                        st.bar_chart(build_halo_breakdown_df(projection))
+                    with halo_sens_col:
+                        st.markdown("#### Sensitivity Band (0.8x / 1.0x / 1.2x)")
+                        st.dataframe(
+                            build_sensitivity_summary_df(projection, focus="halo"),
+                            hide_index=True,
+                            use_container_width=True,
+                        )
+                else:
+                    st.markdown("#### Regional Halo Spillover Breakdown")
+                    st.bar_chart(build_halo_breakdown_df(projection))
 
         with t3:
             if not current_mods:
@@ -11201,6 +11230,7 @@ def main() -> None:
             scope=export_scope,
             precomputed_halos={primary_geoid: active_halo},
             precomputed_projections={primary_geoid: projection},
+            tract_input_overrides=st.session_state.tract_input_overrides,
         )
         file_suffix = f"tract_{primary_geoid}" if export_scope == "active" else f"multi_tract_{len(export_records)}"
 

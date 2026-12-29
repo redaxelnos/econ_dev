@@ -1,4 +1,5 @@
 import json
+import math
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, MutableMapping, Optional, Tuple
@@ -585,13 +586,173 @@ def filter_counterfactual_tracts(
     return gdf_mapped[geoid_series.isin(target_ids)], False
 
 
+DEFAULT_LOCAL_CAPTURE = 0.40
+DEFAULT_HALO_CAPTURE = 0.60
+DEFAULT_HALO_TAX_RATIO = 0.35
+DEFAULT_MULTIPLIER_SCALE = 1.0
+MIN_MULTIPLIER_SCALE = 0.5
+MAX_MULTIPLIER_SCALE = 2.0
+MIN_LOCAL_CAPTURE = 0.10
+MAX_LOCAL_CAPTURE = 0.90
+SENSITIVITY_LOW_FACTOR = 0.8
+SENSITIVITY_BASE_FACTOR = 1.0
+SENSITIVITY_HIGH_FACTOR = 1.2
+
+
+def _parse_finite_float(value: Any) -> Optional[float]:
+    """Return a finite float or None if value is missing or non-numeric."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
+
+
+def sanitize_tract_overrides(overrides: Optional[Dict[str, Any]]) -> Dict[str, float]:
+    """Validate and clamp per-tract override inputs to safe numeric bounds."""
+    if not isinstance(overrides, dict):
+        return {}
+
+    cleaned: Dict[str, float] = {}
+
+    capex_val = _parse_finite_float(overrides.get("capex"))
+    if capex_val is not None:
+        cleaned["capex"] = round(max(0.0, capex_val), 4)
+
+    direct_val = _parse_finite_float(overrides.get("direct"))
+    if direct_val is not None:
+        cleaned["direct"] = max(0.0, direct_val)
+
+    mult_val = _parse_finite_float(overrides.get("multiplier_scale"))
+    if mult_val is not None:
+        cleaned["multiplier_scale"] = round(
+            min(MAX_MULTIPLIER_SCALE, max(MIN_MULTIPLIER_SCALE, mult_val)), 4
+        )
+
+    local_cap_val = _parse_finite_float(overrides.get("local_capture"))
+    if local_cap_val is not None:
+        cleaned["local_capture"] = round(
+            min(MAX_LOCAL_CAPTURE, max(MIN_LOCAL_CAPTURE, local_cap_val)), 4
+        )
+
+    halo_tax_val = _parse_finite_float(overrides.get("halo_tax_ratio"))
+    if halo_tax_val is not None:
+        cleaned["halo_tax_ratio"] = round(min(1.0, max(0.0, halo_tax_val)), 4)
+
+    return cleaned
+
+
+def compute_preset_baseline_totals(anchors: Iterable[str]) -> Dict[str, float]:
+    """Return raw summed IO_MATRIX preset baselines for the provided anchors."""
+    totals = {
+        "capex": 0.0,
+        "const": 0.0,
+        "direct": 0.0,
+        "indirect": 0.0,
+        "induced": 0.0,
+        "tax": 0.0,
+        "retail": 0.0,
+        "housing": 0.0,
+    }
+    for anchor_name in anchors or ():
+        if anchor_name in IO_MATRIX:
+            entry = IO_MATRIX[anchor_name]
+            totals["capex"] += float(entry["capex"])
+            totals["const"] += float(entry["const"])
+            totals["direct"] += float(entry["direct"])
+            totals["indirect"] += float(entry["indirect"])
+            totals["induced"] += float(entry["induced"])
+            totals["tax"] += float(entry["tax"])
+            totals["retail"] += float(entry["retail"])
+            totals["housing"] += float(entry["housing"])
+    totals["capex"] = round(totals["capex"], 2)
+    return totals
+
+
+def compute_sensitivity_band(projection: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
+    """Compute Low (0.8x), Base (1.0x), and High (1.2x) sensitivity bands."""
+    local_jobs = float(projection.get("primary_jobs_created", 0.0))
+    halo_jobs = float(projection.get("halo_total_jobs", 0.0))
+    host_tax = float(projection.get("tot_tax", 0.0))
+    halo_tax = float(projection.get("halo_tax", 0.0))
+    total_tax = host_tax + halo_tax
+
+    def _band(base_val: float) -> Dict[str, float]:
+        return {
+            "low": round(base_val * SENSITIVITY_LOW_FACTOR, 2),
+            "base": round(base_val * SENSITIVITY_BASE_FACTOR, 2),
+            "high": round(base_val * SENSITIVITY_HIGH_FACTOR, 2),
+        }
+
+    return {
+        "local_jobs_created": _band(local_jobs),
+        "halo_jobs": _band(halo_jobs),
+        "host_tax_lift": _band(host_tax),
+        "halo_tax_lift": _band(halo_tax),
+        "total_annual_tax_lift": _band(total_tax),
+    }
+
+
+def build_sensitivity_summary_df(
+    projection: Dict[str, Any],
+    focus: str = "local",
+) -> pd.DataFrame:
+    """Build a compact Low / Base / High sensitivity table for UI display."""
+    band = projection.get("sensitivity_band") or compute_sensitivity_band(projection)
+
+    def _fmt_jobs(vals: Dict[str, float]) -> Tuple[str, str, str]:
+        return (
+            f"{round(vals['low']):,}",
+            f"{round(vals['base']):,}",
+            f"{round(vals['high']):,}",
+        )
+
+    def _fmt_dollars(vals: Dict[str, float]) -> Tuple[str, str, str]:
+        return (
+            f"${round(vals['low']):,}",
+            f"${round(vals['base']):,}",
+            f"${round(vals['high']):,}",
+        )
+
+    if focus == "halo":
+        specs = [
+            ("Halo Jobs", _fmt_jobs(band["halo_jobs"])),
+            ("Local Jobs Created", _fmt_jobs(band["local_jobs_created"])),
+            ("Halo Municipal Tax Lift", _fmt_dollars(band["halo_tax_lift"])),
+            ("Total Annual Tax Lift", _fmt_dollars(band["total_annual_tax_lift"])),
+        ]
+    else:
+        specs = [
+            ("Local Jobs Created", _fmt_jobs(band["local_jobs_created"])),
+            ("Halo Jobs", _fmt_jobs(band["halo_jobs"])),
+            ("Host Municipal Tax Lift", _fmt_dollars(band["host_tax_lift"])),
+            ("Total Annual Tax Lift", _fmt_dollars(band["total_annual_tax_lift"])),
+        ]
+
+    rows = [
+        {
+            "Metric": label,
+            "Low (0.8x)": low_s,
+            "Base (1.0x)": base_s,
+            "High (1.2x)": high_s,
+        }
+        for label, (low_s, base_s, high_s) in specs
+    ]
+    return pd.DataFrame(rows)
+
+
 def compute_tract_io_projection(
     geoid: str,
     row_data: Any,
     anchors: List[str],
     halo_info: Optional[Dict[str, Any]] = None,
+    overrides: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Compute Input-Output (I-O) projections preserving exact multiplier math."""
+    """Compute Input-Output (I-O) projections with optional inline calibration overrides."""
     base_j = float(
         row_data["baseline_jobs"]
         if "baseline_jobs" in row_data and pd.notna(row_data["baseline_jobs"])
@@ -606,14 +767,14 @@ def compute_tract_io_projection(
     job_growth = int(row_data["job_growth"])
     high_wage_growth = int(row_data["high_wage_growth"])
 
-    tot_capex = 0.0
-    tot_const = 0
-    tot_direct = 0
-    tot_indirect = 0
-    tot_induced = 0
-    tot_tax = 0
-    tot_retail = 0
-    tot_housing_pct = 0.0
+    base_capex = 0.0
+    base_const = 0
+    base_direct = 0
+    base_indirect = 0
+    base_induced = 0
+    base_tax = 0
+    base_retail = 0
+    base_housing_pct = 0.0
     has_commercial = False
     has_transit = False
     max_build_years = 1
@@ -694,26 +855,60 @@ def compute_tract_io_projection(
                     job_categories.update(["Transit Operations", "Fleet Maintenance", "Civil Engineering"])
 
                 d = IO_MATRIX[anchor_name]
-                tot_capex += d["capex"]
-                tot_const += d["const"]
-                tot_direct += d["direct"]
-                tot_indirect += d["indirect"]
-                tot_induced += d["induced"]
-                tot_tax += d["tax"]
-                tot_retail += d["retail"]
-                tot_housing_pct += d["housing"]
+                base_capex += d["capex"]
+                base_const += d["const"]
+                base_direct += d["direct"]
+                base_indirect += d["indirect"]
+                base_induced += d["induced"]
+                base_tax += d["tax"]
+                base_retail += d["retail"]
+                base_housing_pct += d["housing"]
+
+    sanitized_overrides = sanitize_tract_overrides(overrides)
+    multiplier_scale = sanitized_overrides.get("multiplier_scale", DEFAULT_MULTIPLIER_SCALE)
+    local_capture = sanitized_overrides.get("local_capture", DEFAULT_LOCAL_CAPTURE)
+    halo_capture = round(1.0 - local_capture, 10)
+    halo_tax_ratio = sanitized_overrides.get("halo_tax_ratio", DEFAULT_HALO_TAX_RATIO)
+
+    if "capex" in sanitized_overrides:
+        tot_capex = float(sanitized_overrides["capex"])
+        capex_ratio = (tot_capex / base_capex) if base_capex > 0 else 0.0
+        tot_const = round(base_const * capex_ratio)
+    else:
+        tot_capex = float(base_capex)
+        tot_const = int(base_const)
+
+    if "direct" in sanitized_overrides:
+        tot_direct_pre = float(sanitized_overrides["direct"])
+        direct_ratio = (tot_direct_pre / base_direct) if base_direct > 0 else 0.0
+    else:
+        tot_direct_pre = float(base_direct)
+        direct_ratio = 1.0 if base_direct > 0 else 0.0
+
+    secondary_scale = direct_ratio * multiplier_scale
+    if secondary_scale == 1.0:
+        tot_indirect_pre = base_indirect
+        tot_induced_pre = base_induced
+        tot_retail_pre = base_retail
+        tot_tax_pre = base_tax
+        tot_housing_pre = base_housing_pct
+    else:
+        tot_indirect_pre = base_indirect * secondary_scale
+        tot_induced_pre = base_induced * secondary_scale
+        tot_retail_pre = base_retail * secondary_scale
+        tot_tax_pre = base_tax * secondary_scale
+        tot_housing_pre = base_housing_pct * secondary_scale
 
     synergy_active = has_commercial and has_transit
     synergy_multiplier = 1.25 if synergy_active else 1.0
 
-    tot_direct = int(tot_direct * synergy_multiplier)
-    tot_indirect = int(tot_indirect * synergy_multiplier)
-    tot_induced = int(tot_induced * synergy_multiplier)
-    tot_retail = int(tot_retail * synergy_multiplier)
-    tot_tax = int(tot_tax * synergy_multiplier)
-    tot_housing_pct = tot_housing_pct * synergy_multiplier
+    tot_direct = int(tot_direct_pre * synergy_multiplier)
+    tot_indirect = int(tot_indirect_pre * synergy_multiplier)
+    tot_induced = int(tot_induced_pre * synergy_multiplier)
+    tot_retail = int(tot_retail_pre * synergy_multiplier)
+    tot_tax = int(tot_tax_pre * synergy_multiplier)
+    tot_housing_pct = tot_housing_pre * synergy_multiplier
 
-    local_capture, halo_capture = 0.40, 0.60
     primary_indirect = tot_indirect * local_capture
     primary_induced = tot_induced * local_capture
     primary_retail = tot_retail * local_capture
@@ -725,7 +920,7 @@ def compute_tract_io_projection(
     halo_induced = tot_induced * halo_capture
     halo_retail = tot_retail * halo_capture
     halo_total_jobs = halo_indirect + halo_induced + halo_retail
-    halo_tax = tot_tax * 0.35
+    halo_tax = tot_tax * halo_tax_ratio
 
     halo_data = halo_info or {
         "zone_type": "Unknown",
@@ -733,7 +928,7 @@ def compute_tract_io_projection(
         "spillover_geoids": [],
     }
 
-    return {
+    result = {
         "geoid": str(geoid),
         "deployed_anchors": list(anchors),
         "baseline_jobs": int(base_j),
@@ -745,6 +940,19 @@ def compute_tract_io_projection(
         "dream_flags": dream_flags,
         "synergy_active": synergy_active,
         "synergy_multiplier": synergy_multiplier,
+        "multiplier_scale": multiplier_scale,
+        "local_capture": local_capture,
+        "halo_capture": halo_capture,
+        "halo_tax_ratio": halo_tax_ratio,
+        "preset_defaults": {
+            "capex": round(base_capex, 2),
+            "direct": int(base_direct),
+            "multiplier_scale": DEFAULT_MULTIPLIER_SCALE,
+            "local_capture": DEFAULT_LOCAL_CAPTURE,
+            "halo_capture": DEFAULT_HALO_CAPTURE,
+            "halo_tax_ratio": DEFAULT_HALO_TAX_RATIO,
+        },
+        "overrides_applied": dict(sanitized_overrides),
         "max_build_years": max_build_years,
         "job_categories": sorted(job_categories),
         "tot_capex": round(tot_capex, 2),
@@ -766,11 +974,13 @@ def compute_tract_io_projection(
         "halo_retail": halo_retail,
         "halo_total_jobs": halo_total_jobs,
         "halo_tax": halo_tax,
-        "halo_housing_pct": tot_housing_pct * 0.35,
+        "halo_housing_pct": tot_housing_pct * halo_tax_ratio,
         "zone_type": halo_data.get("zone_type", "Unknown"),
         "halo_radius_miles": halo_data.get("halo_radius_miles", 0.0),
         "spillover_geoids": list(halo_data.get("spillover_geoids", [])),
     }
+    result["sensitivity_band"] = compute_sensitivity_band(result)
+    return result
 
 
 def build_io_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
@@ -849,6 +1059,7 @@ def build_scenario_export_records(
     scope: str = "active",
     precomputed_halos: Optional[Dict[str, Dict[str, Any]]] = None,
     precomputed_projections: Optional[Dict[str, Dict[str, Any]]] = None,
+    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Build exportable scenario records for either the active tract or all simulated tracts."""
     if scope == "all":
@@ -887,7 +1098,21 @@ def build_scenario_export_records(
                 halo_info = compute_spillover_halo(
                     gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
                 )
-            proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
+            geoid_overrides = (
+                tract_input_overrides.get(geoid)
+                if isinstance(tract_input_overrides, dict)
+                else None
+            )
+            proj = compute_tract_io_projection(
+                geoid,
+                row_data,
+                anchors,
+                halo_info,
+                overrides=geoid_overrides,
+            )
+
+        overrides_applied = proj.get("overrides_applied") or {}
+        band = proj.get("sensitivity_band") or compute_sensitivity_band(proj)
         records.append(
             {
                 "geoid": proj["geoid"],
@@ -903,6 +1128,13 @@ def build_scenario_export_records(
                 "dream_anchors": proj["dream_flags"],
                 "tod_synergy_active": proj["synergy_active"],
                 "synergy_multiplier": proj["synergy_multiplier"],
+                "overrides_active": bool(overrides_applied),
+                "override_capex_millions": overrides_applied.get("capex"),
+                "override_direct_jobs": overrides_applied.get("direct"),
+                "multiplier_scale": proj.get("multiplier_scale", DEFAULT_MULTIPLIER_SCALE),
+                "local_capture_share": proj.get("local_capture", DEFAULT_LOCAL_CAPTURE),
+                "halo_capture_share": proj.get("halo_capture", DEFAULT_HALO_CAPTURE),
+                "halo_tax_ratio": proj.get("halo_tax_ratio", DEFAULT_HALO_TAX_RATIO),
                 "topology_zone_type": proj["zone_type"],
                 "halo_radius_miles": proj["halo_radius_miles"],
                 "spillover_tract_count": len(proj["spillover_geoids"]),
@@ -928,6 +1160,15 @@ def build_scenario_export_records(
                     proj["primary_jobs_created"] + proj["halo_total_jobs"]
                 ),
                 "total_annual_tax_yield": round(proj["tot_tax"] + proj["halo_tax"], 2),
+                "sensitivity_local_jobs_low": band["local_jobs_created"]["low"],
+                "sensitivity_local_jobs_base": band["local_jobs_created"]["base"],
+                "sensitivity_local_jobs_high": band["local_jobs_created"]["high"],
+                "sensitivity_halo_jobs_low": band["halo_jobs"]["low"],
+                "sensitivity_halo_jobs_base": band["halo_jobs"]["base"],
+                "sensitivity_halo_jobs_high": band["halo_jobs"]["high"],
+                "sensitivity_total_tax_low": band["total_annual_tax_lift"]["low"],
+                "sensitivity_total_tax_base": band["total_annual_tax_lift"]["base"],
+                "sensitivity_total_tax_high": band["total_annual_tax_lift"]["high"],
                 "max_build_years": proj["max_build_years"],
                 "job_categories": proj["job_categories"],
             }
@@ -1010,6 +1251,24 @@ def export_scenario_json(
             "total_halo_jobs": round(sum(r["halo_total_jobs"] for r in records), 2),
             "total_stabilized_jobs": int(sum(r["total_stabilized_jobs"] for r in records)),
             "total_annual_tax_yield": round(sum(r["total_annual_tax_yield"] for r in records), 2),
+            "overrides_active_tract_count": sum(1 for r in records if r.get("overrides_active")),
+            "sensitivity_band": {
+                "local_jobs_created": {
+                    "low": round(sum(r.get("sensitivity_local_jobs_low", 0.0) for r in records), 2),
+                    "base": round(sum(r.get("sensitivity_local_jobs_base", 0.0) for r in records), 2),
+                    "high": round(sum(r.get("sensitivity_local_jobs_high", 0.0) for r in records), 2),
+                },
+                "halo_jobs": {
+                    "low": round(sum(r.get("sensitivity_halo_jobs_low", 0.0) for r in records), 2),
+                    "base": round(sum(r.get("sensitivity_halo_jobs_base", 0.0) for r in records), 2),
+                    "high": round(sum(r.get("sensitivity_halo_jobs_high", 0.0) for r in records), 2),
+                },
+                "total_annual_tax_lift": {
+                    "low": round(sum(r.get("sensitivity_total_tax_low", 0.0) for r in records), 2),
+                    "base": round(sum(r.get("sensitivity_total_tax_base", 0.0) for r in records), 2),
+                    "high": round(sum(r.get("sensitivity_total_tax_high", 0.0) for r in records), 2),
+                },
+            },
         },
         "tracts": records,
     }
@@ -1033,6 +1292,20 @@ def _normalize_modifications_key(
     return tuple(items)
 
 
+def _normalize_overrides_key(
+    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]],
+) -> Tuple[Tuple[str, Tuple[Tuple[str, float], ...]], ...]:
+    """Return a canonical hashable representation of per-tract input overrides."""
+    if not isinstance(tract_input_overrides, dict):
+        return ()
+    items: List[Tuple[str, Tuple[Tuple[str, float], ...]]] = []
+    for geoid in sorted(tract_input_overrides.keys(), key=str):
+        cleaned = sanitize_tract_overrides(tract_input_overrides[geoid])
+        if cleaned:
+            items.append((str(geoid), tuple(sorted(cleaned.items()))))
+    return tuple(items)
+
+
 def get_memoized_scenario_exports(
     session_state: MutableMapping[str, Any],
     gdf_mapped: gpd.GeoDataFrame,
@@ -1043,6 +1316,7 @@ def get_memoized_scenario_exports(
     precomputed_halos: Optional[Dict[str, Dict[str, Any]]] = None,
     precomputed_projections: Optional[Dict[str, Dict[str, Any]]] = None,
     cache_state_key: str = "_scenario_export_payload_cache",
+    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], str, str]:
     """Return memoized ``(records, csv_payload, json_payload)`` keyed by export inputs."""
     cache_key = (
@@ -1050,6 +1324,7 @@ def get_memoized_scenario_exports(
         str(selected_region),
         str(selected_geoid),
         _normalize_modifications_key(tract_modifications),
+        _normalize_overrides_key(tract_input_overrides),
     )
     cached = session_state.get(cache_state_key)
     if isinstance(cached, dict) and cached.get("key") == cache_key:
@@ -1063,6 +1338,7 @@ def get_memoized_scenario_exports(
         scope=scope,
         precomputed_halos=precomputed_halos,
         precomputed_projections=precomputed_projections,
+        tract_input_overrides=tract_input_overrides,
     )
     csv_payload = export_scenario_csv(records)
     json_payload = export_scenario_json(

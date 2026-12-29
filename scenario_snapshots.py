@@ -15,11 +15,18 @@ import geopandas as gpd
 import pandas as pd
 
 from simulation_utils import (
+    DEFAULT_HALO_CAPTURE,
+    DEFAULT_HALO_TAX_RATIO,
+    DEFAULT_LOCAL_CAPTURE,
+    DEFAULT_MULTIPLIER_SCALE,
     IO_MATRIX,
+    SENSITIVITY_BASE_FACTOR,
+    SENSITIVITY_HIGH_FACTOR,
+    SENSITIVITY_LOW_FACTOR,
     build_spillover_spatial_lookup,
-    compute_spillover_halo,
     compute_tract_io_projection,
     sanitize_dataframe_for_csv,
+    sanitize_tract_overrides,
 )
 
 SCENARIO_SCHEMA_VERSION = "1.0"
@@ -88,11 +95,26 @@ def build_intervention_marker_labels(
     return popup_html, tooltip_html, alt_text
 
 
+def normalize_tract_input_overrides(
+    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]],
+) -> Dict[str, Dict[str, float]]:
+    """Return a deep-copied dict of {geoid_str: sanitized_overrides} with non-empty entries."""
+    if not isinstance(tract_input_overrides, dict):
+        return {}
+    normalized: Dict[str, Dict[str, float]] = {}
+    for geoid, raw_override in tract_input_overrides.items():
+        cleaned = sanitize_tract_overrides(raw_override)
+        if cleaned:
+            normalized[str(geoid)] = cleaned
+    return copy.deepcopy(normalized)
+
+
 def save_scenario_snapshot(
     snapshots: Dict[str, Dict[str, Any]],
     name: str,
     tract_modifications: Optional[Dict[str, Iterable[str]]],
     created_at: Optional[str] = None,
+    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[bool, str]:
     """Save a deep-copied named scenario snapshot into ``snapshots`` without overwriting.
 
@@ -111,11 +133,16 @@ def save_scenario_snapshot(
             f"A scenario named '{existing_name}' already exists. Choose a unique name or delete the existing snapshot first.",
         )
 
-    snapshots[cleaned_name] = {
+    snapshot_entry: Dict[str, Any] = {
         "name": cleaned_name,
         "created_at": created_at or _utc_now_iso(),
         "tract_modifications": normalize_tract_modifications(tract_modifications),
     }
+    normalized_overrides = normalize_tract_input_overrides(tract_input_overrides)
+    if normalized_overrides:
+        snapshot_entry["tract_input_overrides"] = normalized_overrides
+
+    snapshots[cleaned_name] = snapshot_entry
     return True, f"Saved scenario snapshot '{cleaned_name}'."
 
 
@@ -156,6 +183,7 @@ def _format_anchors_summary(tract_modifications: Dict[str, List[str]]) -> str:
 def compute_scenario_portfolio(
     gdf_mapped: gpd.GeoDataFrame,
     tract_modifications: Optional[Dict[str, Iterable[str]]],
+    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Aggregate tract-level and multi-tract portfolio I-O totals for a scenario.
 
@@ -163,6 +191,7 @@ def compute_scenario_portfolio(
     match single-tract simulation exactly without running unused spatial halo scans.
     """
     mods = normalize_tract_modifications(tract_modifications)
+    normalized_overrides = normalize_tract_input_overrides(tract_input_overrides)
 
     totals: Dict[str, Any] = {
         "modified_tract_count": 0,
@@ -182,6 +211,12 @@ def compute_scenario_portfolio(
         "total_tax_lift": 0.0,
         "housing_lift_pct": 0.0,
         "max_build_years": 0,
+        "overrides_applied": {},
+        "sensitivity_band": {
+            "local_jobs_created": {"low": 0.0, "base": 0.0, "high": 0.0},
+            "halo_jobs": {"low": 0.0, "base": 0.0, "high": 0.0},
+            "total_annual_tax_lift": {"low": 0.0, "base": 0.0, "high": 0.0},
+        },
         "missing_geoids": [],
         "tract_breakdowns": [],
     }
@@ -202,16 +237,22 @@ def compute_scenario_portfolio(
             continue
 
         row_data = gdf_mapped.iloc[row_pos]
-        halo_info = compute_spillover_halo(
-            gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
+        geoid_overrides = normalized_overrides.get(geoid)
+        proj = compute_tract_io_projection(
+            geoid,
+            row_data,
+            anchors,
+            overrides=geoid_overrides,
         )
-        proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
 
         tract_total_stabilized = round(
             float(proj["primary_jobs_created"]) + float(proj["halo_total_jobs"]), 2
         )
         tract_total_tax = round(float(proj["tot_tax"]) + float(proj["halo_tax"]), 2)
         tract_housing_pct = round(float(proj["tot_housing_pct"]) * 100.0, 2)
+        applied = proj.get("overrides_applied") or {}
+        if applied:
+            totals["overrides_applied"][geoid] = dict(applied)
 
         totals["modified_tract_count"] += 1
         totals["anchor_count"] += len(anchors)
@@ -238,6 +279,12 @@ def compute_scenario_portfolio(
                 "anchors": "; ".join(anchors),
                 "anchor_count": len(anchors),
                 "tod_synergy_active": bool(proj["synergy_active"]),
+                "overrides_active": bool(applied),
+                "overrides_applied": dict(applied),
+                "multiplier_scale": proj.get("multiplier_scale", DEFAULT_MULTIPLIER_SCALE),
+                "local_capture_share": proj.get("local_capture", DEFAULT_LOCAL_CAPTURE),
+                "halo_capture_share": proj.get("halo_capture", DEFAULT_HALO_CAPTURE),
+                "halo_tax_ratio": proj.get("halo_tax_ratio", DEFAULT_HALO_TAX_RATIO),
                 "capex_millions": round(float(proj["tot_capex"]), 2),
                 "construction_jobs": int(proj["tot_const"]),
                 "direct_jobs": int(proj["tot_direct"]),
@@ -251,6 +298,7 @@ def compute_scenario_portfolio(
                 "halo_tax_lift": round(float(proj["halo_tax"]), 2),
                 "total_tax_lift": tract_total_tax,
                 "housing_lift_pct": tract_housing_pct,
+                "sensitivity_band": proj.get("sensitivity_band", {}),
                 "max_build_years": int(proj["max_build_years"]),
             }
         )
@@ -264,6 +312,23 @@ def compute_scenario_portfolio(
     totals["housing_lift_pct"] = (
         round(sum(housing_pcts) / len(housing_pcts), 2) if housing_pcts else 0.0
     )
+    totals["sensitivity_band"] = {
+        "local_jobs_created": {
+            "low": round(totals["local_jobs_created"] * SENSITIVITY_LOW_FACTOR, 2),
+            "base": round(totals["local_jobs_created"] * SENSITIVITY_BASE_FACTOR, 2),
+            "high": round(totals["local_jobs_created"] * SENSITIVITY_HIGH_FACTOR, 2),
+        },
+        "halo_jobs": {
+            "low": round(totals["halo_jobs"] * SENSITIVITY_LOW_FACTOR, 2),
+            "base": round(totals["halo_jobs"] * SENSITIVITY_BASE_FACTOR, 2),
+            "high": round(totals["halo_jobs"] * SENSITIVITY_HIGH_FACTOR, 2),
+        },
+        "total_annual_tax_lift": {
+            "low": round(totals["total_tax_lift"] * SENSITIVITY_LOW_FACTOR, 2),
+            "base": round(totals["total_tax_lift"] * SENSITIVITY_BASE_FACTOR, 2),
+            "high": round(totals["total_tax_lift"] * SENSITIVITY_HIGH_FACTOR, 2),
+        },
+    }
 
     return totals
 
@@ -287,7 +352,9 @@ def build_scenario_comparison(
     for name in ordered_names:
         snap = snapshots[name]
         portfolios[name] = compute_scenario_portfolio(
-            gdf_mapped, snap.get("tract_modifications", {})
+            gdf_mapped,
+            snap.get("tract_modifications", {}),
+            tract_input_overrides=snap.get("tract_input_overrides"),
         )
 
     base_port = portfolios[baseline_name]
@@ -407,22 +474,28 @@ def export_scenarios_json(
     for name in names_to_export:
         snap = snapshots[name]
         mods = normalize_tract_modifications(snap.get("tract_modifications", {}))
+        overrides = normalize_tract_input_overrides(snap.get("tract_input_overrides"))
         if portfolios is not None and name in portfolios:
             portfolio = portfolios[name]
         else:
-            portfolio = compute_scenario_portfolio(gdf_mapped, mods)
+            portfolio = compute_scenario_portfolio(
+                gdf_mapped,
+                mods,
+                tract_input_overrides=overrides,
+            )
         portfolio_summary = {
             k: v for k, v in portfolio.items() if k != "tract_breakdowns"
         }
-        exported_scenarios.append(
-            {
-                "name": name,
-                "created_at": snap.get("created_at", _utc_now_iso()),
-                "tract_modifications": mods,
-                "portfolio_totals": portfolio_summary,
-                "tract_breakdowns": portfolio["tract_breakdowns"],
-            }
-        )
+        exported_entry: Dict[str, Any] = {
+            "name": name,
+            "created_at": snap.get("created_at", _utc_now_iso()),
+            "tract_modifications": mods,
+            "portfolio_totals": portfolio_summary,
+            "tract_breakdowns": portfolio["tract_breakdowns"],
+        }
+        if overrides:
+            exported_entry["tract_input_overrides"] = overrides
+        exported_scenarios.append(exported_entry)
 
     payload = {
         "schema_version": SCENARIO_SCHEMA_VERSION,
@@ -500,11 +573,15 @@ def import_scenarios_json(
         cleaned_created_at = _CONTROL_CHAR_RE.sub("", str(created_at)).strip() if created_at else ""
         created_at_str = cleaned_created_at or _utc_now_iso()
 
+        raw_overrides = item.get("tract_input_overrides")
+        cleaned_overrides = normalize_tract_input_overrides(raw_overrides)
+
         ok, msg = save_scenario_snapshot(
             updated,
             name=name,
             tract_modifications=cleaned_mods,
             created_at=created_at_str,
+            tract_input_overrides=cleaned_overrides or None,
         )
         if ok:
             imported_names.append(name)
