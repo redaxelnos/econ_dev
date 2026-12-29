@@ -33,6 +33,40 @@ def _sample_feature(geoid: str = "42003010300") -> dict:
     }
 
 
+def test_permit_loader_surfaces_degraded_status_on_snapshot_failure(tmp_path):
+    app.load_permit_data.clear()
+    missing_manifest = tmp_path / "missing_manifest.json"
+    res_fail = app.load_permit_data(manifest_path=str(missing_manifest))
+    assert res_fail["status"] == "degraded"
+    assert res_fail["data"].empty
+    assert "https://" not in res_fail["error"]
+    assert "Traceback" not in res_fail["error"]
+
+    # Valid default snapshot returns ok without calling live HTTP
+    app.load_permit_data.clear()
+    with patch("app.requests.get", side_effect=AssertionError("Live HTTP must not be called")):
+        res_ok = app.fetch_permit_data_with_status(
+            "https://data.wprdc.org/api/3/action/datastore_search", "res-1"
+        )
+    assert res_ok["status"] == "ok"
+    assert len(res_ok["data"]) > 0
+
+
+def test_federal_boundaries_surfaces_degraded_status_on_snapshot_failure(tmp_path):
+    app.load_federal_boundaries.clear()
+    missing_manifest = tmp_path / "missing_manifest.json"
+    res_missing = app.load_federal_boundaries("QCT", manifest_path=str(missing_manifest))
+    assert res_missing["status"] == "degraded"
+    assert res_missing["data"].empty
+    assert "https://" not in res_missing["error"]
+
+    # Valid default snapshot returns ok without calling live HTTP
+    app.load_federal_boundaries.clear()
+    url = "https://services6.arcgis.com/example/FeatureServer/0/query"
+    with patch("app.requests.get", side_effect=AssertionError("Live HTTP must not be called")):
+        res_ok = app.fetch_federal_boundaries_with_status("QCT", url)
+    assert res_ok["status"] == "ok"
+    assert len(res_ok["data"]) > 0
 def test_permit_loader_raises_typed_error_and_does_not_cache_failure(tmp_path):
     app.load_permit_data.clear()
     missing_manifest = tmp_path / "missing_manifest.json"
@@ -70,7 +104,7 @@ def test_federal_boundaries_partial_pagination_raises_and_does_not_cache(tmp_pat
     assert not res_ok["data"].empty
 
 
-def test_osm_loaders_distinguish_outage_from_empty_and_do_not_cache_failures():
+def test_osm_loaders_distinguish_outage_from_empty_with_structured_status():
     app.load_osm_regional.clear()
     app.load_osm_tract.clear()
 
@@ -98,6 +132,7 @@ def test_osm_loaders_distinguish_outage_from_empty_and_do_not_cache_failures():
         assert res_fail["status"] == "degraded"
         assert res_fail["data"].empty
 
+        app.load_osm_regional.clear()
         res_ok = app.fetch_osm_regional_with_status("Allegheny County, Pennsylvania, USA")
         assert res_ok["status"] == "ok"
         assert len(res_ok["data"]) == 1
@@ -109,6 +144,7 @@ def test_osm_loaders_distinguish_outage_from_empty_and_do_not_cache_failures():
         tract_fail = app.fetch_osm_tract_with_status(poly_wkt)
         assert tract_fail["status"] == "degraded"
 
+        app.load_osm_tract.clear()
         tract_empty = app.fetch_osm_tract_with_status(poly_wkt)
         assert tract_empty["status"] == "ok"
         assert tract_empty["data"].empty
@@ -269,4 +305,5 @@ def test_map_visual_polish_oz_color_collapsed_layer_control_and_returned_objects
     assert "#5B21B6" in source
     assert "Federal Opportunity Zones" in source
     assert "#FFFFFF" not in source
+    assert "folium.LayerControl" not in source
     assert 'returned_objects=["last_clicked", "center", "zoom"]' in source
