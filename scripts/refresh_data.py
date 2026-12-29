@@ -616,12 +616,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         build_and_write_snapshots(args.output_dir, api_key=api_key)
     except (
-        requests.RequestException,
-        RuntimeError,
         OSError,
+        RuntimeError,
         ValueError,
-        TypeError,
         KeyError,
+        TypeError,
+        requests.RequestException,
     ) as exc:
         safe_details = redact_secrets(str(exc), api_key=api_key)
         print(

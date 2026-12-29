@@ -8,7 +8,7 @@ import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import altair as alt
 import branca.colormap as cm
@@ -462,6 +462,65 @@ def add_tract_display_columns(gdf_mapped: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     result["tract_display_name"] = display_names
     result["tract_tooltip_label"] = tooltip_labels
     return result
+
+
+def build_tract_selector_data(
+    filtered_tracts: Optional[gpd.GeoDataFrame],
+) -> Tuple[List[str], Dict[str, str], Callable[[Any], Optional[Tuple[float, float]]]]:
+    """Build sorted tract selector options, display labels, and a lazy centroid resolver.
+
+    Extracts selector options and formatted labels from string columns without
+    sorting the full GeoDataFrame or computing per-row ``geometry.centroid``
+    values during rerun preparation.
+    """
+    if filtered_tracts is None or filtered_tracts.empty or "GEOID" not in filtered_tracts.columns:
+        return [], {}, lambda _geoid: None
+
+    geoids = filtered_tracts["GEOID"].astype(str)
+    geoid_list = geoids.tolist()
+    filtered_tract_options = sorted(set(geoid_list))
+
+    if "tract_display_name" in filtered_tracts.columns:
+        display_names = [
+            f"Tract {g}" if pd.isna(v) else str(v)
+            for g, v in zip(geoid_list, filtered_tracts["tract_display_name"].tolist(), strict=True)
+        ]
+    else:
+        display_names = [f"Tract {g}" for g in geoid_list]
+
+    if "Investment_Rating" in filtered_tracts.columns:
+        ratings = [
+            "" if pd.isna(v) else str(v) for v in filtered_tracts["Investment_Rating"].tolist()
+        ]
+    else:
+        ratings = [""] * len(geoid_list)
+
+    filtered_tract_labels: Dict[str, str] = {}
+    for geoid_str, t_disp, rating in zip(geoid_list, display_names, ratings, strict=True):
+        if geoid_str not in filtered_tract_labels:
+            filtered_tract_labels[geoid_str] = f"{t_disp} (GEOID: {geoid_str}) — {rating}"
+
+    def _resolve_tract_center(geoid: Any) -> Optional[Tuple[float, float]]:
+        if geoid is None:
+            return None
+        target = str(geoid)
+        matches = filtered_tracts.loc[geoids == target]
+        if matches.empty:
+            return None
+        if hasattr(matches, "geometry"):
+            geom = matches.geometry.iloc[0]
+        elif "geometry" in matches.columns:
+            geom = matches["geometry"].iloc[0]
+        else:
+            return None
+        if geom is None or getattr(geom, "is_empty", False):
+            return None
+        centroid_pt = geom.centroid
+        if centroid_pt is None or getattr(centroid_pt, "is_empty", False):
+            return None
+        return (float(centroid_pt.y), float(centroid_pt.x))
+
+    return filtered_tract_options, filtered_tract_labels, _resolve_tract_center
 
 
 def resolve_geoid_for_region(gdf_mapped: gpd.GeoDataFrame, region_cfg: dict) -> Optional[str]:
@@ -2994,19 +3053,9 @@ def main() -> None:
     render_heading(f"Interactive Tract Inspector — {selected_display_name}", level=2, emoji="📍")
     st.caption(f"Census Tract GEOID: `{primary_geoid}`")
 
-    filtered_tract_options = []
-    filtered_tract_labels = {}
-    filtered_tract_centers = {}
-    if not filtered_tracts.empty:
-        for _, t_row in filtered_tracts.sort_values("GEOID").iterrows():
-            geoid_str = str(t_row["GEOID"])
-            t_disp = str(t_row.get("tract_display_name", f"Tract {geoid_str}"))
-            filtered_tract_options.append(geoid_str)
-            filtered_tract_labels[geoid_str] = (
-                f"{t_disp} (GEOID: {geoid_str}) — {t_row.get('Investment_Rating', '')}"
-            )
-            centroid_pt = t_row.geometry.centroid
-            filtered_tract_centers[geoid_str] = (float(centroid_pt.y), float(centroid_pt.x))
+    filtered_tract_options, filtered_tract_labels, filtered_tract_center_lookup = (
+        build_tract_selector_data(filtered_tracts)
+    )
 
     if filtered_tract_options:
         render_synced_selectbox(
@@ -3020,7 +3069,7 @@ def main() -> None:
                 "Keyboard-accessible alternative to clicking census tracts on the map. "
                 "Selecting a tract highlights and centers it on the map."
             ),
-            center_lookup=filtered_tract_centers,
+            center_lookup=filtered_tract_center_lookup,
             map_key_prefix="econ_map_view",
             focus_min_zoom=12.0,
             external_state_key="selected_geoid",
