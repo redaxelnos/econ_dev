@@ -1476,7 +1476,7 @@ def main() -> None:
                 filtered_tracts,
                 name="Job Growth Heatmap",
                 style_function=style_job_base,
-                tooltip=folium.features.GeoJsonTooltip(
+                popup=folium.features.GeoJsonPopup(
                     fields=[
                         "tract_tooltip_label",
                         "job_growth",
@@ -1491,7 +1491,7 @@ def main() -> None:
                         home_val_alias,
                         "Rating:",
                     ],
-                    style="background-color: white; color: #333333; font-family: arial; font-size: 12px; padding: 10px;",
+                    style="background-color: white; color: #333333; font-family: arial; font-size: 0.75rem; line-height: 1.4; padding: 0.625rem;",
                 ),
             ).add_to(m)
 
@@ -1579,7 +1579,7 @@ def main() -> None:
                     <div style="width: 100%; max-width: 100%; box-sizing: border-box;">
                         <div style="font-size: 0.875rem; font-weight: 600; margin-bottom: 6px;">{colormap.caption}</div>
                         <div role="img" aria-label="{colormap.caption}: {int(round(colormap.vmin)):,} to {int(round(colormap.vmax)):,}"
-                             style="width: 100%; max-width: 100%; height: 14px; border-radius: 4px; border: 1px solid rgba(0, 0, 0, 0.2); background: linear-gradient(to right, #B2182B, #F7F7F7, #2166AC);"></div>
+                             style="width: 100%; max-width: 100%; height: 14px; border-radius: 4px; border: 1px solid #595959; background: linear-gradient(to right, #B2182B, #767676, #2166AC);"></div>
                         <div style="display: flex; justify-content: space-between; font-size: 0.75rem; margin-top: 4px; width: 100%; max-width: 100%;">
                             <span>{int(round(colormap.vmin)):,}</span>
                             <span>{int(round(vmid)):,}</span>
