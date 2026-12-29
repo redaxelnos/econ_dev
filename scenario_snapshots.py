@@ -103,12 +103,12 @@ def build_intervention_marker_labels(
 
 
 def normalize_tract_input_overrides(
-    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]],
-) -> Dict[str, Dict[str, float]]:
+    tract_input_overrides: dict[str, dict[str, Any]] | None,
+) -> dict[str, dict[str, float]]:
     """Return a deep-copied dict of {geoid_str: sanitized_overrides} with non-empty entries."""
     if not isinstance(tract_input_overrides, dict):
         return {}
-    normalized: Dict[str, Dict[str, float]] = {}
+    normalized: dict[str, dict[str, float]] = {}
     for geoid, raw_override in tract_input_overrides.items():
         cleaned = sanitize_tract_overrides(raw_override)
         if cleaned:
@@ -119,11 +119,9 @@ def normalize_tract_input_overrides(
 def save_scenario_snapshot(
     snapshots: dict[str, dict[str, Any]],
     name: str,
-    tract_modifications: Optional[Dict[str, Iterable[str]]],
-    created_at: Optional[str] = None,
-    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
     tract_modifications: dict[str, Iterable[str]] | None,
     created_at: str | None = None,
+    tract_input_overrides: dict[str, dict[str, Any]] | None = None,
     *,
     existing_lower: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
@@ -157,7 +155,7 @@ def save_scenario_snapshot(
             f"A scenario named '{existing_name}' already exists. Choose a unique name or delete the existing snapshot first.",
         )
 
-    snapshot_entry: Dict[str, Any] = {
+    snapshot_entry: dict[str, Any] = {
         "name": cleaned_name,
         "created_at": created_at or _utc_now_iso(),
         "tract_modifications": normalize_tract_modifications(tract_modifications),
@@ -208,10 +206,8 @@ def _format_anchors_summary(tract_modifications: dict[str, list[str]]) -> str:
 
 def compute_scenario_portfolio(
     gdf_mapped: gpd.GeoDataFrame,
-    tract_modifications: Optional[Dict[str, Iterable[str]]],
-    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> Dict[str, Any]:
     tract_modifications: dict[str, Iterable[str]] | None,
+    tract_input_overrides: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Aggregate tract-level and multi-tract portfolio I-O totals for a scenario.
 
@@ -512,7 +508,7 @@ def export_scenarios_json(
                 tract_input_overrides=overrides,
             )
         portfolio_summary = {k: v for k, v in portfolio.items() if k != "tract_breakdowns"}
-        exported_entry: Dict[str, Any] = {
+        exported_entry: dict[str, Any] = {
             "name": name,
             "created_at": snap.get("created_at", _utc_now_iso()),
             "tract_modifications": mods,

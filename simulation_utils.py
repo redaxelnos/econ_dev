@@ -950,7 +950,7 @@ SENSITIVITY_BASE_FACTOR = 1.0
 SENSITIVITY_HIGH_FACTOR = 1.2
 
 
-def _parse_finite_float(value: Any) -> Optional[float]:
+def _parse_finite_float(value: Any) -> float | None:
     """Return a finite float or None if value is missing or non-numeric."""
     if value is None or isinstance(value, bool):
         return None
@@ -963,12 +963,12 @@ def _parse_finite_float(value: Any) -> Optional[float]:
     return parsed
 
 
-def sanitize_tract_overrides(overrides: Optional[Dict[str, Any]]) -> Dict[str, float]:
+def sanitize_tract_overrides(overrides: dict[str, Any] | None) -> dict[str, float]:
     """Validate and clamp per-tract override inputs to safe numeric bounds."""
     if not isinstance(overrides, dict):
         return {}
 
-    cleaned: Dict[str, float] = {}
+    cleaned: dict[str, float] = {}
 
     capex_val = _parse_finite_float(overrides.get("capex"))
     if capex_val is not None:
@@ -997,7 +997,7 @@ def sanitize_tract_overrides(overrides: Optional[Dict[str, Any]]) -> Dict[str, f
     return cleaned
 
 
-def compute_preset_baseline_totals(anchors: Iterable[str]) -> Dict[str, float]:
+def compute_preset_baseline_totals(anchors: Iterable[str]) -> dict[str, float]:
     """Return raw summed IO_MATRIX preset baselines for the provided anchors."""
     totals = {
         "capex": 0.0,
@@ -1024,7 +1024,7 @@ def compute_preset_baseline_totals(anchors: Iterable[str]) -> Dict[str, float]:
     return totals
 
 
-def compute_sensitivity_band(projection: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
+def compute_sensitivity_band(projection: dict[str, Any]) -> dict[str, dict[str, float]]:
     """Compute Low (0.8x), Base (1.0x), and High (1.2x) sensitivity bands."""
     local_jobs = float(projection.get("primary_jobs_created", 0.0))
     halo_jobs = float(projection.get("halo_total_jobs", 0.0))
@@ -1032,7 +1032,7 @@ def compute_sensitivity_band(projection: Dict[str, Any]) -> Dict[str, Dict[str, 
     halo_tax = float(projection.get("halo_tax", 0.0))
     total_tax = host_tax + halo_tax
 
-    def _band(base_val: float) -> Dict[str, float]:
+    def _band(base_val: float) -> dict[str, float]:
         return {
             "low": round(base_val * SENSITIVITY_LOW_FACTOR, 2),
             "base": round(base_val * SENSITIVITY_BASE_FACTOR, 2),
@@ -1049,20 +1049,20 @@ def compute_sensitivity_band(projection: Dict[str, Any]) -> Dict[str, Dict[str, 
 
 
 def build_sensitivity_summary_df(
-    projection: Dict[str, Any],
+    projection: dict[str, Any],
     focus: str = "local",
 ) -> pd.DataFrame:
     """Build a compact Low / Base / High sensitivity table for UI display."""
     band = projection.get("sensitivity_band") or compute_sensitivity_band(projection)
 
-    def _fmt_jobs(vals: Dict[str, float]) -> Tuple[str, str, str]:
+    def _fmt_jobs(vals: dict[str, float]) -> tuple[str, str, str]:
         return (
             f"{round(vals['low']):,}",
             f"{round(vals['base']):,}",
             f"{round(vals['high']):,}",
         )
 
-    def _fmt_dollars(vals: Dict[str, float]) -> Tuple[str, str, str]:
+    def _fmt_dollars(vals: dict[str, float]) -> tuple[str, str, str]:
         return (
             f"${round(vals['low']):,}",
             f"${round(vals['base']):,}",
@@ -1099,15 +1099,11 @@ def build_sensitivity_summary_df(
 def compute_tract_io_projection(
     geoid: str,
     row_data: Any,
-    anchors: List[str],
-    halo_info: Optional[Dict[str, Any]] = None,
-    overrides: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """Compute Input-Output (I-O) projections with optional inline calibration overrides."""
     anchors: list[str],
     halo_info: dict[str, Any] | None = None,
+    overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute Input-Output (I-O) projections preserving exact multiplier math."""
+    """Compute Input-Output (I-O) projections with optional inline calibration overrides."""
     base_j = float(
         row_data["baseline_jobs"]
         if "baseline_jobs" in row_data and pd.notna(row_data["baseline_jobs"])
@@ -1428,12 +1424,9 @@ def build_scenario_export_records(
     selected_geoid: str,
     selected_region: str,
     scope: str = "active",
-    precomputed_halos: Optional[Dict[str, Dict[str, Any]]] = None,
-    precomputed_projections: Optional[Dict[str, Dict[str, Any]]] = None,
-    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> List[Dict[str, Any]]:
     precomputed_halos: dict[str, dict[str, Any]] | None = None,
     precomputed_projections: dict[str, dict[str, Any]] | None = None,
+    tract_input_overrides: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build exportable scenario records for either the active tract or all simulated tracts."""
     if scope == "all":
@@ -1669,12 +1662,12 @@ def _normalize_modifications_key(
 
 
 def _normalize_overrides_key(
-    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]],
-) -> Tuple[Tuple[str, Tuple[Tuple[str, float], ...]], ...]:
+    tract_input_overrides: dict[str, dict[str, Any]] | None,
+) -> tuple[tuple[str, tuple[tuple[str, float], ...]], ...]:
     """Return a canonical hashable representation of per-tract input overrides."""
     if not isinstance(tract_input_overrides, dict):
         return ()
-    items: List[Tuple[str, Tuple[Tuple[str, float], ...]]] = []
+    items: list[tuple[str, tuple[tuple[str, float], ...]]] = []
     for geoid in sorted(tract_input_overrides.keys(), key=str):
         cleaned = sanitize_tract_overrides(tract_input_overrides[geoid])
         if cleaned:
@@ -1692,9 +1685,7 @@ def get_memoized_scenario_exports(
     precomputed_halos: dict[str, dict[str, Any]] | None = None,
     precomputed_projections: dict[str, dict[str, Any]] | None = None,
     cache_state_key: str = "_scenario_export_payload_cache",
-    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
-    tract_display_names: Optional[Dict[str, str]] = None,
-    data_provenance: Optional[Dict[str, Any]] = None,
+    tract_input_overrides: dict[str, dict[str, Any]] | None = None,
     tract_display_names: dict[str, str] | None = None,
     data_provenance: dict[str, Any] | None = None,
     include_html: bool = False,
@@ -1784,6 +1775,10 @@ def get_memoized_scenario_exports(
 # ---------------------------------------------------------------------------
 
 MAX_URL_QUERY_LENGTH = 1800
+MAX_MODS_PARAM_LENGTH = 4096
+MAX_DECOMPRESSED_MODS_BYTES = 16384
+MAX_MODS_ENTRIES = 200
+MAX_URL_HYDRATION_WARNINGS = 20
 
 ANALYSIS_MODE_OPTIONS: tuple[str, ...] = (
     "Full Spectrum View (All Tracts)",
@@ -1890,11 +1885,22 @@ def _compress_mods_payload(compact_text: str) -> str:
 
 
 def _decompress_mods_payload(encoded: str) -> str:
-    """Decompress a ``z:``-prefixed URL-safe base64 zlib payload."""
+    """Decompress a ``z:``-prefixed URL-safe base64 zlib payload with strict size bounds."""
+    if len(encoded) > MAX_MODS_PARAM_LENGTH:
+        raise ValueError("Encoded 'mods' parameter exceeds maximum allowed length.")
     body = encoded[2:]
     padding = "=" * (-len(body) % 4)
     raw_bytes = base64.urlsafe_b64decode((body + padding).encode("ascii"))
-    return zlib.decompress(raw_bytes).decode("utf-8")
+    decomp = zlib.decompressobj()
+    data = decomp.decompress(raw_bytes, MAX_DECOMPRESSED_MODS_BYTES + 1)
+    if (
+        len(data) > MAX_DECOMPRESSED_MODS_BYTES
+        or decomp.unconsumed_tail
+        or decomp.unused_data
+        or not decomp.eof
+    ):
+        raise ValueError("Decompressed 'mods' payload exceeds size limit or is invalid.")
+    return data.decode("utf-8")
 
 
 def encode_scenario_url_state(
@@ -2000,6 +2006,15 @@ def decode_scenario_url_state(
     )
 
     warnings: list[str] = []
+    suppressed_warnings = 0
+
+    def _add_warning(message: str) -> None:
+        nonlocal suppressed_warnings
+        if len(warnings) < MAX_URL_HYDRATION_WARNINGS:
+            warnings.append(message)
+        else:
+            suppressed_warnings += 1
+
     has_params = any(k in query_params for k in URL_STATE_PARAM_KEYS)
 
     # 1. Region
@@ -2009,7 +2024,7 @@ def decode_scenario_url_state(
         if raw_region in valid_region_set:
             selected_region = raw_region
         else:
-            warnings.append(f"Ignored unrecognized region '{raw_region}'.")
+            _add_warning(f"Ignored unrecognized region '{raw_region}'.")
 
     # 2. Active tract GEOID
     selected_geoid = str(default_geoid)
@@ -2017,7 +2032,7 @@ def decode_scenario_url_state(
     raw_tract = _first_query_value(query_params, "tract")
     if raw_tract is not None:
         if valid_geoid_set is not None and raw_tract not in valid_geoid_set:
-            warnings.append(f"Ignored unknown tract GEOID '{raw_tract}'.")
+            _add_warning(f"Ignored unknown tract GEOID '{raw_tract}'.")
         else:
             selected_geoid = raw_tract
             geoid_from_url = True
@@ -2031,7 +2046,7 @@ def decode_scenario_url_state(
         elif raw_mode in ANALYSIS_MODE_SLUGS:
             analysis_mode = raw_mode
         else:
-            warnings.append(f"Ignored unrecognized map objective '{raw_mode}'.")
+            _add_warning(f"Ignored unrecognized map objective '{raw_mode}'.")
 
     # 4. Base heatmap metric
     base_metric = BASE_METRIC_OPTIONS[0]
@@ -2042,7 +2057,7 @@ def decode_scenario_url_state(
         elif raw_metric in BASE_METRIC_SLUGS:
             base_metric = raw_metric
         else:
-            warnings.append(f"Ignored unrecognized base metric '{raw_metric}'.")
+            _add_warning(f"Ignored unrecognized base metric '{raw_metric}'.")
 
     # 5. Simulated anchors (single-tract `anchors` and/or multi-tract `mods`)
     tract_modifications: dict[str, list[str]] = {}
@@ -2053,43 +2068,55 @@ def decode_scenario_url_state(
             try:
                 decoded_mods_text = _decompress_mods_payload(raw_mods)
             except (binascii.Error, zlib.error, UnicodeDecodeError, ValueError):
-                warnings.append("Ignored malformed or truncated multi-tract 'mods' parameter.")
+                _add_warning("Ignored malformed or truncated multi-tract 'mods' parameter.")
+        elif len(raw_mods.encode("utf-8")) > MAX_DECOMPRESSED_MODS_BYTES:
+            _add_warning("Ignored oversized multi-tract 'mods' parameter.")
         else:
             decoded_mods_text = raw_mods
 
         if decoded_mods_text:
-            for entry in decoded_mods_text.split(";"):
-                entry = entry.strip()
+            entry_count = 0
+            for raw_entry in decoded_mods_text.split(";"):
+                entry = raw_entry.strip()
                 if not entry:
                     continue
+                if entry_count >= MAX_MODS_ENTRIES:
+                    _add_warning(
+                        f"Ignored remaining tract entries beyond the {MAX_MODS_ENTRIES}-entry "
+                        "URL limit."
+                    )
+                    break
+                entry_count += 1
                 if ":" not in entry:
-                    warnings.append(f"Ignored malformed tract entry '{entry}'.")
+                    _add_warning(f"Ignored malformed tract entry '{entry}'.")
                     continue
                 g_part, anchors_part = entry.split(":", 1)
                 g_str = g_part.strip()
                 if not g_str:
-                    warnings.append(f"Ignored malformed tract entry '{entry}'.")
+                    _add_warning(f"Ignored malformed tract entry '{entry}'.")
                     continue
                 if valid_geoid_set is not None and g_str not in valid_geoid_set:
-                    warnings.append(f"Ignored unknown tract GEOID '{g_str}'.")
+                    _add_warning(f"Ignored unknown tract GEOID '{g_str}'.")
                     continue
                 valid_anchors, invalid_anchors = _decode_anchor_tokens(anchors_part.split(","))
-                warnings.extend(
-                    f"Ignored unrecognized anchor '{bad}' for tract '{g_str}'."
-                    for bad in invalid_anchors
-                )
+                for bad in invalid_anchors:
+                    _add_warning(f"Ignored unrecognized anchor '{bad}' for tract '{g_str}'.")
                 if valid_anchors:
                     tract_modifications[g_str] = valid_anchors
 
     raw_anchors = _first_query_value(query_params, "anchors")
     if raw_anchors is not None:
         valid_anchors, invalid_anchors = _decode_anchor_tokens(raw_anchors.split(","))
-        warnings.extend(f"Ignored unrecognized anchor '{bad}'." for bad in invalid_anchors)
+        for bad in invalid_anchors:
+            _add_warning(f"Ignored unrecognized anchor '{bad}'.")
         if valid_anchors:
             if valid_geoid_set is not None and selected_geoid not in valid_geoid_set:
-                warnings.append(f"Ignored anchors for unknown tract GEOID '{selected_geoid}'.")
+                _add_warning(f"Ignored anchors for unknown tract GEOID '{selected_geoid}'.")
             else:
                 tract_modifications[selected_geoid] = valid_anchors
+
+    if suppressed_warnings > 0:
+        warnings.append(f"Additional URL parameter warnings ({suppressed_warnings}) were omitted.")
 
     return {
         "has_params": has_params,
