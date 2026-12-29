@@ -57,6 +57,7 @@ from simulation_utils import (
     FEATURE_OPTIONS,
     IO_MATRIX,
     OSM_TAGS,
+    apply_recommended_anchor,
     build_halo_breakdown_df,
     build_io_breakdown_df,
     build_phase_timeline_df,
@@ -67,6 +68,7 @@ from simulation_utils import (
     compute_tract_io_projection,
     filter_counterfactual_tracts,
     get_memoized_scenario_exports,
+    recommend_tract_anchors,
     resolve_region_geoid,
 )
 
@@ -3173,56 +3175,17 @@ def main() -> None:
         else:
             trend_word, trend_color = "Rapid Economic Expansion", "green"
 
-        has_med = any(
-            x in detected_features for x in ["Hospital", "Clinic", "Dentist", "Doctors", "Pharmacy"]
-        )
-        has_food = any(x in detected_features for x in ["Supermarket", "Convenience", "Mall"])
-        has_edu = any(x in detected_features for x in ["University", "College"])
-        has_fin = any(x in detected_features for x in ["Bank"])
-
-        if base_j > 3000:
-            if has_med and not has_edu:
-                likely_anchor, dream_anchor = (
-                    "Medium / Regional-Scale College / University",
-                    "Large / Enterprise Mega-Scale Tech Campus",
-                )
-            elif has_edu and not has_med:
-                likely_anchor, dream_anchor = (
-                    "Medium / Regional Hospital",
-                    "Large / Enterprise Mega-Scale Advanced Manufacturing",
-                )
-            else:
-                likely_anchor, dream_anchor = (
-                    "Medium / Regional Bus Rapid Transit (BRT)",
-                    "Large / Enterprise Smart Freight Corridor",
-                )
-        elif base_j > 800:
-            if has_food and has_fin:
-                likely_anchor, dream_anchor = (
-                    "Small / Community-Scale Childcare Facility",
-                    "Medium / Regional Hospital",
-                )
-            elif has_food and not has_fin:
-                likely_anchor, dream_anchor = (
-                    "Small / Community-Scale Bank",
-                    "Medium / Regional-Scale Tech / R&D Campus",
-                )
-            else:
-                likely_anchor, dream_anchor = (
-                    "Small / Community-Scale Grocery Store",
-                    "Large / Enterprise Mega-Scale Hospital",
-                )
-        else:
-            if has_food:
-                likely_anchor, dream_anchor = (
-                    "Small / Community EV Charging Hub",
-                    "Medium / Regional-Scale Advanced Manufacturing",
-                )
-            else:
-                likely_anchor, dream_anchor = (
-                    "Small / Community-Scale Childcare",
-                    "Small / Community-Scale Bank",
-                )
+        likely_anchor, dream_anchor = recommend_tract_anchors(base_j, detected_features)
+        current_mods = list(st.session_state.tract_modifications.get(primary_geoid, []))
+        multiselect_key = f"sim_anchors_{primary_geoid}"
+        synced_mods_key = f"_sim_anchors_synced_{primary_geoid}"
+        valid_current_mods = [anchor for anchor in current_mods if anchor in FEATURE_OPTIONS]
+        if (
+            multiselect_key not in st.session_state
+            or st.session_state.get(synced_mods_key) != valid_current_mods
+        ):
+            st.session_state[multiselect_key] = list(valid_current_mods)
+            st.session_state[synced_mods_key] = list(valid_current_mods)
 
         col_info, col_controls = st.columns([1, 1.2])
 
@@ -3258,35 +3221,110 @@ def main() -> None:
                         "*No major commercial anchors detected via OpenStreetMap in this census tract.*"
                     ]
                 )
-            st.success(f"**Suggested Next Anchor (Based on Local Amenity Gaps):** {likely_anchor}")
-            st.info(f"**Long-Term Catalyst Scenario:** {dream_anchor}")
+
+            likely_applied = likely_anchor in current_mods
+            dream_applied = dream_anchor in current_mods
+
+            likely_callout_col, likely_btn_col = st.columns([1.5, 1], vertical_alignment="center")
+            with likely_callout_col:
+                st.success(
+                    f"**Suggested Next Anchor (Based on Local Amenity Gaps):** {likely_anchor}"
+                )
+            with likely_btn_col:
+                apply_likely_clicked = st.button(
+                    "Already Applied" if likely_applied else "Apply Next Anchor",
+                    key=f"apply_next_anchor_{primary_geoid}",
+                    type="primary" if not likely_applied else "secondary",
+                    disabled=likely_applied,
+                    width="stretch",
+                    help=(
+                        f"'{likely_anchor}' is already deployed in {selected_display_name}."
+                        if likely_applied
+                        else f"Add '{likely_anchor}' to {selected_display_name} (GEOID {primary_geoid})."
+                    ),
+                )
+
+            dream_callout_col, dream_btn_col = st.columns([1.5, 1], vertical_alignment="center")
+            with dream_callout_col:
+                st.info(f"**Long-Term Catalyst Scenario:** {dream_anchor}")
+            with dream_btn_col:
+                apply_dream_clicked = st.button(
+                    "Already Applied" if dream_applied else "Apply Catalyst Scenario",
+                    key=f"apply_catalyst_scenario_{primary_geoid}",
+                    disabled=dream_applied,
+                    width="stretch",
+                    help=(
+                        f"'{dream_anchor}' is already deployed in {selected_display_name}."
+                        if dream_applied
+                        else f"Add '{dream_anchor}' to {selected_display_name} (GEOID {primary_geoid})."
+                    ),
+                )
+
+            if apply_likely_clicked:
+                updated, _ = apply_recommended_anchor(
+                    st.session_state.tract_modifications,
+                    primary_geoid,
+                    likely_anchor,
+                )
+                st.session_state.pop(synced_mods_key, None)
+                status_msg = (
+                    f"Applied '{likely_anchor}' to {selected_display_name} (GEOID {primary_geoid}) "
+                    f"with {len(updated)} deployed anchor(s)."
+                )
+                st.session_state.sim_status_message = status_msg
+                queue_live_announcement("econ_pending_sim_status", status_msg)
+                st.rerun()
+
+            if apply_dream_clicked:
+                updated, _ = apply_recommended_anchor(
+                    st.session_state.tract_modifications,
+                    primary_geoid,
+                    dream_anchor,
+                )
+                st.session_state.pop(synced_mods_key, None)
+                status_msg = (
+                    f"Applied '{dream_anchor}' to {selected_display_name} (GEOID {primary_geoid}) "
+                    f"with {len(updated)} deployed anchor(s)."
+                )
+                st.session_state.sim_status_message = status_msg
+                queue_live_announcement("econ_pending_sim_status", status_msg)
+                st.rerun()
 
         with col_controls:
-            current_mods = st.session_state.tract_modifications.get(primary_geoid, [])
             with st.form(key=f"sim_form_{primary_geoid}"):
                 selected_adds = st.multiselect(
                     "Select Anchors to Deploy:",
                     options=FEATURE_OPTIONS,
-                    default=current_mods,
+                    key=multiselect_key,
                     help="Pick one or more civic, commercial, or transit investments to simulate in this tract.",
                 )
                 c1, c2 = st.columns([1, 1])
-                run_sim = c1.form_submit_button("Load Simulation")
-                clear_sim = c2.form_submit_button("Clear Tract")
+                run_sim = c1.form_submit_button("Load Simulation", width="stretch")
+                clear_sim = c2.form_submit_button("Clear Tract", width="stretch")
 
             if run_sim:
-                st.session_state.tract_modifications[primary_geoid] = list(selected_adds)
-                st.session_state.sim_status_message = (
+                updated_adds = list(selected_adds)
+                st.session_state.tract_modifications[primary_geoid] = updated_adds
+                st.session_state[synced_mods_key] = list(updated_adds)
+                status_msg = (
                     f"Simulation loaded for {selected_display_name} (GEOID {primary_geoid}) "
-                    f"with {len(selected_adds)} deployed anchor(s)."
+                    f"with {len(updated_adds)} deployed anchor(s)."
                 )
+                st.session_state.sim_status_message = status_msg
+                queue_live_announcement("econ_pending_sim_status", status_msg)
                 st.rerun()
             if clear_sim:
                 st.session_state.tract_modifications[primary_geoid] = []
-                st.session_state.sim_status_message = (
+                st.session_state.pop(synced_mods_key, None)
+                status_msg = (
                     f"Simulation cleared for {selected_display_name} (GEOID {primary_geoid})."
                 )
+                st.session_state.sim_status_message = status_msg
+                queue_live_announcement("econ_pending_sim_status", status_msg)
                 st.rerun()
+
+            if st.session_state.sim_status_message:
+                st.caption(st.session_state.sim_status_message)
 
             # --- IN-SESSION SCENARIO SNAPSHOT CONTROLS ---
             render_heading("Scenario Snapshots", level=3, emoji="💾")
