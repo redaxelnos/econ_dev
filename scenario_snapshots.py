@@ -9,8 +9,9 @@ import html
 import itertools
 import json
 import re
-from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from typing import Any
 
 import geopandas as gpd
 import pandas as pd
@@ -31,7 +32,7 @@ MAX_SCENARIO_NAME_LEN = 120
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 # Ordered core I-O metrics for side-by-side comparison and delta computation.
-COMPARISON_METRIC_SPECS: List[Tuple[str, str]] = [
+COMPARISON_METRIC_SPECS: list[tuple[str, str]] = [
     ("capex_millions", "CapEx ($M)"),
     ("construction_jobs", "Construction Jobs"),
     ("direct_jobs", "Direct Jobs"),
@@ -50,16 +51,16 @@ COMPARISON_METRIC_SPECS: List[Tuple[str, str]] = [
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def normalize_tract_modifications(
-    tract_modifications: Optional[Dict[str, Iterable[str]]],
-) -> Dict[str, List[str]]:
+    tract_modifications: dict[str, Iterable[str]] | None,
+) -> dict[str, list[str]]:
     """Return a deep-copied dict of {geoid_str: [anchor, ...]} containing only IO_MATRIX anchors."""
     if not isinstance(tract_modifications, dict):
         return {}
-    normalized: Dict[str, List[str]] = {}
+    normalized: dict[str, list[str]] = {}
     for geoid, anchors in tract_modifications.items():
         if not anchors:
             continue
@@ -76,7 +77,7 @@ def normalize_tract_modifications(
 def build_intervention_marker_labels(
     tract_label: str,
     mods: Iterable[str],
-) -> Tuple[str, str, str]:
+) -> tuple[str, str, str]:
     """Return ``(popup_html, tooltip_html, alt_text)`` for a Folium intervention marker.
 
     ``popup_html`` and ``tooltip_html`` escape ``tract_label`` and every anchor name
@@ -94,13 +95,13 @@ def build_intervention_marker_labels(
 
 
 def save_scenario_snapshot(
-    snapshots: Dict[str, Dict[str, Any]],
+    snapshots: dict[str, dict[str, Any]],
     name: str,
-    tract_modifications: Optional[Dict[str, Iterable[str]]],
-    created_at: Optional[str] = None,
+    tract_modifications: dict[str, Iterable[str]] | None,
+    created_at: str | None = None,
     *,
-    existing_lower: Optional[Dict[str, str]] = None,
-) -> Tuple[bool, str]:
+    existing_lower: dict[str, str] | None = None,
+) -> tuple[bool, str]:
     """Save a deep-copied named scenario snapshot into ``snapshots`` without overwriting.
 
     Returns ``(ok, message)``. Rejects empty/whitespace-only, overly long, or duplicate names
@@ -142,9 +143,9 @@ def save_scenario_snapshot(
 
 
 def load_scenario_snapshot(
-    snapshots: Dict[str, Dict[str, Any]],
+    snapshots: dict[str, dict[str, Any]],
     name: str,
-) -> Optional[Dict[str, List[str]]]:
+) -> dict[str, list[str]] | None:
     """Return a deep copy of a saved scenario's ``tract_modifications``, or None if missing."""
     snapshot = snapshots.get(name)
     if not snapshot:
@@ -153,9 +154,9 @@ def load_scenario_snapshot(
 
 
 def delete_scenario_snapshot(
-    snapshots: Dict[str, Dict[str, Any]],
+    snapshots: dict[str, dict[str, Any]],
     name: str,
-) -> Tuple[bool, str]:
+) -> tuple[bool, str]:
     """Delete a saved scenario snapshot by exact name."""
     if name not in snapshots:
         return False, f"Scenario '{name}' was not found."
@@ -163,7 +164,7 @@ def delete_scenario_snapshot(
     return True, f"Deleted scenario snapshot '{name}'."
 
 
-def _format_anchors_summary(tract_modifications: Dict[str, List[str]]) -> str:
+def _format_anchors_summary(tract_modifications: dict[str, list[str]]) -> str:
     """Format tract anchor assignments into a concise readable string for tables/CSV."""
     if not tract_modifications:
         return "None (No Anchors)"
@@ -177,8 +178,8 @@ def _format_anchors_summary(tract_modifications: Dict[str, List[str]]) -> str:
 
 def compute_scenario_portfolio(
     gdf_mapped: gpd.GeoDataFrame,
-    tract_modifications: Optional[Dict[str, Iterable[str]]],
-) -> Dict[str, Any]:
+    tract_modifications: dict[str, Iterable[str]] | None,
+) -> dict[str, Any]:
     """Aggregate tract-level and multi-tract portfolio I-O totals for a scenario.
 
     Uses ``compute_tract_io_projection`` for every modified tract so formulas
@@ -186,7 +187,7 @@ def compute_scenario_portfolio(
     """
     mods = normalize_tract_modifications(tract_modifications)
 
-    totals: Dict[str, Any] = {
+    totals: dict[str, Any] = {
         "modified_tract_count": 0,
         "anchor_count": 0,
         "anchors_summary": _format_anchors_summary(mods),
@@ -213,8 +214,8 @@ def compute_scenario_portfolio(
         return totals
 
     spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
-    geoid_to_pos: Dict[str, int] = spatial_lookup["geoid_to_pos"]
-    housing_pcts: List[float] = []
+    geoid_to_pos: dict[str, int] = spatial_lookup["geoid_to_pos"]
+    housing_pcts: list[float] = []
 
     for geoid in sorted(mods.keys()):
         anchors = mods[geoid]
@@ -289,20 +290,20 @@ def compute_scenario_portfolio(
 
 def build_scenario_comparison(
     gdf_mapped: gpd.GeoDataFrame,
-    snapshots: Dict[str, Dict[str, Any]],
+    snapshots: dict[str, dict[str, Any]],
     baseline_name: str,
-    comparison_names: Optional[List[str]] = None,
-) -> Dict[str, Any]:
+    comparison_names: list[str] | None = None,
+) -> dict[str, Any]:
     """Build side-by-side comparison records, display DataFrame, and per-tract breakdowns."""
     if baseline_name not in snapshots:
         raise KeyError(f"Baseline scenario '{baseline_name}' does not exist.")
 
-    ordered_names: List[str] = [baseline_name]
+    ordered_names: list[str] = [baseline_name]
     for name in comparison_names or []:
         if name in snapshots and name != baseline_name and name not in ordered_names:
             ordered_names.append(name)
 
-    portfolios: Dict[str, Dict[str, Any]] = {}
+    portfolios: dict[str, dict[str, Any]] = {}
     for name in ordered_names:
         snap = snapshots[name]
         portfolios[name] = compute_scenario_portfolio(
@@ -310,15 +311,15 @@ def build_scenario_comparison(
         )
 
     base_port = portfolios[baseline_name]
-    comparison_records: List[Dict[str, Any]] = []
-    tract_breakdowns_by_scenario: Dict[str, pd.DataFrame] = {}
+    comparison_records: list[dict[str, Any]] = []
+    tract_breakdowns_by_scenario: dict[str, pd.DataFrame] = {}
 
     for name in ordered_names:
         snap = snapshots[name]
         port = portfolios[name]
         is_baseline = name == baseline_name
 
-        record: Dict[str, Any] = {
+        record: dict[str, Any] = {
             "scenario_name": name,
             "role": "Baseline" if is_baseline else "Comparison",
             "baseline_scenario": baseline_name,
@@ -341,7 +342,7 @@ def build_scenario_comparison(
         tract_breakdowns_by_scenario[name] = pd.DataFrame(port["tract_breakdowns"])
 
     # Build a clean side-by-side display DataFrame (rows = metrics, columns = scenarios + deltas)
-    metric_rows: List[Dict[str, Any]] = [
+    metric_rows: list[dict[str, Any]] = [
         {
             "Metric": "Modified Tracts",
             baseline_name: base_port["modified_tract_count"],
@@ -376,7 +377,7 @@ def build_scenario_comparison(
     ]
 
     for metric_key, metric_label in COMPARISON_METRIC_SPECS:
-        row: Dict[str, Any] = {
+        row: dict[str, Any] = {
             "Metric": metric_label,
             baseline_name: base_port[metric_key],
         }
@@ -401,7 +402,7 @@ def build_scenario_comparison(
     }
 
 
-def export_comparison_csv(comparison_records: List[Dict[str, Any]]) -> str:
+def export_comparison_csv(comparison_records: list[dict[str, Any]]) -> str:
     """Serialize scenario comparison records (totals + deltas) to a UTF-8 CSV string."""
     if not comparison_records:
         return ""
@@ -411,9 +412,9 @@ def export_comparison_csv(comparison_records: List[Dict[str, Any]]) -> str:
 
 def export_scenarios_json(
     gdf_mapped: gpd.GeoDataFrame,
-    snapshots: Dict[str, Dict[str, Any]],
-    selected_names: Optional[List[str]] = None,
-    portfolios: Optional[Dict[str, Dict[str, Any]]] = None,
+    snapshots: dict[str, dict[str, Any]],
+    selected_names: list[str] | None = None,
+    portfolios: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Serialize scenario definitions and computed portfolio metrics to a JSON bundle."""
     names_to_export = (
@@ -452,8 +453,8 @@ def export_scenarios_json(
 
 def import_scenarios_json(
     raw_json_text: str,
-    existing_snapshots: Dict[str, Dict[str, Any]],
-) -> Tuple[Dict[str, Dict[str, Any]], List[str], List[str]]:
+    existing_snapshots: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
     """Parse and restore scenario snapshots from an exported JSON bundle.
 
     Does not mutate ``existing_snapshots`` in place; returns
@@ -492,8 +493,8 @@ def import_scenarios_json(
 
     updated = copy.deepcopy(existing_snapshots)
     existing_lower = {k.strip().lower(): k for k in updated}
-    imported_names: List[str] = []
-    warnings: List[str] = []
+    imported_names: list[str] = []
+    warnings: list[str] = []
 
     for idx, item in enumerate(raw_scenarios):
         if len(updated) >= MAX_SCENARIOS:
@@ -529,15 +530,15 @@ def import_scenarios_json(
                 f"only the first {MAX_TRACTS_PER_SCENARIO} tract entries were processed."
             )
 
-        cleaned_mods: Dict[str, List[str]] = {}
-        unknown_anchors: List[str] = []
+        cleaned_mods: dict[str, list[str]] = {}
+        unknown_anchors: list[str] = []
         duplicate_anchor_count = 0
         capped_anchor_tracts = 0
         for geoid, anchors in itertools.islice(raw_mods.items(), MAX_TRACTS_PER_SCENARIO):
             if not isinstance(anchors, list):
                 continue
             seen_anchors: set[str] = set()
-            valid_list: List[str] = []
+            valid_list: list[str] = []
             tract_capped = False
             for anchor in anchors:
                 anchor_str = str(anchor)

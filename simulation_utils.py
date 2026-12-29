@@ -5,8 +5,9 @@ import json
 import re
 import urllib.parse
 import zlib
-from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Mapping, MutableMapping, Optional, Set, Tuple
+from collections.abc import Iterable, Mapping, MutableMapping
+from datetime import UTC, datetime
+from typing import Any
 
 import geopandas as gpd
 import numpy as np
@@ -363,9 +364,9 @@ _FINANCIAL_AMENITIES = frozenset({"Bank"})
 
 
 def recommend_tract_anchors(
-    baseline_jobs: Optional[float],
-    detected_features: Optional[Iterable[str]],
-) -> Tuple[str, str]:
+    baseline_jobs: float | None,
+    detected_features: Iterable[str] | None,
+) -> tuple[str, str]:
     """Return canonical ``(likely_anchor, dream_anchor)`` keys from ``FEATURE_OPTIONS``.
 
     Both returned strings are guaranteed to exist in ``FEATURE_OPTIONS`` and ``IO_MATRIX``.
@@ -422,10 +423,10 @@ def recommend_tract_anchors(
 
 
 def apply_recommended_anchor(
-    tract_modifications: MutableMapping[str, List[str]],
+    tract_modifications: MutableMapping[str, list[str]],
     geoid: str,
     anchor: str,
-) -> Tuple[List[str], bool]:
+) -> tuple[list[str], bool]:
     """Idempotently deploy a canonical anchor onto a tract in ``tract_modifications``.
 
     Returns ``(updated_anchors, was_added)``. Raises ``ValueError`` if ``anchor`` is not
@@ -447,10 +448,10 @@ def make_loader_status(
     source: str,
     ok: bool,
     partial: bool = False,
-    error: Optional[str] = None,
+    error: str | None = None,
     record_count: int = 0,
     skipped: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Return a plain, @st.cache_data-serializable status dictionary."""
     return {
         "source": source,
@@ -462,7 +463,7 @@ def make_loader_status(
     }
 
 
-def _clean_error_message(error: Optional[str], max_len: int = 180) -> str:
+def _clean_error_message(error: str | None, max_len: int = 180) -> str:
     """Strip HTML tags, collapse whitespace, and truncate overly verbose API error bodies."""
     if not error:
         return "Unknown error"
@@ -475,7 +476,7 @@ def _clean_error_message(error: Optional[str], max_len: int = 180) -> str:
     return cleaned or "Unknown error"
 
 
-def format_status_warning(status: Dict[str, Any]) -> Optional[str]:
+def format_status_warning(status: dict[str, Any]) -> str | None:
     """Return a human-readable warning banner message if a loader failed or partially loaded."""
     if not status or status.get("skipped"):
         return None
@@ -496,7 +497,7 @@ def format_status_warning(status: Dict[str, Any]) -> Optional[str]:
     )
 
 
-def fetch_permit_data() -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_permit_data() -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
     """Fetch Pittsburgh commercial permit data from WPRDC with explicit error reporting."""
     source = "WPRDC Commercial Permits"
     wprdc_url = "https://data.wprdc.org/api/3/action/datastore_search"
@@ -552,8 +553,8 @@ def _is_osm_empty_response(exc: Exception, ox_module: Any) -> bool:
 
 
 def fetch_osm_regional(
-    query_str: Optional[str], ox_module: Any
-) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+    query_str: str | None, ox_module: Any
+) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
     """Fetch regional OpenStreetMap amenities with explicit error vs empty handling."""
     source = "OpenStreetMap (Regional)"
     if not query_str:
@@ -583,7 +584,7 @@ def fetch_osm_regional(
         raise
 
 
-def fetch_osm_tract(wkt_polygon: str, ox_module: Any) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_osm_tract(wkt_polygon: str, ox_module: Any) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
     """Fetch tract-level OpenStreetMap amenities with explicit error vs empty handling."""
     source = "OpenStreetMap (Tract)"
     try:
@@ -612,7 +613,7 @@ def fetch_osm_tract(wkt_polygon: str, ox_module: Any) -> Tuple[gpd.GeoDataFrame,
         raise
 
 
-def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_federal_boundaries(layer_type: str) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
     """Fetch paginated ArcGIS QCT or OZ boundaries and report full, partial, or failed status."""
     source = "ArcGIS HUD QCT" if layer_type == "QCT" else "ArcGIS Opportunity Zones"
     url = (
@@ -623,9 +624,9 @@ def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[st
     out_fields = "GEOID,TRACT,NAME" if layer_type == "QCT" else "TRACT,STATE_NAME"
     where_clause = "GEOID LIKE '42%'" if layer_type == "QCT" else "TRACT LIKE '42%'"
 
-    all_features: List[Dict[str, Any]] = []
+    all_features: list[dict[str, Any]] = []
     offset = 0
-    error_msg: Optional[str] = None
+    error_msg: str | None = None
 
     while offset < 4000:
         params = {
@@ -701,7 +702,7 @@ def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[st
     )
 
 
-def compute_percentile_bounds(series: pd.Series) -> Tuple[float, float]:
+def compute_percentile_bounds(series: pd.Series) -> tuple[float, float]:
     """Compute clipped 5th and 95th percentile bounds for choropleth coloring."""
     clean = pd.to_numeric(series, errors="coerce").dropna()
     if clean.empty:
@@ -713,7 +714,7 @@ def compute_percentile_bounds(series: pd.Series) -> Tuple[float, float]:
     return vmin, vmax
 
 
-def clamp_value(value: Any, vmin: float, vmax: float) -> Optional[float]:
+def clamp_value(value: Any, vmin: float, vmax: float) -> float | None:
     """Clamp numeric value into [vmin, vmax], returning None for missing/NaN inputs."""
     if value is None:
         return None
@@ -726,7 +727,7 @@ def clamp_value(value: Any, vmin: float, vmax: float) -> Optional[float]:
     return max(vmin, min(vmax, numeric))
 
 
-def resolve_region_geoid(gdf_mapped: gpd.GeoDataFrame, coords: List[float]) -> Optional[str]:
+def resolve_region_geoid(gdf_mapped: gpd.GeoDataFrame, coords: list[float]) -> str | None:
     """Resolve the tract GEOID containing [lat, lon], falling back to the nearest centroid."""
     if gdf_mapped is None or gdf_mapped.empty or "GEOID" not in gdf_mapped.columns:
         return None
@@ -749,7 +750,7 @@ def resolve_region_geoid(gdf_mapped: gpd.GeoDataFrame, coords: List[float]) -> O
     return str(gdf_mapped.loc[nearest_idx, "GEOID"])
 
 
-def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> Tuple[List[str], Dict[str, str]]:
+def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> tuple[list[str], dict[str, str]]:
     """Build sorted GEOID list and searchable human-readable labels."""
     if gdf_mapped is None or gdf_mapped.empty or "GEOID" not in gdf_mapped.columns:
         return [], {}
@@ -757,7 +758,7 @@ def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> Tuple[List[str], Dict[st
     has_namelsad = "NAMELSAD" in gdf_mapped.columns
     has_name = "NAME" in gdf_mapped.columns
 
-    labels: Dict[str, str] = {}
+    labels: dict[str, str] = {}
     for _, row in gdf_mapped.iterrows():
         geoid = str(row["GEOID"])
         if has_namelsad and pd.notna(row["NAMELSAD"]):
@@ -771,7 +772,7 @@ def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> Tuple[List[str], Dict[st
     return sorted_geoids, labels
 
 
-def build_spillover_spatial_lookup(gdf_mapped: Optional[gpd.GeoDataFrame]) -> Dict[str, Any]:
+def build_spillover_spatial_lookup(gdf_mapped: gpd.GeoDataFrame | None) -> dict[str, Any]:
     """Build an O(1) string-GEOID position map and STRtree spatial index for spillover queries."""
     if gdf_mapped is None or gdf_mapped.empty:
         return {
@@ -781,7 +782,7 @@ def build_spillover_spatial_lookup(gdf_mapped: Optional[gpd.GeoDataFrame]) -> Di
         }
 
     geoid_values = [str(val) for val in gdf_mapped["GEOID"].tolist()]
-    geoid_to_pos: Dict[str, int] = {}
+    geoid_to_pos: dict[str, int] = {}
     for pos, geoid in enumerate(geoid_values):
         geoid_to_pos.setdefault(geoid, pos)
 
@@ -795,9 +796,9 @@ def build_spillover_spatial_lookup(gdf_mapped: Optional[gpd.GeoDataFrame]) -> Di
 def compute_spillover_halo(
     gdf_mapped: gpd.GeoDataFrame,
     primary_geoid: str,
-    anchors: List[str],
-    spatial_lookup: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    anchors: list[str],
+    spatial_lookup: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Compute topology zone type, halo radius, and intersecting spillover tract GEOIDs."""
     result = {
         "base_radius_m": 0,
@@ -825,8 +826,8 @@ def compute_spillover_halo(
     lookup = (
         spatial_lookup if spatial_lookup is not None else build_spillover_spatial_lookup(gdf_mapped)
     )
-    geoid_to_pos: Dict[str, int] = lookup["geoid_to_pos"]
-    geoid_values: List[str] = lookup["geoid_values"]
+    geoid_to_pos: dict[str, int] = lookup["geoid_to_pos"]
+    geoid_values: list[str] = lookup["geoid_values"]
     sindex = lookup["sindex"]
 
     primary_geoid_str = str(primary_geoid)
@@ -857,7 +858,7 @@ def compute_spillover_halo(
             .iloc[0]
         )
         if sindex is None:
-            spillover_geoids: List[str] = []
+            spillover_geoids: list[str] = []
         else:
             matched_positions = sindex.query(buffer_4326, predicate="intersects")
             spillover_geoids = [
@@ -887,8 +888,8 @@ def compute_spillover_halo(
 
 def compute_multi_tract_spillover(
     gdf_mapped: gpd.GeoDataFrame,
-    tract_modifications: Dict[str, List[str]],
-) -> Tuple[List[str], List[str]]:
+    tract_modifications: dict[str, list[str]],
+) -> tuple[list[str], list[str]]:
     """Return (simulated_geoids, spillover_geoids) across all tracts with deployed anchors."""
     simulated_geoids = [str(g) for g, mods in tract_modifications.items() if mods]
     simulated_set = set(simulated_geoids)
@@ -913,10 +914,10 @@ def compute_multi_tract_spillover(
 
 def filter_counterfactual_tracts(
     gdf_mapped: gpd.GeoDataFrame,
-    simulated_geoids: List[str],
-    spillover_geoids: List[str],
+    simulated_geoids: list[str],
+    spillover_geoids: list[str],
     focus_mode: str,
-) -> Tuple[gpd.GeoDataFrame, bool]:
+) -> tuple[gpd.GeoDataFrame, bool]:
     """Filter tracts for Counterfactual Simulation mode.
 
     Returns (filtered_gdf, used_fallback_all) where used_fallback_all is True when
@@ -938,9 +939,9 @@ def filter_counterfactual_tracts(
 def compute_tract_io_projection(
     geoid: str,
     row_data: Any,
-    anchors: List[str],
-    halo_info: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    anchors: list[str],
+    halo_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Compute Input-Output (I-O) projections preserving exact multiplier math."""
     base_j = float(
         row_data["baseline_jobs"]
@@ -969,9 +970,9 @@ def compute_tract_io_projection(
     has_transit = False
     max_build_years = 1
     job_categories = set()
-    dream_flags: List[str] = []
-    stretch_flags: List[str] = []
-    plausible_flags: List[str] = []
+    dream_flags: list[str] = []
+    stretch_flags: list[str] = []
+    plausible_flags: list[str] = []
 
     if anchors:
         for anchor_name in anchors:
@@ -1124,7 +1125,7 @@ def compute_tract_io_projection(
     }
 
 
-def build_io_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
+def build_io_breakdown_df(projection: dict[str, Any]) -> pd.DataFrame:
     """Build DataFrame for the interactive I-O job breakdown chart."""
     rows = [
         {"Category": "Direct (Local)", "Projected Jobs": round(projection["tot_direct"], 1)},
@@ -1145,7 +1146,7 @@ def build_io_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("Category")
 
 
-def build_halo_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
+def build_halo_breakdown_df(projection: dict[str, Any]) -> pd.DataFrame:
     """Build DataFrame for the regional halo spillover job breakdown chart."""
     rows = [
         {
@@ -1164,7 +1165,7 @@ def build_halo_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("Spillover Channel")
 
 
-def build_phase_timeline_df(projection: Dict[str, Any]) -> pd.DataFrame:
+def build_phase_timeline_df(projection: dict[str, Any]) -> pd.DataFrame:
     """Build multi-year phased workforce timeline DataFrame for Years 0 through Maturation."""
     max_build = int(projection["max_build_years"])
     tot_const = int(projection["tot_const"])
@@ -1209,13 +1210,13 @@ def build_phase_timeline_df(projection: Dict[str, Any]) -> pd.DataFrame:
 
 def build_scenario_export_records(
     gdf_mapped: gpd.GeoDataFrame,
-    tract_modifications: Dict[str, List[str]],
+    tract_modifications: dict[str, list[str]],
     selected_geoid: str,
     selected_region: str,
     scope: str = "active",
-    precomputed_halos: Optional[Dict[str, Dict[str, Any]]] = None,
-    precomputed_projections: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> List[Dict[str, Any]]:
+    precomputed_halos: dict[str, dict[str, Any]] | None = None,
+    precomputed_projections: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Build exportable scenario records for either the active tract or all simulated tracts."""
     if scope == "all":
         target_geoids = sorted(str(g) for g, mods in tract_modifications.items() if mods)
@@ -1224,9 +1225,9 @@ def build_scenario_export_records(
     else:
         target_geoids = [str(selected_geoid)]
 
-    spatial_lookup: Optional[Dict[str, Any]] = None
-    geoid_to_pos: Optional[Dict[str, int]] = None
-    records: List[Dict[str, Any]] = []
+    spatial_lookup: dict[str, Any] | None = None
+    geoid_to_pos: dict[str, int] | None = None
+    records: list[dict[str, Any]] = []
     for geoid in target_geoids:
         proj = precomputed_projections.get(geoid) if precomputed_projections is not None else None
         if proj is None:
@@ -1334,7 +1335,7 @@ def sanitize_dataframe_for_csv(df: pd.DataFrame) -> pd.DataFrame:
     return sanitized
 
 
-def export_scenario_csv(records: List[Dict[str, Any]]) -> str:
+def export_scenario_csv(records: list[dict[str, Any]]) -> str:
     """Serialize scenario export records to a flat CSV string."""
     flat_rows = []
     for rec in records:
@@ -1349,13 +1350,13 @@ def export_scenario_csv(records: List[Dict[str, Any]]) -> str:
 
 
 def export_scenario_json(
-    records: List[Dict[str, Any]],
+    records: list[dict[str, Any]],
     selected_region: str,
     scope: str,
 ) -> str:
     """Serialize scenario export records with summary metadata to a JSON string."""
     payload = {
-        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "exported_at": datetime.now(UTC).isoformat(),
         "scope": scope,
         "selected_region": selected_region,
         "tract_count": len(records),
@@ -1373,12 +1374,12 @@ def export_scenario_json(
 
 
 def _normalize_modifications_key(
-    tract_modifications: Optional[Dict[str, Iterable[str]]],
-) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
+    tract_modifications: dict[str, Iterable[str]] | None,
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """Return a canonical hashable representation of tract modifications."""
     if not isinstance(tract_modifications, dict):
         return ()
-    items: List[Tuple[str, Tuple[str, ...]]] = []
+    items: list[tuple[str, tuple[str, ...]]] = []
     for geoid in sorted(tract_modifications.keys(), key=str):
         anchors = tract_modifications[geoid]
         if not anchors:
@@ -1392,17 +1393,17 @@ def _normalize_modifications_key(
 def get_memoized_scenario_exports(
     session_state: MutableMapping[str, Any],
     gdf_mapped: gpd.GeoDataFrame,
-    tract_modifications: Dict[str, List[str]],
+    tract_modifications: dict[str, list[str]],
     selected_geoid: str,
     selected_region: str,
     scope: str = "active",
-    precomputed_halos: Optional[Dict[str, Dict[str, Any]]] = None,
-    precomputed_projections: Optional[Dict[str, Dict[str, Any]]] = None,
+    precomputed_halos: dict[str, dict[str, Any]] | None = None,
+    precomputed_projections: dict[str, dict[str, Any]] | None = None,
     cache_state_key: str = "_scenario_export_payload_cache",
-    tract_display_names: Optional[Dict[str, str]] = None,
-    data_provenance: Optional[Dict[str, Any]] = None,
+    tract_display_names: dict[str, str] | None = None,
+    data_provenance: dict[str, Any] | None = None,
     include_html: bool = False,
-) -> Tuple[Any, ...]:
+) -> tuple[Any, ...]:
     """Return memoized scenario export payloads keyed by export inputs.
 
     Returns ``(records, csv_payload, json_payload)`` by default for backwards
@@ -1487,7 +1488,7 @@ def get_memoized_scenario_exports(
 
 MAX_URL_QUERY_LENGTH = 1800
 
-ANALYSIS_MODE_OPTIONS: Tuple[str, ...] = (
+ANALYSIS_MODE_OPTIONS: tuple[str, ...] = (
     "Full Spectrum View (All Tracts)",
     "Severely Disadvantaged Focus",
     "Turnaround Target Focus",
@@ -1495,29 +1496,29 @@ ANALYSIS_MODE_OPTIONS: Tuple[str, ...] = (
     "Counterfactual Simulation",
 )
 
-ANALYSIS_MODE_SLUGS: Dict[str, str] = {
+ANALYSIS_MODE_SLUGS: dict[str, str] = {
     "Full Spectrum View (All Tracts)": "full",
     "Severely Disadvantaged Focus": "disadvantaged",
     "Turnaround Target Focus": "turnaround",
     "High-Growth Scaling Focus": "growth",
     "Counterfactual Simulation": "simulation",
 }
-_SLUG_TO_ANALYSIS_MODE: Dict[str, str] = {v: k for k, v in ANALYSIS_MODE_SLUGS.items()}
+_SLUG_TO_ANALYSIS_MODE: dict[str, str] = {v: k for k, v in ANALYSIS_MODE_SLUGS.items()}
 
-BASE_METRIC_OPTIONS: Tuple[str, ...] = (
+BASE_METRIC_OPTIONS: tuple[str, ...] = (
     "Total Job Growth (All Wages)",
     "High-Wage Job Growth (Exceeding $40k/yr)",
 )
 
-BASE_METRIC_SLUGS: Dict[str, str] = {
+BASE_METRIC_SLUGS: dict[str, str] = {
     "Total Job Growth (All Wages)": "total",
     "High-Wage Job Growth (Exceeding $40k/yr)": "high_wage",
 }
-_SLUG_TO_BASE_METRIC: Dict[str, str] = {v: k for k, v in BASE_METRIC_SLUGS.items()}
+_SLUG_TO_BASE_METRIC: dict[str, str] = {v: k for k, v in BASE_METRIC_SLUGS.items()}
 
-FEATURE_INDEX_BY_NAME: Dict[str, int] = {name: idx for idx, name in enumerate(FEATURE_OPTIONS)}
+FEATURE_INDEX_BY_NAME: dict[str, int] = {name: idx for idx, name in enumerate(FEATURE_OPTIONS)}
 
-URL_STATE_PARAM_KEYS: Tuple[str, ...] = (
+URL_STATE_PARAM_KEYS: tuple[str, ...] = (
     "region",
     "tract",
     "mode",
@@ -1527,7 +1528,7 @@ URL_STATE_PARAM_KEYS: Tuple[str, ...] = (
 )
 
 
-def _first_query_value(query_params: Mapping[str, Any], key: str) -> Optional[str]:
+def _first_query_value(query_params: Mapping[str, Any], key: str) -> str | None:
     """Extract a single stripped string value from a query parameter mapping."""
     if key not in query_params:
         return None
@@ -1542,10 +1543,10 @@ def _first_query_value(query_params: Mapping[str, Any], key: str) -> Optional[st
     return val if val else None
 
 
-def _encode_anchor_indices(anchors: Iterable[str]) -> List[int]:
+def _encode_anchor_indices(anchors: Iterable[str]) -> list[int]:
     """Map valid IO_MATRIX anchor names to unique stable indices in FEATURE_OPTIONS."""
-    indices: List[int] = []
-    seen: Set[int] = set()
+    indices: list[int] = []
+    seen: set[int] = set()
     for anchor in anchors:
         name = str(anchor).strip()
         if name not in IO_MATRIX:
@@ -1557,16 +1558,16 @@ def _encode_anchor_indices(anchors: Iterable[str]) -> List[int]:
     return indices
 
 
-def _decode_anchor_tokens(tokens: Iterable[str]) -> Tuple[List[str], List[str]]:
+def _decode_anchor_tokens(tokens: Iterable[str]) -> tuple[list[str], list[str]]:
     """Decode anchor index tokens or full names, validating against IO_MATRIX."""
-    valid: List[str] = []
-    seen: Set[str] = set()
-    invalid: List[str] = []
+    valid: list[str] = []
+    seen: set[str] = set()
+    invalid: list[str] = []
     for raw_token in tokens:
         token = str(raw_token).strip()
         if not token:
             continue
-        resolved: Optional[str] = None
+        resolved: str | None = None
         if token.isdigit():
             idx = int(token)
             if 0 <= idx < len(FEATURE_OPTIONS):
@@ -1604,9 +1605,9 @@ def encode_scenario_url_state(
     selected_geoid: str,
     analysis_mode: str = ANALYSIS_MODE_OPTIONS[0],
     base_metric: str = BASE_METRIC_OPTIONS[0],
-    tract_modifications: Optional[Dict[str, List[str]]] = None,
+    tract_modifications: dict[str, list[str]] | None = None,
     max_length: int = MAX_URL_QUERY_LENGTH,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Encode active scenario state into compact URL query parameters.
 
     Single-tract modifications on ``selected_geoid`` use ``anchors=1,26``;
@@ -1615,7 +1616,7 @@ def encode_scenario_url_state(
     modifications are omitted from the URL and a warning advising JSON export
     is returned.
     """
-    params: Dict[str, str] = {}
+    params: dict[str, str] = {}
     region_str = str(selected_region).strip()
     geoid_str = str(selected_geoid).strip()
     if region_str:
@@ -1631,7 +1632,7 @@ def encode_scenario_url_state(
     if metric_slug and metric_slug != BASE_METRIC_SLUGS[BASE_METRIC_OPTIONS[0]]:
         params["metric"] = metric_slug
 
-    normalized_mods: Dict[str, List[int]] = {}
+    normalized_mods: dict[str, list[int]] = {}
     if isinstance(tract_modifications, dict):
         for g in sorted(tract_modifications.keys(), key=str):
             g_str = str(g).strip()
@@ -1653,13 +1654,13 @@ def encode_scenario_url_state(
             compressed_val if len(compressed_val) <= len(compact_text) else compact_text
         )
 
-    def _build_qs(p: Dict[str, str]) -> str:
+    def _build_qs(p: dict[str, str]) -> str:
         encoded = urllib.parse.urlencode(p, safe=",:")
         return f"?{encoded}" if encoded else ""
 
     query_string = _build_qs(params)
     truncated = False
-    warning: Optional[str] = None
+    warning: str | None = None
 
     if len(query_string) > max_length:
         truncated = True
@@ -1682,10 +1683,10 @@ def encode_scenario_url_state(
 def decode_scenario_url_state(
     query_params: Mapping[str, Any],
     valid_regions: Iterable[str],
-    valid_geoids: Optional[Iterable[str]] = None,
+    valid_geoids: Iterable[str] | None = None,
     default_region: str = "Pittsburgh",
     default_geoid: str = "42003020100",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Decode and validate scenario state from URL query parameters.
 
     Malformed, unknown, or truncated values are ignored safely and reported in
@@ -1701,7 +1702,7 @@ def decode_scenario_url_state(
         else (valid_region_list[0] if valid_region_list else default_region)
     )
 
-    warnings: List[str] = []
+    warnings: list[str] = []
     has_params = any(k in query_params for k in URL_STATE_PARAM_KEYS)
 
     # 1. Region
@@ -1747,10 +1748,10 @@ def decode_scenario_url_state(
             warnings.append(f"Ignored unrecognized base metric '{raw_metric}'.")
 
     # 5. Simulated anchors (single-tract `anchors` and/or multi-tract `mods`)
-    tract_modifications: Dict[str, List[str]] = {}
+    tract_modifications: dict[str, list[str]] = {}
     raw_mods = _first_query_value(query_params, "mods")
     if raw_mods is not None:
-        decoded_mods_text: Optional[str] = None
+        decoded_mods_text: str | None = None
         if raw_mods.startswith("z:"):
             try:
                 decoded_mods_text = _decompress_mods_payload(raw_mods)
@@ -1807,21 +1808,21 @@ def decode_scenario_url_state(
 
 def validate_hydrated_geoids(
     selected_geoid: str,
-    tract_modifications: Dict[str, List[str]],
+    tract_modifications: dict[str, list[str]],
     valid_geoids: Iterable[str],
     geoid_from_url: bool = False,
-) -> Tuple[Optional[str], Dict[str, List[str]], List[str]]:
+) -> tuple[str | None, dict[str, list[str]], list[str]]:
     """Validate hydrated GEOIDs against ``gdf_mapped`` after dataset loading."""
     valid_set = {str(g) for g in valid_geoids}
-    warnings: List[str] = []
+    warnings: list[str] = []
 
-    validated_geoid: Optional[str] = str(selected_geoid)
+    validated_geoid: str | None = str(selected_geoid)
     if valid_set and validated_geoid not in valid_set:
         if geoid_from_url:
             warnings.append(f"Ignored unknown tract GEOID '{validated_geoid}'.")
         validated_geoid = None
 
-    validated_mods: Dict[str, List[str]] = {}
+    validated_mods: dict[str, list[str]] = {}
     for g, anchors in (tract_modifications or {}).items():
         g_str = str(g)
         if valid_set and g_str not in valid_set:
@@ -1859,9 +1860,9 @@ def _format_capex_millions(capex_m: float) -> str:
     return f"${val:,.1f}M"
 
 
-def _build_anchor_tier_map(record: Dict[str, Any]) -> Dict[str, Tuple[str, str]]:
+def _build_anchor_tier_map(record: dict[str, Any]) -> dict[str, tuple[str, str]]:
     """Map anchor names in a record to ``(label, css_class)`` feasibility tags."""
-    tier_map: Dict[str, Tuple[str, str]] = {}
+    tier_map: dict[str, tuple[str, str]] = {}
     for name in record.get("plausible_anchors", []) or []:
         tier_map[str(name)] = ("Plausible Fit", "badge-plausible")
     for name in record.get("stretch_anchors", []) or []:
@@ -1872,11 +1873,11 @@ def _build_anchor_tier_map(record: Dict[str, Any]) -> Dict[str, Tuple[str, str]]
 
 
 def export_scenario_html_brief(
-    records: List[Dict[str, Any]],
+    records: list[dict[str, Any]],
     selected_region: str,
     scope: str = "active",
-    tract_display_names: Optional[Dict[str, str]] = None,
-    data_provenance: Optional[Dict[str, Any]] = None,
+    tract_display_names: dict[str, str] | None = None,
+    data_provenance: dict[str, Any] | None = None,
 ) -> str:
     """Build a self-contained, print-ready HTML executive brief from scenario records.
 
@@ -1891,7 +1892,7 @@ def export_scenario_html_brief(
     prov = data_provenance or {}
 
     region_safe = esc(selected_region or "Pennsylvania")
-    generated_at = esc(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+    generated_at = esc(datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"))
 
     total_capex = sum(float(r.get("capex_millions", 0.0)) for r in records)
     total_const = int(sum(int(r.get("construction_jobs", 0)) for r in records))
@@ -1920,14 +1921,14 @@ def export_scenario_html_brief(
     )
     max_build_years = max((int(r.get("max_build_years", 1)) for r in records), default=1)
     total_anchors = sum(len(r.get("deployed_anchors", []) or []) for r in records)
-    unique_spillover_geoids: Set[str] = set()
+    unique_spillover_geoids: set[str] = set()
     for r in records:
         for sg in r.get("spillover_geoids", []) or []:
             unique_spillover_geoids.add(str(sg))
     synergy_active_any = any(bool(r.get("tod_synergy_active", False)) for r in records)
 
-    all_job_categories: List[str] = []
-    seen_cats: Set[str] = set()
+    all_job_categories: list[str] = []
+    seen_cats: set[str] = set()
     for r in records:
         for cat in r.get("job_categories", []) or []:
             cat_str = str(cat)
@@ -1992,7 +1993,7 @@ def export_scenario_html_brief(
         )
 
     # Deployed Anchor Portfolio HTML
-    anchor_items_html: List[str] = []
+    anchor_items_html: list[str] = []
     for rec in records:
         geoid = str(rec.get("geoid", ""))
         tract_name = names_lookup.get(geoid) or f"Census Tract {geoid}"

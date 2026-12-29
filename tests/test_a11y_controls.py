@@ -3,8 +3,9 @@
 import ast
 import importlib
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any
 from unittest.mock import patch
 
 import geopandas as gpd
@@ -29,10 +30,6 @@ def _load_app_helper(name: str):
     namespace = {
         "Any": Any,
         "Callable": Callable,
-        "Dict": Dict,
-        "List": List,
-        "Optional": Optional,
-        "Tuple": Tuple,
         "gpd": gpd,
         "pd": pd,
     }

@@ -4,7 +4,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Optional, Set, Tuple
+from typing import Optional
 from unittest.mock import patch
 
 import folium
@@ -34,10 +34,10 @@ def _load_geojson_helpers():
         end_idx = source.index(end_marker, start_idx)
         snippet = source[start_idx:end_idx]
         namespace = {
-            "List": List,
+            "List": list,
             "Optional": Optional,
-            "Set": Set,
-            "Tuple": Tuple,
+            "Set": set,
+            "Tuple": tuple,
             "gpd": gpd,
             "st": st,
         }

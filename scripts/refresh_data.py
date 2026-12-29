@@ -111,7 +111,7 @@ def discover_latest_lodes_years(
     lookback: int = 5,
 ) -> tuple[int, int]:
     """Discover the latest available PA LODES8 WAC year and its 5-year prior baseline."""
-    start_probe = max_year or dt.datetime.now(dt.timezone.utc).year
+    start_probe = max_year or dt.datetime.now(dt.UTC).year
     for year in range(start_probe, min_year - 1, -1):
         end_url = f"{LODES_BASE_URL}/wac/pa_wac_S000_JT00_{year}.csv.gz"
         if _head_exists(session, end_url):
@@ -130,7 +130,7 @@ def discover_latest_tiger_year(
     min_year: int = 2020,
 ) -> int:
     """Discover the latest available TIGER/Line Pennsylvania tract shapefile year."""
-    start_probe = max_year or dt.datetime.now(dt.timezone.utc).year
+    start_probe = max_year or dt.datetime.now(dt.UTC).year
     for year in range(start_probe, min_year - 1, -1):
         url = f"{TIGER_BASE_URL}/TIGER{year}/TRACT/tl_{year}_42_tract.zip"
         if _head_exists(session, url):
@@ -147,7 +147,7 @@ def discover_latest_acs_year(
     min_year: int = 2020,
 ) -> tuple[int, str]:
     """Discover the latest available ACS 5-Year vintage and transport mode ('api' or 'summary_file')."""
-    start_probe = max_year or dt.datetime.now(dt.timezone.utc).year
+    start_probe = max_year or dt.datetime.now(dt.UTC).year
     if api_key:
         for year in range(start_probe, min_year - 1, -1):
             base_url = f"{ACS_API_BASE_URL}/{year}/acs/acs5"
@@ -553,9 +553,7 @@ def fetch_wprdc_commercial_permits(
     )
 
     vintage_date = (
-        last_modified[:10]
-        if last_modified
-        else dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+        last_modified[:10] if last_modified else dt.datetime.now(dt.UTC).strftime("%Y-%m-%d")
     )
     vintage = f"{resource_name} (Resource {resource_id[:8]}, updated {vintage_date})"
     return gdf, endpoint_url, vintage, resource_id
@@ -646,7 +644,7 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
     """Fetch, validate, stage, and atomically publish all versioned snapshots and manifest."""
     output_dir.mkdir(parents=True, exist_ok=True)
     session = _http_session()
-    now_utc = dt.datetime.now(dt.timezone.utc)
+    now_utc = dt.datetime.now(dt.UTC)
     refreshed_at_utc = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     snapshot_id = now_utc.strftime("%Y%m%dT%H%M%SZ")
 
