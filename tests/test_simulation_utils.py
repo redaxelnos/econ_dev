@@ -15,6 +15,9 @@ from shapely.geometry import Polygon
 
 from scenario_snapshots import compute_scenario_portfolio
 from simulation_utils import (
+    FEATURE_OPTIONS,
+    IO_MATRIX,
+    apply_recommended_anchor,
     build_halo_breakdown_df,
     build_io_breakdown_df,
     build_phase_timeline_df,
@@ -36,6 +39,7 @@ from simulation_utils import (
     format_status_warning,
     get_memoized_scenario_exports,
     make_loader_status,
+    recommend_tract_anchors,
     resolve_region_geoid,
     sanitize_csv_cell,
     sanitize_dataframe_for_csv,
@@ -763,3 +767,121 @@ class TestCsvFormulaSanitization:
         assert row["multiline"] == "ok\n'=1+1"
         assert row["delta_capex_millions"] == "-12.5"
         assert row["delta_jobs"] == "-7"
+
+
+class TestAnchorRecommendations:
+    @pytest.mark.parametrize(
+        ("baseline_jobs", "detected_features", "expected_likely", "expected_dream"),
+        [
+            # > 3000 jobs: has_med and not has_edu
+            (
+                4500,
+                ["Hospital", "Bank"],
+                "Medium / Regional-Scale College / University",
+                "Large / Enterprise Mega-Scale Tech / R&D Campus",
+            ),
+            # > 3000 jobs: has_edu and not has_med
+            (
+                3001,
+                ["University"],
+                "Medium / Regional-Scale Hospital / Medical Center",
+                "Large / Enterprise Mega-Scale Advanced Manufacturing",
+            ),
+            # > 3000 jobs: both med and edu
+            (
+                5000,
+                ["Clinic", "College"],
+                "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+                "Large / Enterprise Smart Freight Corridor",
+            ),
+            # > 3000 jobs: neither med nor edu
+            (
+                3500,
+                [],
+                "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+                "Large / Enterprise Smart Freight Corridor",
+            ),
+            # 801..3000 jobs: has_food and has_fin (also checks upper boundary 3000)
+            (
+                3000,
+                ["Supermarket", "Bank"],
+                "Small / Community-Scale Childcare Facility",
+                "Medium / Regional-Scale Hospital / Medical Center",
+            ),
+            # 801..3000 jobs: has_food and not has_fin
+            (
+                1500,
+                ["Mall"],
+                "Small / Community-Scale Bank / Financial Institution",
+                "Medium / Regional-Scale Tech / R&D Campus",
+            ),
+            # 801..3000 jobs: no food
+            (
+                801,
+                ["Bank"],
+                "Small / Community-Scale Grocery Store / Supermarket",
+                "Large / Enterprise Mega-Scale Hospital / Medical Center",
+            ),
+            # <= 800 jobs: has_food (also checks boundary 800)
+            (
+                800,
+                ["Convenience"],
+                "Small / Community EV Charging & Micro-Grid Hub",
+                "Medium / Regional-Scale Advanced Manufacturing",
+            ),
+            # <= 800 jobs: no food
+            (
+                250,
+                [],
+                "Small / Community-Scale Childcare Facility",
+                "Small / Community-Scale Bank / Financial Institution",
+            ),
+            # Edge case: None / NaN jobs and None features
+            (
+                None,
+                None,
+                "Small / Community-Scale Childcare Facility",
+                "Small / Community-Scale Bank / Financial Institution",
+            ),
+        ],
+    )
+    def test_all_branches_return_canonical_feature_options_and_io_matrix_keys(
+        self,
+        baseline_jobs,
+        detected_features,
+        expected_likely,
+        expected_dream,
+    ):
+        likely, dream = recommend_tract_anchors(baseline_jobs, detected_features)
+        assert likely == expected_likely
+        assert dream == expected_dream
+        assert likely in FEATURE_OPTIONS
+        assert likely in IO_MATRIX
+        assert dream in FEATURE_OPTIONS
+        assert dream in IO_MATRIX
+
+    def test_apply_recommended_anchor_is_idempotent_and_validates_catalog(self):
+        mods: dict[str, list[str]] = {}
+        anchor_a = "Medium / Regional-Scale College / University"
+        anchor_b = "Large / Enterprise Mega-Scale Tech / R&D Campus"
+
+        updated, added = apply_recommended_anchor(mods, "42003020100", anchor_a)
+        assert added is True
+        assert updated == [anchor_a]
+        assert mods["42003020100"] == [anchor_a]
+
+        # Re-applying the same anchor does not duplicate it
+        updated_dup, added_dup = apply_recommended_anchor(mods, "42003020100", anchor_a)
+        assert added_dup is False
+        assert updated_dup == [anchor_a]
+        assert mods["42003020100"] == [anchor_a]
+
+        # Applying a second distinct anchor appends it cleanly
+        updated_both, added_second = apply_recommended_anchor(mods, "42003020100", anchor_b)
+        assert added_second is True
+        assert updated_both == [anchor_a, anchor_b]
+        assert mods["42003020100"] == [anchor_a, anchor_b]
+
+        # Reject non-canonical anchor names
+        with pytest.raises(ValueError, match="canonical IO_MATRIX"):
+            apply_recommended_anchor(mods, "42003020100", "Medium / Regional Hospital")
