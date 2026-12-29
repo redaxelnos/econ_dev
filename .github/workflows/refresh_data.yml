@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   refresh-snapshots:
@@ -37,15 +38,14 @@ jobs:
         run: |
           pytest -v
 
-      - name: Commit and push updated Parquet snapshots
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/
-          if git diff --cached --quiet; then
-            echo "No snapshot changes to commit."
-            exit 0
-          fi
-          SNAPSHOT_ID=$(python -c "import json; print(json.load(open('data/data_manifest.json'))['snapshot_id'])")
-          git commit -m "chore(data): refresh Parquet snapshots (${SNAPSHOT_ID})"
-          git push
+      - name: Open Pull Request for Parquet snapshot updates
+        uses: peter-evans/create-pull-request@v7
+        with:
+          add-paths: data/
+          commit-message: "chore(data): refresh Parquet snapshots and data/data_manifest.json"
+          branch: "automated/data-refresh"
+          title: "chore(data): scheduled Parquet snapshot and manifest refresh"
+          body: |
+            Automated monthly refresh of Pennsylvania Census LODES8, TIGER/Line, ACS 5-Year (`B25077_001E`), HUD QCT, and Opportunity Zone Parquet snapshots.
+            Review `data/data_manifest.json` and updated Parquet files under `data/` before merging.
+          delete-branch: true
