@@ -836,6 +836,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         build_and_write_snapshots(args.output_dir, api_key=api_key)
     except (
+        ValidationError,
         OSError,
         RuntimeError,
         ValueError,

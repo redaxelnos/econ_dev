@@ -19,7 +19,6 @@ import pandas as pd
 from simulation_utils import (
     IO_MATRIX,
     build_spillover_spatial_lookup,
-    compute_spillover_halo,
     compute_tract_io_projection,
     sanitize_dataframe_for_csv,
 )
@@ -226,10 +225,7 @@ def compute_scenario_portfolio(
             continue
 
         row_data = gdf_mapped.iloc[row_pos]
-        halo_info = compute_spillover_halo(
-            gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
-        )
-        proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
+        proj = compute_tract_io_projection(geoid, row_data, anchors)
 
         tract_total_stabilized = round(
             float(proj["primary_jobs_created"]) + float(proj["halo_total_jobs"]), 2

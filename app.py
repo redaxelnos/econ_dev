@@ -83,6 +83,10 @@ from simulation_utils import (
 
 logger = logging.getLogger(__name__)
 
+# Backwards-compatible canonical catalog aliases
+ANCHOR_OPTIONS = FEATURE_OPTIONS
+recommend_anchors = recommend_tract_anchors
+
 # Prevent OpenStreetMap from hanging the cloud server
 ox.settings.timeout = 20
 
@@ -1467,7 +1471,7 @@ def load_federal_boundaries(
         },
         "OZ": {
             "manifest_key": "opportunity_zones",
-            "layer_name": "Federal Opportunity Zones (OZ)",
+            "layer_name": "Federal Opportunity Zones",
             "designation": "Federal Opportunity Zone",
             "required_cols": ("GEOID", "TRACT", "geometry"),
         },
@@ -1675,9 +1679,7 @@ def load_startup_data(
         gdf_qct, load_timestamps["qct"] = _safe_gdf_with_timestamp(
             "qct", "HUD Low-Income Qualified Census Tracts (QCT)"
         )
-        gdf_oz, load_timestamps["oz"] = _safe_gdf_with_timestamp(
-            "oz", "Federal Opportunity Zones (OZ)"
-        )
+        gdf_oz, load_timestamps["oz"] = _safe_gdf_with_timestamp("oz", "Federal Opportunity Zones")
         gdf_permits, permits_ts = _safe_gdf_with_timestamp(
             "permits", "Pittsburgh Commercial Building Permits (WPRDC)"
         )
@@ -1881,7 +1883,7 @@ def load_scored_core_data(
         try:
             gdf_oz, oz_loaded_at, _ = _unwrap_loader_result(
                 fut_oz.result(),
-                "Federal Opportunity Zones (OZ)",
+                "Federal Opportunity Zones",
             )
         except (
             requests.RequestException,
@@ -2498,9 +2500,7 @@ def load_federal_boundaries_snapshot(
 ) -> tuple[gpd.GeoDataFrame, str]:
     """Load prebuilt versioned GeoParquet snapshot for HUD QCT or Federal OZ boundaries."""
     source = (
-        "HUD Qualified Census Tracts (QCT)"
-        if layer_type == "QCT"
-        else "Federal Opportunity Zones (OZ)"
+        "HUD Qualified Census Tracts (QCT)" if layer_type == "QCT" else "Federal Opportunity Zones"
     )
     snapshot_path = DATA_DIR / file_name
     try:
@@ -2576,9 +2576,7 @@ def fetch_census_snapshot_with_status(snapshot_id: str, file_name: str) -> dict[
 
 def fetch_federal_boundaries_with_status(layer_type: str, service_url: str) -> dict[str, Any]:
     source = (
-        "HUD Qualified Census Tracts (QCT)"
-        if layer_type == "QCT"
-        else "Federal Opportunity Zones (OZ)"
+        "HUD Qualified Census Tracts (QCT)" if layer_type == "QCT" else "Federal Opportunity Zones"
     )
     try:
         gdf, loaded_at, status_dict = _unwrap_loader_result(
@@ -2611,9 +2609,7 @@ def fetch_federal_boundaries_snapshot_with_status(
     layer_type: str, snapshot_id: str, file_name: str
 ) -> dict[str, Any]:
     source = (
-        "HUD Qualified Census Tracts (QCT)"
-        if layer_type == "QCT"
-        else "Federal Opportunity Zones (OZ)"
+        "HUD Qualified Census Tracts (QCT)" if layer_type == "QCT" else "Federal Opportunity Zones"
     )
     try:
         gdf, loaded_at = load_federal_boundaries_snapshot(layer_type, snapshot_id, file_name)
@@ -2669,10 +2665,13 @@ def fetch_osm_regional_with_status(query_str: str | None) -> dict[str, Any]:
         return make_fetch_status(source=source, data=gpd.GeoDataFrame(), status="ok", skipped=True)
     try:
         gdf, loaded_at, status_dict = _unwrap_loader_result(load_osm_regional(query_str), source)
+        status = status_dict.get("status", "ok")
+        if status == "degraded":
+            load_osm_regional.clear()
         return make_fetch_status(
             source=source,
             data=gdf,
-            status=status_dict.get("status", "ok"),
+            status=status,
             message=status_dict.get("error") or "",
             loaded_at=loaded_at,
         )
@@ -2696,10 +2695,13 @@ def fetch_osm_tract_with_status(wkt_polygon: str) -> dict[str, Any]:
     source = "OpenStreetMap (Tract)"
     try:
         gdf, loaded_at, status_dict = _unwrap_loader_result(load_osm_tract(wkt_polygon), source)
+        status = status_dict.get("status", "ok")
+        if status == "degraded":
+            load_osm_tract.clear()
         return make_fetch_status(
             source=source,
             data=gdf,
-            status=status_dict.get("status", "ok"),
+            status=status,
             message=status_dict.get("error") or "",
             loaded_at=loaded_at,
         )
@@ -3165,7 +3167,7 @@ def main() -> None:
             )
             _, _, oz_status = _unwrap_loader_result(
                 load_federal_boundaries("OZ", data_config["oz_service_url"]),
-                "Federal Opportunity Zones (OZ)",
+                "Federal Opportunity Zones",
             )
 
             if selected_region == "Pittsburgh":
@@ -3647,15 +3649,21 @@ def main() -> None:
                 serialize_overlay_geojson(gdf_oz, "oz", len(gdf_oz), load_timestamps.get("oz")),
                 name="Federal Opportunity Zones",
                 style_function=lambda x: {
-                    "color": "#3D2C8D",
+                    "color": "#5B21B6",
                     "weight": 3.5,
-                    "fillColor": "#3D2C8D",
+                    "fillColor": "#5B21B6",
                     "fillOpacity": 0.20,
                 },
             ).add_to(m)
 
         # Single persistent overlay controls live in the sidebar; no duplicate map-canvas layer control
-        map_output = st_folium(m, width=None, returned_objects=["last_clicked"], height=500)
+        map_output = st_folium(
+            m,
+            width=None,
+            returned_objects=["last_clicked", "center", "zoom"],
+            height=500,
+        )
+        sync_map_viewport_from_output(map_output, key_prefix="econ_map_view")
 
         if colormap:
             vmid = (colormap.vmin + colormap.vmax) / 2
