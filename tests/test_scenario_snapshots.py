@@ -445,9 +445,7 @@ class TestAnchorAllowlistAndMarkerEscaping:
                 "tract_modifications": {"42003010301": [marker, valid_anchor]},
             }
         }
-        assert load_scenario_snapshot(raw_snapshots, "Tampered") == {
-            "42003010301": [valid_anchor]
-        }
+        assert load_scenario_snapshot(raw_snapshots, "Tampered") == {"42003010301": [valid_anchor]}
 
     def test_folium_marker_labels_escape_html_without_double_escaping(self):
         xss_marker = '<span data-test="xss-marker">INERT</span>'

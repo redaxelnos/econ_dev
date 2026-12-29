@@ -63,9 +63,6 @@ def test_econ_dev_uses_shared_helpers_and_valid_heading_outline():
                 for kw in node.keywords
                 if kw.arg == "level" and isinstance(kw.value, ast.Constant)
             )
-            for kw in node.keywords:
-                if kw.arg == "level" and isinstance(kw.value, ast.Constant):
-                    heading_levels.append(kw.value.value)
     assert 2 in heading_levels
     assert 3 in heading_levels
     assert 4 not in heading_levels
@@ -280,6 +277,8 @@ def test_econ_dev_primary_app_a11y_wiring_and_altair_encoding():
     assert "strokeDash" in line_layer["encoding"]
     assert "shape" in point_layer["encoding"]
     assert "color" in line_layer["encoding"]
+
+
 def _relative_luminance(hex_color: str) -> float:
     h = hex_color.lstrip("#")
     r, g, b = (int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
@@ -325,9 +324,14 @@ def test_econ_dev_contrast_tokens_and_click_popup_compliance():
                 "type": "Feature",
                 "geometry": {
                     "type": "Polygon",
-                    "coordinates": [[[-80.0, 40.4], [-79.9, 40.4], [-79.9, 40.5], [-80.0, 40.5], [-80.0, 40.4]]],
+                    "coordinates": [
+                        [[-80.0, 40.4], [-79.9, 40.4], [-79.9, 40.5], [-80.0, 40.5], [-80.0, 40.4]]
+                    ],
                 },
-                "properties": {"tract_tooltip_label": "Census Tract 103 (Allegheny)", "job_growth": 42},
+                "properties": {
+                    "tract_tooltip_label": "Census Tract 103 (Allegheny)",
+                    "job_growth": 42,
+                },
             }
         ],
     }
