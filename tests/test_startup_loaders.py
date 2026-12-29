@@ -258,8 +258,49 @@ def test_census_data_downloads_concurrently_and_preserves_schema():
     assert row3["high_wage_growth"] == 0
 
 
-def test_federal_boundaries_reuses_pooled_session_and_closes_responses():
+def test_federal_boundaries_loads_validated_parquet_snapshot_without_http():
     config = app.build_data_config()
+    app.load_federal_boundaries.clear()
+    with mock.patch.object(
+        app, "get_http_session", side_effect=AssertionError("Snapshot loader must not call HTTP")
+    ):
+        res_qct = app.load_federal_boundaries("QCT", config["qct_service_url"])
+
+    assert isinstance(res_qct, dict)
+    assert res_qct["status"] == "ok"
+    assert res_qct["error"] is None
+    gdf_qct = res_qct["data"]
+    assert not gdf_qct.empty
+    assert (gdf_qct["GEOID"].astype(str).str.startswith("42")).all()
+    assert "Parquet Snapshot" in res_qct["source"]
+    assert isinstance(res_qct["loaded_at"], str) and res_qct["loaded_at"]
+
+
+def test_permit_data_loads_validated_parquet_snapshot_and_handles_missing_manifest(tmp_path):
+    config = app.build_data_config()
+    app.load_permit_data.clear()
+    with mock.patch.object(
+        app, "get_http_session", side_effect=AssertionError("Snapshot loader must not call HTTP")
+    ):
+        res_permits = app.load_permit_data(config["wprdc_url"], config["wprdc_resource_id"])
+
+    assert isinstance(res_permits, dict)
+    assert res_permits["status"] == "ok"
+    assert res_permits["error"] is None
+    gdf_permits = res_permits["data"]
+    assert not gdf_permits.empty
+    assert (gdf_permits["cost"] > 0).all()
+    assert "Parquet Snapshot" in res_permits["source"]
+
+    # Missing manifest surfaces explicit degraded status with empty GeoDataFrame
+    app.load_permit_data.clear()
+    missing_manifest = tmp_path / "missing_manifest.json"
+    res_missing = app.load_permit_data(
+        config["wprdc_url"], config["wprdc_resource_id"], manifest_path=str(missing_manifest)
+    )
+    assert res_missing["status"] == "degraded"
+    assert res_missing["data"].empty
+    assert res_missing["error"]
 
     app.load_federal_boundaries.clear()
     with mock.patch.object(
@@ -341,6 +382,9 @@ def test_per_loader_caching_across_region_changes():
     app.load_federal_boundaries.clear()
     app.load_permit_data.clear()
 
+    with mock.patch.object(
+        app.gpd, "read_parquet", wraps=app.gpd.read_parquet
+    ) as mock_read_parquet:
     real_read_parquet = app.gpd.read_parquet
     with mock.patch.object(app.gpd, "read_parquet", wraps=real_read_parquet) as mock_read:
         first = app.load_federal_boundaries("QCT", config["qct_service_url"])
@@ -348,6 +392,9 @@ def test_per_loader_caching_across_region_changes():
 
     assert first["status"] == "ok"
     assert second["status"] == "ok"
+    assert len(first["data"]) == len(second["data"])
+    assert len(first["data"]) > 0
+    assert mock_read_parquet.call_count == 1
     assert not first["data"].empty
     assert len(first["data"]) == len(second["data"])
     assert mock_read.call_count == 1
