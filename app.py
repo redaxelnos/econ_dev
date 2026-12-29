@@ -1029,7 +1029,7 @@ def merge_acs_home_values(
         if verified
         else f"${round(val):,} (Job-Based Proxy — Modeled Home Value Estimate)"
         for val, verified in zip(
-            result["baseline_home_value"], result["home_value_is_verified"], strict=False
+            result["baseline_home_value"], result["home_value_is_verified"], strict=True
         )
     ]
     return result
@@ -1799,7 +1799,7 @@ def score_investment_risk(gdf_mapped, gdf_qct, gdf_oz):
     hw_ints = scored["high_wage_growth"].fillna(0).astype(int).to_numpy()
     scored["Investment_Rating"] = [
         f"{prefix} | Net job change: {g:+d} | High-Wage change: {hw:+d}."
-        for prefix, g, hw in zip(prefixes, growth_ints, hw_ints, strict=False)
+        for prefix, g, hw in zip(prefixes, growth_ints, hw_ints, strict=True)
     ]
 
     gdf_high_opp = scored.loc[prefixes == "🌟 High Opportunity Hub"].copy()
@@ -3263,7 +3263,7 @@ def main() -> None:
             zip(
                 gdf_mapped["GEOID"].astype(str),
                 gdf_mapped["tract_tooltip_label"].astype(str),
-                strict=False,
+                strict=True,
             )
         )
         if not gdf_mapped.empty

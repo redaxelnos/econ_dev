@@ -81,7 +81,7 @@ def _make_sample_gdf() -> gpd.GeoDataFrame:
 
 class TestPercentileClipping:
     def test_bounds_use_5th_and_95th_percentiles_not_extremes(self):
-        values = pd.Series([-10000, *list(range(-50, 51)), 50000])
+        values = pd.Series([-10000, *range(-50, 51), 50000])
         vmin, vmax = compute_percentile_bounds(values)
         expected_p5, expected_p95 = np.percentile(values, [5, 95])
         assert vmin == pytest.approx(expected_p5)
