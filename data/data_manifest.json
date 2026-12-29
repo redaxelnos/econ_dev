@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "snapshot_id": "20261228T164951Z",
-  "refreshed_at_utc": "2026-12-28T16:49:51Z",
+  "snapshot_id": "20261229T014653Z",
+  "refreshed_at_utc": "2026-12-29T01:46:53Z",
   "geometry_simplify_tolerance": 0.001,
   "datasets": {
     "lodes8": {
@@ -12,8 +12,8 @@
       "source_agency": "U.S. Census Bureau (LEHD)",
       "upstream_endpoint": "https://lehd.ces.census.gov/data/lodes/LODES8/pa/wac/pa_wac_S000_JT00_2024.csv.gz (vs 2019)",
       "record_count": 3443,
-      "refreshed_at_utc": "2026-12-28T16:49:51Z",
-      "file": "pa_tracts_lodes8_acs_20261228T164951Z.parquet"
+      "refreshed_at_utc": "2026-12-29T01:46:53Z",
+      "file": "pa_tracts_lodes8_acs_20261229T014653Z.parquet"
     },
     "tiger_tracts": {
       "name": "Census TIGER/Line Pennsylvania Tracts",
@@ -21,8 +21,8 @@
       "source_agency": "U.S. Census Bureau (Geography Division)",
       "upstream_endpoint": "https://www2.census.gov/geo/tiger/TIGER2026/TRACT/tl_2026_42_tract.zip",
       "record_count": 3446,
-      "refreshed_at_utc": "2026-12-28T16:49:51Z",
-      "file": "pa_tracts_lodes8_acs_20261228T164951Z.parquet"
+      "refreshed_at_utc": "2026-12-29T01:46:53Z",
+      "file": "pa_tracts_lodes8_acs_20261229T014653Z.parquet"
     },
     "acs_b25077": {
       "name": "ACS 5-Year Median Value of Owner-Occupied Housing (B25077_001E)",
@@ -33,8 +33,8 @@
       "record_count": 3446,
       "valid_value_count": 3351,
       "suppressed_count": 95,
-      "refreshed_at_utc": "2026-12-28T16:49:51Z",
-      "file": "pa_tracts_lodes8_acs_20261228T164951Z.parquet"
+      "refreshed_at_utc": "2026-12-29T01:46:53Z",
+      "file": "pa_tracts_lodes8_acs_20261229T014653Z.parquet"
     },
     "hud_qct": {
       "name": "HUD Qualified Census Tracts (QCT)",
@@ -42,8 +42,8 @@
       "source_agency": "U.S. Department of Housing and Urban Development (HUD)",
       "upstream_endpoint": "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/Qualified_Census_Tracts/FeatureServer/0/query",
       "record_count": 606,
-      "refreshed_at_utc": "2026-12-28T16:49:51Z",
-      "file": "pa_qct_20261228T164951Z.parquet"
+      "refreshed_at_utc": "2026-12-29T01:46:53Z",
+      "file": "pa_qct_20261229T014653Z.parquet"
     },
     "opportunity_zones": {
       "name": "Federal Qualified Opportunity Zones (OZ)",
@@ -51,8 +51,18 @@
       "source_agency": "U.S. Department of Housing and Urban Development (HUD) / U.S. Treasury",
       "upstream_endpoint": "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/Opportunity_Zones/FeatureServer/13/query",
       "record_count": 300,
-      "refreshed_at_utc": "2026-12-28T16:49:51Z",
-      "file": "pa_oz_20261228T164951Z.parquet"
+      "refreshed_at_utc": "2026-12-29T01:46:53Z",
+      "file": "pa_oz_20261229T014653Z.parquet"
+    },
+    "wprdc_permits": {
+      "name": "Western PA Regional Data Center Commercial Building Permits (Pittsburgh)",
+      "vintage": "PLI Permits (Resource f4d1177a, updated 2026-12-28)",
+      "resource_id": "f4d1177a-f597-4c32-8cbf-7885f56253f6",
+      "source_agency": "City of Pittsburgh Department of Permits, Licenses, and Inspections (WPRDC)",
+      "upstream_endpoint": "https://data.wprdc.org/api/3/action/datastore_search?resource_id=f4d1177a-f597-4c32-8cbf-7885f56253f6",
+      "record_count": 2000,
+      "refreshed_at_utc": "2026-12-29T01:46:53Z",
+      "file": "pa_permits_20261229T014653Z.parquet"
     }
   }
 }
