@@ -239,15 +239,15 @@ def test_all_recommendations_exist_in_canonical_catalog():
     assert len(app.ANCHOR_OPTIONS) == 29
 
     scenarios = [
-        (4000, ["Hospital"]),                  # base_j > 3000, has_med and not has_edu
-        (4000, ["University"]),                # base_j > 3000, has_edu and not has_med
-        (4000, ["Hospital", "University"]),    # base_j > 3000, else
-        (4000, []),                            # base_j > 3000, else
-        (1200, ["Supermarket", "Bank"]),       # base_j > 800, has_food and has_fin
-        (1200, ["Supermarket"]),               # base_j > 800, has_food and not has_fin
-        (1200, []),                            # base_j > 800, else
-        (300, ["Supermarket"]),                # base_j <= 800, has_food
-        (300, []),                             # base_j <= 800, else
+        (4000, ["Hospital"]),  # base_j > 3000, has_med and not has_edu
+        (4000, ["University"]),  # base_j > 3000, has_edu and not has_med
+        (4000, ["Hospital", "University"]),  # base_j > 3000, else
+        (4000, []),  # base_j > 3000, else
+        (1200, ["Supermarket", "Bank"]),  # base_j > 800, has_food and has_fin
+        (1200, ["Supermarket"]),  # base_j > 800, has_food and not has_fin
+        (1200, []),  # base_j > 800, else
+        (300, ["Supermarket"]),  # base_j <= 800, has_food
+        (300, []),  # base_j <= 800, else
     ]
     for base_j, features in scenarios:
         likely, dream = app.recommend_anchors(base_j, features)
@@ -274,14 +274,39 @@ def test_apply_anchor_to_tract_is_idempotent_and_validates_catalog():
 
 
 def test_counterfactual_mode_overlay_defaults_and_tract_focus():
-    assert app.get_objective_overlay_defaults("🔮 Counterfactual Simulation") == (False, False, False, False)
-    assert app.get_objective_overlay_defaults("Full Spectrum View (All Tracts)") == (True, True, True, True)
-    assert app.get_objective_overlay_defaults("⚠️ Severely Disadvantaged Focus") == (False, True, True, True)
-    assert app.get_objective_overlay_defaults("🌟 High-Growth Scaling Focus") == (True, False, False, False)
+    assert app.get_objective_overlay_defaults("🔮 Counterfactual Simulation") == (
+        False,
+        False,
+        False,
+        False,
+    )
+    assert app.get_objective_overlay_defaults("Full Spectrum View (All Tracts)") == (
+        True,
+        True,
+        True,
+        True,
+    )
+    assert app.get_objective_overlay_defaults("⚠️ Severely Disadvantaged Focus") == (
+        False,
+        True,
+        True,
+        True,
+    )
+    assert app.get_objective_overlay_defaults("🌟 High-Growth Scaling Focus") == (
+        True,
+        False,
+        False,
+        False,
+    )
 
     gdf = gpd.GeoDataFrame(
         {"GEOID": ["42003010300", "42003010400", "42101000100", "42101000200"]},
-        geometry=[Point(-79.99, 40.44), Point(-79.98, 40.45), Point(-75.16, 39.95), Point(-75.15, 39.96)],
+        geometry=[
+            Point(-79.99, 40.44),
+            Point(-79.98, 40.45),
+            Point(-75.16, 39.95),
+            Point(-75.15, 39.96),
+        ],
         crs="EPSG:4326",
     )
 
@@ -303,6 +328,8 @@ def test_requirements_txt_excludes_unused_scikit_learn():
     req_text = req_path.read_text(encoding="utf-8").lower()
     assert "scikit-learn" not in req_text
     assert "sklearn" not in req_text
+
+
 def test_regions_have_county_fips_and_resolve_within_county():
     from shapely.geometry import Polygon
 
@@ -385,4 +412,3 @@ def test_single_layer_control_and_plain_language_ui_guardrails():
     assert "disabled=True" in source
     assert "Pittsburgh (Allegheny County) only" in source
     assert "Data Sources and Assumptions" in source
-
