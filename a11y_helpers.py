@@ -1,23 +1,22 @@
-"""Shared Streamlit accessibility helpers for semantic headings, lists, and live regions.
+"""Shared Streamlit accessibility helpers for semantic headings, lists, live regions, and accessible visualizations.
 
-Implements WCAG 2.2 SC 1.3.1 (Info and Relationships) and SC 4.1.3 (Status Messages)
-using Techniques G115, G140, G141, C22, ARIA22, and ARIA19.
-Also provides reusable visualization accessibility helpers implementing WCAG 2.2
-SC 1.1.1 (G95, G74, G92, Situation F), SC 1.4.13 (SCR39), and SC 4.1.2 (ARIA14, G108).
+Implements WCAG 2.2 SC 1.1.1 (G95, G74, G92, Situation F), SC 1.3.1 (G115, G140, G141, C22, ARIA20),
+SC 1.4.13 (SCR39), SC 4.1.2 (ARIA14, G108), and SC 4.1.3 (ARIA22, ARIA19).
 """
 
 from __future__ import annotations
 
 import html
+import math
 import re
-from typing import Iterable, Optional, Union
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
+import pandas as pd
 import streamlit as st
 
-_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•▪◦●‣⁃\-*]+)\s+")
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[•▪◦●‣\u2043\-*]+)\s+")
 
-_A11Y_CSS = """
-<style>
+_SHARED_HEADING_SR_CSS = """
     .a11y-heading {
         margin-top: 0.5rem;
         margin-bottom: 0.5rem;
@@ -49,55 +48,66 @@ _A11Y_CSS = """
         white-space: nowrap !important;
         border: 0 !important;
     }
-</style>
 """
 
 
-def inject_a11y_styles() -> None:
-    """Inject CSS utility classes that decouple visual heading size from semantic level."""
-    st.markdown(_A11Y_CSS, unsafe_allow_html=True)
+def decorative_icon(emoji: str) -> str:
+    """Wrap a decorative emoji or color swatch so assistive technologies ignore it (WCAG 1.1.1 Situation F)."""
+    return f'<span aria-hidden="true">{html.escape(emoji)}</span>'
 
 
 def build_heading_html(
     text: str,
-    level: int,
+    level: int = 2,
     visual_level: Optional[Union[int, str]] = None,
     extra_class: str = "",
+    emoji: Optional[str] = None,
 ) -> str:
     """Build an HTML heading tag with visual sizing decoupled from semantic level."""
-    if not isinstance(level, int) or level < 1 or level > 6:
+    if not isinstance(level, int) or isinstance(level, bool) or level < 1 or level > 6:
         raise ValueError(f"Heading level must be an integer between 1 and 6, got {level!r}")
 
     if visual_level is None:
         size_class = f"a11y-h{level}"
-    elif isinstance(visual_level, int) and 1 <= visual_level <= 6:
+    elif (
+        isinstance(visual_level, int)
+        and not isinstance(visual_level, bool)
+        and 1 <= visual_level <= 6
+    ):
         size_class = f"a11y-h{visual_level}"
     elif visual_level == "compact":
         size_class = "a11y-h-compact"
     else:
-        raise ValueError(
-            f"visual_level must be 1..6, 'compact', or None, got {visual_level!r}"
-        )
+        raise ValueError(f"visual_level must be 1..6, 'compact', or None, got {visual_level!r}")
 
     classes = ["a11y-heading", size_class]
     if extra_class:
         classes.append(extra_class.strip())
     class_attr = html.escape(" ".join(classes), quote=True)
     escaped_text = html.escape(str(text))
-    return f'<h{level} class="{class_attr}">{escaped_text}</h{level}>'
+    prefix = f"{decorative_icon(emoji)} " if emoji else ""
+    return f'<h{level} class="{class_attr}">{prefix}{escaped_text}</h{level}>'
 
 
 def render_heading(
     text: str,
-    level: int,
+    level: int = 2,
     visual_level: Optional[Union[int, str]] = None,
-    container=None,
+    container: Any = None,
     extra_class: str = "",
+    emoji: Optional[str] = None,
+    sidebar: bool = False,
 ) -> None:
     """Render a semantic HTML heading (<h1..h6>) with independent visual styling."""
-    target = st if container is None else container
+    target = (st.sidebar if sidebar else st) if container is None else container
     target.markdown(
-        build_heading_html(text, level=level, visual_level=visual_level, extra_class=extra_class),
+        build_heading_html(
+            text,
+            level=level,
+            visual_level=visual_level,
+            extra_class=extra_class,
+            emoji=emoji,
+        ),
         unsafe_allow_html=True,
     )
 
@@ -132,7 +142,7 @@ def render_semantic_list(
     items: Iterable[str],
     ordered: bool = False,
     intro: Optional[str] = None,
-    container=None,
+    container: Any = None,
 ) -> None:
     """Render a native Markdown list (<ul>/<ol>) in the given Streamlit container."""
     target = st if container is None else container
@@ -168,7 +178,7 @@ class LiveRegion:
         self,
         region_id: str,
         politeness: str = "polite",
-        container=None,
+        container: Any = None,
         visually_hidden: bool = True,
     ) -> None:
         if politeness not in {"polite", "assertive"}:
@@ -210,7 +220,7 @@ class LiveRegion:
 def mount_live_region(
     region_id: str,
     politeness: str = "polite",
-    container=None,
+    container: Any = None,
     visually_hidden: bool = True,
 ) -> LiveRegion:
     """Mount a persistent live-region container early in a Streamlit script."""
@@ -222,43 +232,39 @@ def mount_live_region(
     )
 
 
-import math
-from typing import Any, Callable, Mapping, Sequence
-
-import pandas as pd
-import streamlit as st
-
-
-def decorative_icon(emoji: str) -> str:
-    """Wrap a decorative emoji so assistive technologies ignore it (WCAG 1.1.1 Situation F)."""
-    return f'<span aria-hidden="true">{html.escape(emoji)}</span>'
+def queue_live_announcement(state_key: str, message: str) -> None:
+    """Persist a pending status/alert message in st.session_state across st.rerun()."""
+    normalized = " ".join(str(message).split())
+    if normalized:
+        st.session_state[state_key] = normalized
 
 
-def render_heading(
-    text: str,
-    level: int = 2,
-    emoji: str | None = None,
-    sidebar: bool = False,
-) -> None:
-    """Render a semantic HTML heading with an optional aria-hidden decorative emoji."""
-    clamped_level = max(1, min(6, int(level)))
-    escaped_text = html.escape(text)
-    prefix = f"{decorative_icon(emoji)} " if emoji else ""
-    markup = f'<h{clamped_level} class="a11y-heading a11y-h{clamped_level}">{prefix}{escaped_text}</h{clamped_level}>'
-    target = st.sidebar if sidebar else st
-    target.markdown(markup, unsafe_allow_html=True)
+def flush_live_announcement(
+    region: LiveRegion,
+    state_key: str,
+    default_message: str | None = None,
+) -> str:
+    """Flush a queued st.session_state announcement into a mounted LiveRegion."""
+    pending = st.session_state.pop(state_key, None)
+    if pending:
+        region.announce(str(pending))
+        return region.last_message
+    if default_message is not None:
+        if default_message:
+            region.announce(default_message)
+        else:
+            region.clear()
+        return region.last_message
+    return region.last_message
 
 
 def get_a11y_css(theme: str = "dark") -> str:
-    """Return CSS for accessible visualization summaries and semantic companion tables."""
+    """Return CSS for semantic headings, sr-only live regions, visualization summaries, and companion tables."""
     if theme == "light":
-        return """
-        <style>
-            .a11y-heading { margin-top: 0.4rem; margin-bottom: 0.5rem; font-weight: 700; }
-            .a11y-h1 { font-size: 2.1rem; }
-            .a11y-h2 { font-size: 1.5rem; }
-            .a11y-h3 { font-size: 1.25rem; }
-            .a11y-h4 { font-size: 1.05rem; }
+        return (
+            "<style>\n"
+            + _SHARED_HEADING_SR_CSS
+            + """
             .a11y-viz-summary {
                 background-color: #f8f9fa;
                 color: #1f2937;
@@ -322,14 +328,13 @@ def get_a11y_css(theme: str = "dark") -> str:
             }
         </style>
         """
+        )
 
-    return """
-    <style>
-        .a11y-heading { margin-top: 0.4rem; margin-bottom: 0.5rem; font-weight: 700; color: #f0f6fc; }
-        .a11y-h1 { font-size: 2.1rem; }
-        .a11y-h2 { font-size: 1.45rem; }
-        .a11y-h3 { font-size: 1.2rem; }
-        .a11y-h4 { font-size: 1.02rem; }
+    return (
+        "<style>\n"
+        + _SHARED_HEADING_SR_CSS
+        + """
+        .a11y-heading { color: #f0f6fc; }
         .a11y-viz-summary {
             background-color: #161b22;
             color: #e6edf3;
@@ -394,10 +399,11 @@ def get_a11y_css(theme: str = "dark") -> str:
         }
     </style>
     """
+    )
 
 
 def inject_a11y_styles(theme: str = "dark") -> None:
-    """Inject accessible summary and table CSS into the Streamlit page."""
+    """Inject accessible heading, sr-only, summary, and table CSS into the Streamlit page."""
     st.markdown(get_a11y_css(theme=theme), unsafe_allow_html=True)
 
 
@@ -542,3 +548,57 @@ def render_accessible_table(
         ),
         unsafe_allow_html=True,
     )
+
+
+def render_accessible_chart(
+    chart_fn: Callable[[], Any],
+    df: pd.DataFrame,
+    title: str,
+    summary_text: str,
+    table_caption: str | None = None,
+    columns: Sequence[str] | None = None,
+    column_labels: Mapping[str, str] | None = None,
+    formatters: Mapping[str, Callable[[Any], str]] | None = None,
+    page_size: int = 15,
+    key_prefix: str = "a11y_chart",
+    region_label: str | None = None,
+    empty_message: str = "No chart data available.",
+    expander_label: str | None = None,
+    expander_expanded: bool = False,
+) -> Any:
+    """Render a chart paired with a text summary and semantic HTML companion table (WCAG 1.1.1 G95/G74/G92)."""
+    chart_result = chart_fn()
+    render_viz_summary(title, summary_text, region_label=region_label or title)
+
+    table_df = df
+    if df is not None and not df.empty and df.index.name is not None:
+        if columns is None or (df.index.name in columns and df.index.name not in df.columns):
+            table_df = df.reset_index()
+
+    resolved_caption = table_caption or f"{title} — Data Table"
+    if expander_label:
+        with st.expander(expander_label, expanded=expander_expanded):
+            render_accessible_table(
+                table_df,
+                caption=resolved_caption,
+                columns=columns,
+                column_labels=column_labels,
+                formatters=formatters,
+                page_size=page_size,
+                key_prefix=key_prefix,
+                empty_message=empty_message,
+                region_label=resolved_caption,
+            )
+    else:
+        render_accessible_table(
+            table_df,
+            caption=resolved_caption,
+            columns=columns,
+            column_labels=column_labels,
+            formatters=formatters,
+            page_size=page_size,
+            key_prefix=key_prefix,
+            empty_message=empty_message,
+            region_label=resolved_caption,
+        )
+    return chart_result
