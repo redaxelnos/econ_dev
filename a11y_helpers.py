@@ -100,6 +100,13 @@ def render_heading(
     sidebar: bool = False,
 ) -> None:
     """Render a semantic HTML heading (<h1..h6>) with optional aria-hidden emoji and styling."""
+    clamped_level = max(1, min(6, int(level)))
+    markup = build_heading_html(
+        text,
+        level=clamped_level,
+        visual_level=visual_level,
+        extra_class=extra_class,
+        emoji=emoji,
     target = (st.sidebar if sidebar else st) if container is None else container
     target.markdown(
         build_heading_html(
@@ -111,6 +118,8 @@ def render_heading(
         ),
         unsafe_allow_html=True,
     )
+    target = (st.sidebar if sidebar else st) if container is None else container
+    target.markdown(markup, unsafe_allow_html=True)
 
 
 def strip_bullet_prefix(item: str) -> str:
@@ -260,11 +269,13 @@ def flush_live_announcement(
 
 
 def get_a11y_css(theme: str = "dark") -> str:
+    """Return CSS for accessible headings, live regions, summaries, and semantic companion tables."""
     """Return CSS for semantic headings, sr-only live regions, visualization summaries, and companion tables."""
     if theme == "light":
         return (
             "<style>\n"
             + _SHARED_HEADING_SR_CSS
+            + _SR_ONLY_CSS
             + """
             .a11y-viz-summary {
                 background-color: #f8f9fa;
@@ -336,6 +347,7 @@ def get_a11y_css(theme: str = "dark") -> str:
     return (
         "<style>\n"
         + _SHARED_HEADING_SR_CSS
+        + _SR_ONLY_CSS
         + """
         .a11y-heading { color: #f0f6fc; }
         .a11y-viz-summary {
