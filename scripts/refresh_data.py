@@ -8,10 +8,11 @@ Fetches the latest available federal datasets for Pennsylvania:
     public ACS Table-Based Summary File fallback)
   - HUD Qualified Census Tracts (QCT) boundaries
   - HUD Federal Opportunity Zones (OZ) boundaries
+  - WPRDC Pittsburgh commercial building permits (validated coordinates & positive cost)
 
-Validates schemas, non-empty row counts, and Pennsylvania GEOID prefixes ('42')
-in a staging directory before atomically updating versioned GeoParquet snapshots
-and data/data_manifest.json.
+Validates schemas, non-empty row counts, positive permit costs, coordinate bounds,
+and Pennsylvania GEOID prefixes ('42') in a staging directory before atomically
+updating versioned GeoParquet snapshots and data/data_manifest.json.
 """
 
 from __future__ import annotations
@@ -51,6 +52,13 @@ HUD_OZ_SERVICE_URL = (
     "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/"
     "Opportunity_Zones/FeatureServer"
 )
+WPRDC_CKAN_BASE_URL = "https://data.wprdc.org/api/3/action"
+WPRDC_PERMITS_PACKAGE_ID = "pli-permits"
+WPRDC_PERMITS_LIMIT = 2000
+PA_LAT_MIN = 39.7
+PA_LAT_MAX = 42.3
+PA_LON_MIN = -80.6
+PA_LON_MAX = -74.6
 
 
 class ValidationError(RuntimeError):
@@ -383,6 +391,176 @@ def fetch_arcgis_pa_layer(
     return gdf, query_url, vintage
 
 
+def discover_wprdc_permit_resource(session: requests.Session) -> tuple[str, str, str]:
+    """Discover the active WPRDC CKAN datastore resource for Pittsburgh PLI building permits."""
+    resources: list[dict[str, Any]] = []
+    pkg_show_url = f"{WPRDC_CKAN_BASE_URL}/package_show"
+    try:
+        resp = session.get(
+            pkg_show_url,
+            params={"id": WPRDC_PERMITS_PACKAGE_ID},
+            timeout=REQUEST_TIMEOUT,
+        )
+        if resp.status_code == 200:
+            payload = resp.json()
+            if payload.get("success") and isinstance(payload.get("result"), dict):
+                resources = payload["result"].get("resources", [])
+    except (requests.RequestException, ValueError):
+        resources = []
+
+    if not resources:
+        search_url = f"{WPRDC_CKAN_BASE_URL}/package_search"
+        resp = session.get(
+            search_url,
+            params={"q": "pittsburgh pli permits", "rows": 5},
+            timeout=REQUEST_TIMEOUT,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        for pkg in payload.get("result", {}).get("results", []):
+            if (
+                pkg.get("name") == WPRDC_PERMITS_PACKAGE_ID
+                or "pli" in str(pkg.get("title", "")).lower()
+            ):
+                resources.extend(pkg.get("resources", []))
+
+    active = [r for r in resources if r.get("datastore_active") and r.get("id")]
+    if not active:
+        raise RuntimeError(
+            f"Unable to discover active WPRDC datastore resource for package '{WPRDC_PERMITS_PACKAGE_ID}'."
+        )
+
+    def _sort_key(res: dict[str, Any]) -> tuple[int, str]:
+        is_csv = 1 if str(res.get("format", "")).upper() == "CSV" else 0
+        modified = str(res.get("last_modified") or res.get("created") or "")
+        return (is_csv, modified)
+
+    active.sort(key=_sort_key, reverse=True)
+    chosen = active[0]
+    return (
+        str(chosen["id"]),
+        str(chosen.get("name") or "PLI Permits"),
+        str(chosen.get("last_modified") or chosen.get("created") or ""),
+    )
+
+
+def fetch_wprdc_commercial_permits(
+    session: requests.Session,
+    limit: int = WPRDC_PERMITS_LIMIT,
+) -> tuple[gpd.GeoDataFrame, str, str, str]:
+    """Fetch and normalize Pittsburgh commercial building permits from the active WPRDC resource."""
+    resource_id, resource_name, last_modified = discover_wprdc_permit_resource(session)
+    sql_url = f"{WPRDC_CKAN_BASE_URL}/datastore_search_sql"
+    search_url = f"{WPRDC_CKAN_BASE_URL}/datastore_search"
+
+    records: list[dict[str, Any]] = []
+    endpoint_url = f"{search_url}?resource_id={resource_id}"
+
+    sql_query = (
+        f"SELECT permit_id, permit_type, work_description, address, neighborhood, "
+        f"issue_date, commercial_or_residential, total_project_value, latitude, longitude "
+        f'FROM "{resource_id}" '
+        f"WHERE commercial_or_residential = 'Commercial' "
+        f"AND total_project_value > 0 "
+        f"AND latitude IS NOT NULL AND longitude IS NOT NULL "
+        f"ORDER BY issue_date DESC LIMIT {int(limit)}"
+    )
+    try:
+        resp = session.get(sql_url, params={"sql": sql_query}, timeout=REQUEST_TIMEOUT)
+        if resp.status_code == 200:
+            payload = resp.json()
+            if payload.get("success"):
+                records = payload.get("result", {}).get("records", [])
+    except (requests.RequestException, ValueError):
+        records = []
+
+    if not records:
+        resp = session.get(
+            search_url,
+            params={
+                "resource_id": resource_id,
+                "filters": json.dumps({"commercial_or_residential": "Commercial"}),
+                "limit": int(limit),
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        if not payload.get("success"):
+            raise RuntimeError(f"WPRDC datastore_search failed for resource {resource_id}.")
+        records = payload.get("result", {}).get("records", [])
+
+    if not records:
+        raise ValidationError(
+            f"No commercial permit records returned for WPRDC resource {resource_id}."
+        )
+
+    df = pd.DataFrame(records)
+    cost_col = "total_project_value" if "total_project_value" in df.columns else "estimated_cost"
+    lat_col = "latitude" if "latitude" in df.columns else "y"
+    lon_col = "longitude" if "longitude" in df.columns else "x"
+
+    missing_source_cols = [c for c in (cost_col, lat_col, lon_col) if c not in df.columns]
+    if missing_source_cols:
+        raise ValidationError(
+            f"wprdc_permits: missing expected source columns {missing_source_cols} "
+            f"in resource {resource_id}."
+        )
+
+    df["cost"] = pd.to_numeric(df[cost_col], errors="coerce")
+    df["latitude"] = pd.to_numeric(df[lat_col], errors="coerce")
+    df["longitude"] = pd.to_numeric(df[lon_col], errors="coerce")
+
+    valid_mask = (
+        df["cost"].notna()
+        & (df["cost"] > 0)
+        & df["latitude"].notna()
+        & df["longitude"].notna()
+        & df["latitude"].between(PA_LAT_MIN, PA_LAT_MAX)
+        & df["longitude"].between(PA_LON_MIN, PA_LON_MAX)
+    )
+    df = df.loc[valid_mask].copy()
+    if df.empty:
+        raise ValidationError(
+            f"wprdc_permits: no valid positive-cost commercial permits within PA bounds "
+            f"for resource {resource_id}."
+        )
+
+    keep_cols = [
+        c
+        for c in (
+            "permit_id",
+            "permit_type",
+            "work_description",
+            "address",
+            "neighborhood",
+            "issue_date",
+            "cost",
+            "latitude",
+            "longitude",
+        )
+        if c in df.columns
+    ]
+    df = df[keep_cols].copy()
+    df["cost"] = df["cost"].astype("float64")
+    df["latitude"] = df["latitude"].astype("float64")
+    df["longitude"] = df["longitude"].astype("float64")
+
+    gdf = gpd.GeoDataFrame(
+        df,
+        geometry=gpd.points_from_xy(df["longitude"], df["latitude"]),
+        crs="EPSG:4326",
+    )
+
+    vintage_date = (
+        last_modified[:10]
+        if last_modified
+        else dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    )
+    vintage = f"{resource_name} (Resource {resource_id[:8]}, updated {vintage_date})"
+    return gdf, endpoint_url, vintage, resource_id
+
+
 def validate_geodataframe(
     gdf: gpd.GeoDataFrame,
     dataset_name: str,
@@ -439,6 +617,31 @@ def validate_tracts_snapshot(gdf_tracts: gpd.GeoDataFrame) -> None:
         )
 
 
+def validate_permits_snapshot(gdf_permits: gpd.GeoDataFrame) -> None:
+    """Validate WPRDC commercial building permits GeoDataFrame."""
+    required = ["cost", "latitude", "longitude", "geometry"]
+    validate_geodataframe(gdf_permits, "wprdc_permits", required, require_pa_geoid=False)
+
+    costs = pd.to_numeric(gdf_permits["cost"], errors="coerce")
+    if costs.isna().any() or (costs <= 0).any():
+        raise ValidationError(
+            "wprdc_permits: all published commercial permits must have positive cost > 0."
+        )
+
+    lats = pd.to_numeric(gdf_permits["latitude"], errors="coerce")
+    lons = pd.to_numeric(gdf_permits["longitude"], errors="coerce")
+    if lats.isna().any() or lons.isna().any():
+        raise ValidationError("wprdc_permits: contains null latitude or longitude values.")
+    if (
+        not lats.between(PA_LAT_MIN, PA_LAT_MAX).all()
+        or not lons.between(PA_LON_MIN, PA_LON_MAX).all()
+    ):
+        raise ValidationError(
+            f"wprdc_permits: coordinates out of Pennsylvania bounds "
+            f"(lat [{PA_LAT_MIN}, {PA_LAT_MAX}], lon [{PA_LON_MIN}, {PA_LON_MAX}])."
+        )
+
+
 def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> dict[str, Any]:
     """Fetch, validate, stage, and atomically publish all versioned snapshots and manifest."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -470,6 +673,10 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
 
     print("Fetching HUD Opportunity Zones (OZ)...")
     gdf_oz, oz_endpoint, oz_vintage = fetch_arcgis_pa_layer(session, HUD_OZ_SERVICE_URL, "OZ")
+    print("Fetching WPRDC Pittsburgh Commercial Building Permits...")
+    gdf_permits, permits_endpoint, permits_vintage, permits_resource_id = (
+        fetch_wprdc_commercial_permits(session)
+    )
 
     # Merge TIGER + LODES8 + ACS on 11-digit PA GEOID
     gdf_tracts = gdf_tiger.merge(df_jobs, on="GEOID", how="left")
@@ -492,10 +699,12 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
     validate_geodataframe(
         gdf_oz, "opportunity_zones", ["GEOID", "TRACT", "STATE_NAME", "Designation", "geometry"]
     )
+    validate_permits_snapshot(gdf_permits)
 
     tracts_filename = f"pa_tracts_lodes8_acs_{snapshot_id}.parquet"
     qct_filename = f"pa_qct_{snapshot_id}.parquet"
     oz_filename = f"pa_oz_{snapshot_id}.parquet"
+    permits_filename = f"pa_permits_{snapshot_id}.parquet"
 
     acs_valid_count = int(gdf_tracts["median_home_value"].notna().sum())
     acs_suppressed_count = int(gdf_tracts["median_home_value"].isna().sum())
@@ -556,6 +765,16 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
                 "refreshed_at_utc": refreshed_at_utc,
                 "file": oz_filename,
             },
+            "wprdc_permits": {
+                "name": "Western PA Regional Data Center Commercial Building Permits (Pittsburgh)",
+                "vintage": permits_vintage,
+                "resource_id": permits_resource_id,
+                "source_agency": "City of Pittsburgh Department of Permits, Licenses, and Inspections (WPRDC)",
+                "upstream_endpoint": permits_endpoint,
+                "record_count": len(gdf_permits),
+                "refreshed_at_utc": refreshed_at_utc,
+                "file": permits_filename,
+            },
         },
     }
 
@@ -565,11 +784,13 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
         staged_tracts = staging_dir / tracts_filename
         staged_qct = staging_dir / qct_filename
         staged_oz = staging_dir / oz_filename
+        staged_permits = staging_dir / permits_filename
         staged_manifest = staging_dir / "data_manifest.json"
 
         gdf_tracts.to_parquet(staged_tracts, index=False, compression="snappy")
         gdf_qct.to_parquet(staged_qct, index=False, compression="snappy")
         gdf_oz.to_parquet(staged_oz, index=False, compression="snappy")
+        gdf_permits.to_parquet(staged_permits, index=False, compression="snappy")
         staged_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
         # Verify read-back of staged Parquet files
@@ -584,9 +805,10 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
             "opportunity_zones_readback",
             ["GEOID", "TRACT", "STATE_NAME", "Designation", "geometry"],
         )
+        validate_permits_snapshot(gpd.read_parquet(staged_permits))
 
         # Promote new Parquet files, then atomically replace data_manifest.json
-        new_files = {tracts_filename, qct_filename, oz_filename}
+        new_files = {tracts_filename, qct_filename, oz_filename, permits_filename}
         for fname in new_files:
             os.replace(staging_dir / fname, output_dir / fname)
         os.replace(staged_manifest, output_dir / "data_manifest.json")
