@@ -15,6 +15,12 @@ from shapely.geometry import Polygon
 
 from scenario_snapshots import compute_scenario_portfolio
 from simulation_utils import (
+    ANALYSIS_MODE_OPTIONS,
+    BASE_METRIC_OPTIONS,
+    FEATURE_OPTIONS,
+    IO_MATRIX,
+    MAX_URL_QUERY_LENGTH,
+    apply_recommended_anchor,
     build_halo_breakdown_df,
     build_io_breakdown_df,
     build_phase_timeline_df,
@@ -26,7 +32,10 @@ from simulation_utils import (
     compute_percentile_bounds,
     compute_spillover_halo,
     compute_tract_io_projection,
+    decode_scenario_url_state,
+    encode_scenario_url_state,
     export_scenario_csv,
+    export_scenario_html_brief,
     export_scenario_json,
     fetch_federal_boundaries,
     fetch_osm_regional,
@@ -36,9 +45,11 @@ from simulation_utils import (
     format_status_warning,
     get_memoized_scenario_exports,
     make_loader_status,
+    recommend_tract_anchors,
     resolve_region_geoid,
     sanitize_csv_cell,
     sanitize_dataframe_for_csv,
+    validate_hydrated_geoids,
 )
 
 
@@ -70,7 +81,7 @@ def _make_sample_gdf() -> gpd.GeoDataFrame:
 
 class TestPercentileClipping:
     def test_bounds_use_5th_and_95th_percentiles_not_extremes(self):
-        values = pd.Series([-10000, *list(range(-50, 51)), 50000])
+        values = pd.Series([-10000, *range(-50, 51), 50000])
         vmin, vmax = compute_percentile_bounds(values)
         expected_p5, expected_p95 = np.percentile(values, [5, 95])
         assert vmin == pytest.approx(expected_p5)
@@ -789,3 +800,397 @@ class TestCsvFormulaSanitization:
         assert row["multiline"] == "ok\n'=1+1"
         assert row["delta_capex_millions"] == "-12.5"
         assert row["delta_jobs"] == "-7"
+
+
+class TestScenarioUrlStateCodec:
+    def test_single_tract_round_trip_uses_compact_feature_indices(self):
+        anchors = [
+            FEATURE_OPTIONS[1],  # Medium / Regional-Scale Hospital / Medical Center
+            FEATURE_OPTIONS[26],  # Medium / Regional Bus Rapid Transit (BRT) Corridor
+        ]
+        encoded = encode_scenario_url_state(
+            selected_region="Pittsburgh",
+            selected_geoid="42003020100",
+            analysis_mode=ANALYSIS_MODE_OPTIONS[0],
+            base_metric=BASE_METRIC_OPTIONS[0],
+            tract_modifications={"42003020100": anchors},
+        )
+        assert encoded["truncated"] is False
+        assert encoded["warning"] is None
+        assert encoded["query_string"] == "?region=Pittsburgh&tract=42003020100&anchors=1,26"
+        assert encoded["params"] == {
+            "region": "Pittsburgh",
+            "tract": "42003020100",
+            "anchors": "1,26",
+        }
+
+        decoded = decode_scenario_url_state(
+            encoded["params"],
+            valid_regions=["Statewide View", "Pittsburgh", "Philadelphia"],
+            valid_geoids={"42003020100", "42101000600"},
+        )
+        assert decoded["has_params"] is True
+        assert decoded["warnings"] == []
+        assert decoded["selected_region"] == "Pittsburgh"
+        assert decoded["selected_geoid"] == "42003020100"
+        assert decoded["analysis_mode"] == ANALYSIS_MODE_OPTIONS[0]
+        assert decoded["base_metric"] == BASE_METRIC_OPTIONS[0]
+        assert decoded["tract_modifications"] == {"42003020100": anchors}
+
+    def test_multi_tract_round_trip_with_mode_metric_and_compression(self):
+        mods = {
+            f"4200301{i:04d}": [FEATURE_OPTIONS[1], FEATURE_OPTIONS[5], FEATURE_OPTIONS[26]]
+            for i in range(6)
+        }
+        encoded = encode_scenario_url_state(
+            selected_region="Philadelphia",
+            selected_geoid="42003010000",
+            analysis_mode="Counterfactual Simulation",
+            base_metric="High-Wage Job Growth (Exceeding $40k/yr)",
+            tract_modifications=mods,
+        )
+        assert encoded["truncated"] is False
+        assert encoded["params"]["mode"] == "simulation"
+        assert encoded["params"]["metric"] == "high_wage"
+        assert encoded["params"]["mods"].startswith("z:")
+        assert len(encoded["query_string"]) <= MAX_URL_QUERY_LENGTH
+
+        decoded = decode_scenario_url_state(
+            encoded["params"],
+            valid_regions=["Statewide View", "Pittsburgh", "Philadelphia"],
+            valid_geoids=set(mods.keys()),
+        )
+        assert decoded["warnings"] == []
+        assert decoded["selected_region"] == "Philadelphia"
+        assert decoded["selected_geoid"] == "42003010000"
+        assert decoded["analysis_mode"] == "Counterfactual Simulation"
+        assert decoded["base_metric"] == "High-Wage Job Growth (Exceeding $40k/yr)"
+        assert decoded["tract_modifications"] == mods
+
+    def test_malformed_and_unknown_parameters_recover_safely_with_warnings(self):
+        decoded = decode_scenario_url_state(
+            {
+                "region": "UnknownCity",
+                "tract": "99999999999",
+                "mode": "nonexistent_mode",
+                "metric": "bad_metric",
+                "anchors": "1,999,Not A Real Anchor",
+                "mods": "z:!!!corrupted_base64!!!",
+            },
+            valid_regions=["Statewide View", "Pittsburgh"],
+            valid_geoids={"42003020100"},
+            default_region="Statewide View",
+            default_geoid="42003020100",
+        )
+        assert decoded["selected_region"] == "Statewide View"
+        assert decoded["selected_geoid"] == "42003020100"
+        assert decoded["analysis_mode"] == ANALYSIS_MODE_OPTIONS[0]
+        assert decoded["base_metric"] == BASE_METRIC_OPTIONS[0]
+        # Valid anchor #1 was still recovered for the fallback valid geoid
+        assert decoded["tract_modifications"] == {"42003020100": [FEATURE_OPTIONS[1]]}
+        joined = " ".join(decoded["warnings"])
+        assert "UnknownCity" in joined
+        assert "99999999999" in joined
+        assert "nonexistent_mode" in joined
+        assert "bad_metric" in joined
+        assert "999" in joined
+        assert "Not A Real Anchor" in joined
+        assert "mods" in joined
+
+    def test_validate_hydrated_geoids_skips_invalid_geoids_and_keeps_valid(self):
+        geoid, mods, warnings = validate_hydrated_geoids(
+            selected_geoid="99999999999",
+            tract_modifications={
+                "42003010300": [FEATURE_OPTIONS[1], "Invalid Anchor"],
+                "88888888888": [FEATURE_OPTIONS[26]],
+            },
+            valid_geoids={"42003010300", "42003010400"},
+            geoid_from_url=True,
+        )
+        assert geoid is None
+        assert mods == {"42003010300": [FEATURE_OPTIONS[1]]}
+        joined = " ".join(warnings)
+        assert "99999999999" in joined
+        assert "88888888888" in joined
+        assert "Invalid Anchor" in joined
+
+    def test_url_length_cap_truncates_large_portfolio_and_warns_to_use_json(self):
+        # Create a high-entropy multi-tract portfolio that exceeds 1,800 chars even after zlib
+        rng = np.random.default_rng(42)
+        large_mods = {}
+        for i in range(600):
+            geoid = f"42{rng.integers(100, 999)}{i:06d}"
+            chosen = rng.choice(len(FEATURE_OPTIONS), size=6, replace=False)
+            large_mods[geoid] = [FEATURE_OPTIONS[int(idx)] for idx in chosen]
+        encoded = encode_scenario_url_state(
+            selected_region="Pittsburgh",
+            selected_geoid="42000000000",
+            tract_modifications=large_mods,
+            max_length=MAX_URL_QUERY_LENGTH,
+        )
+        assert encoded["truncated"] is True
+        assert encoded["warning"] is not None
+        assert "1,800" in encoded["warning"]
+        assert "JSON" in encoded["warning"]
+        assert len(encoded["query_string"]) <= MAX_URL_QUERY_LENGTH
+        assert "mods" not in encoded["params"]
+        assert "anchors" not in encoded["params"]
+
+
+class TestExecutiveHtmlBriefAndMemoization:
+    def test_export_scenario_html_brief_contains_all_sections_and_print_css(self):
+        gdf = _make_sample_gdf()
+        mods = {
+            "42003010300": [
+                FEATURE_OPTIONS[1],
+                FEATURE_OPTIONS[26],
+            ],
+        }
+        records = build_scenario_export_records(
+            gdf, mods, "42003010300", "Pittsburgh", scope="active"
+        )
+        brief_html = export_scenario_html_brief(
+            records,
+            selected_region="Pittsburgh",
+            scope="active",
+            tract_display_names={"42003010300": "Allegheny County Tract 103"},
+            data_provenance={
+                "lodes_years": "2016 & 2021",
+                "acs_year": "2022",
+                "acs_status": "Live ACS 5-Year B25077_001E",
+                "tiger_year": "2021",
+            },
+        )
+        assert "<!DOCTYPE html>" in brief_html
+        assert "@media print" in brief_html
+        assert "@page" in brief_html
+        assert "Allegheny County Tract 103" in brief_html
+        assert "Projected Economic &amp; Fiscal Impact" in brief_html
+        assert "Deployed Anchor Portfolio" in brief_html
+        assert "Anchor #1" in brief_html
+        assert "Anchor #26" in brief_html
+        assert "Regional Spillover Impact" in brief_html
+        assert "Phased Workforce Milestones" in brief_html
+        assert "U.S. Census LEHD LODES8" in brief_html
+        assert "B25077_001E" in brief_html
+        assert "OpenStreetMap" in brief_html
+
+    def test_export_scenario_html_brief_escapes_html_injection(self):
+        records = [
+            {
+                "geoid": "42003010300",
+                "region": '<script>alert("xss")</script>',
+                "deployed_anchors": ['<img src=x onerror="alert(1)">'],
+                "anchor_count": 1,
+                "plausible_anchors": ['<img src=x onerror="alert(1)">'],
+                "stretch_anchors": [],
+                "dream_anchors": [],
+                "tod_synergy_active": False,
+                "topology_zone_type": "<b>Urban</b>",
+                "halo_radius_miles": 2.0,
+                "spillover_tract_count": 1,
+                "spillover_geoids": ["42003010400"],
+                "capex_millions": 150,
+                "construction_jobs": 400,
+                "direct_jobs": 300,
+                "local_indirect_jobs": 48.0,
+                "local_induced_jobs": 60.0,
+                "local_retail_jobs": 30.0,
+                "local_jobs_created": 438.0,
+                "host_tax_lift": 3500000,
+                "housing_lift_pct": 8.0,
+                "halo_indirect_jobs": 72.0,
+                "halo_induced_jobs": 90.0,
+                "halo_retail_jobs": 45.0,
+                "halo_total_jobs": 207.0,
+                "halo_tax_lift": 1225000.0,
+                "halo_housing_lift_pct": 2.4,
+                "total_stabilized_jobs": 645,
+                "total_annual_tax_yield": 4725000.0,
+                "max_build_years": 3,
+                "job_categories": ["<svg onload=alert(2)>"],
+            }
+        ]
+        brief_html = export_scenario_html_brief(
+            records,
+            selected_region='<script>alert("region")</script>',
+            scope="active",
+            tract_display_names={"42003010300": '<script>alert("tract")</script>'},
+            data_provenance={"acs_status": '<script>alert("prov")</script>'},
+        )
+        assert "<script>" not in brief_html
+        assert "<img " not in brief_html
+        assert "<svg " not in brief_html
+        assert "&lt;script&gt;alert(&quot;region&quot;)&lt;/script&gt;" in brief_html
+        assert "&lt;script&gt;alert(&quot;tract&quot;)&lt;/script&gt;" in brief_html
+        assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in brief_html
+
+    def test_get_memoized_scenario_exports_caches_html_brief(self):
+        gdf = _make_sample_gdf()
+        mods = {"42101000100": [FEATURE_OPTIONS[22]]}
+        session_state = {}
+
+        with patch(
+            "simulation_utils.export_scenario_html_brief",
+            wraps=export_scenario_html_brief,
+        ) as wrapped_html:
+            r1, csv1, json1, html1 = get_memoized_scenario_exports(
+                session_state=session_state,
+                gdf_mapped=gdf,
+                tract_modifications=mods,
+                selected_geoid="42101000100",
+                selected_region="Philadelphia",
+                scope="active",
+                tract_display_names={"42101000100": "Philadelphia County Tract 1"},
+                include_html=True,
+            )
+            assert wrapped_html.call_count == 1
+            assert "<!DOCTYPE html>" in html1
+
+            # Second call with identical inputs hits cache without rebuilding HTML
+            r2, csv2, json2, html2 = get_memoized_scenario_exports(
+                session_state=session_state,
+                gdf_mapped=gdf,
+                tract_modifications=mods,
+                selected_geoid="42101000100",
+                selected_region="Philadelphia",
+                scope="active",
+                tract_display_names={"42101000100": "Philadelphia County Tract 1"},
+                include_html=True,
+            )
+            assert wrapped_html.call_count == 1
+            assert html2 == html1
+            assert r2 == r1
+            assert csv2 == csv1
+            assert json2 == json1
+
+            # Changing scope invalidates cache and regenerates HTML
+            get_memoized_scenario_exports(
+                session_state=session_state,
+                gdf_mapped=gdf,
+                tract_modifications=mods,
+                selected_geoid="42101000100",
+                selected_region="Philadelphia",
+                scope="all",
+                tract_display_names={"42101000100": "Philadelphia County Tract 1"},
+                include_html=True,
+            )
+            assert wrapped_html.call_count == 2
+
+
+class TestAnchorRecommendations:
+    @pytest.mark.parametrize(
+        ("baseline_jobs", "detected_features", "expected_likely", "expected_dream"),
+        [
+            # > 3000 jobs: has_med and not has_edu
+            (
+                4500,
+                ["Hospital", "Bank"],
+                "Medium / Regional-Scale College / University",
+                "Large / Enterprise Mega-Scale Tech / R&D Campus",
+            ),
+            # > 3000 jobs: has_edu and not has_med
+            (
+                3001,
+                ["University"],
+                "Medium / Regional-Scale Hospital / Medical Center",
+                "Large / Enterprise Mega-Scale Advanced Manufacturing",
+            ),
+            # > 3000 jobs: both med and edu
+            (
+                5000,
+                ["Clinic", "College"],
+                "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+                "Large / Enterprise Smart Freight Corridor",
+            ),
+            # > 3000 jobs: neither med nor edu
+            (
+                3500,
+                [],
+                "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+                "Large / Enterprise Smart Freight Corridor",
+            ),
+            # 801..3000 jobs: has_food and has_fin (also checks upper boundary 3000)
+            (
+                3000,
+                ["Supermarket", "Bank"],
+                "Small / Community-Scale Childcare Facility",
+                "Medium / Regional-Scale Hospital / Medical Center",
+            ),
+            # 801..3000 jobs: has_food and not has_fin
+            (
+                1500,
+                ["Mall"],
+                "Small / Community-Scale Bank / Financial Institution",
+                "Medium / Regional-Scale Tech / R&D Campus",
+            ),
+            # 801..3000 jobs: no food
+            (
+                801,
+                ["Bank"],
+                "Small / Community-Scale Grocery Store / Supermarket",
+                "Large / Enterprise Mega-Scale Hospital / Medical Center",
+            ),
+            # <= 800 jobs: has_food (also checks boundary 800)
+            (
+                800,
+                ["Convenience"],
+                "Small / Community EV Charging & Micro-Grid Hub",
+                "Medium / Regional-Scale Advanced Manufacturing",
+            ),
+            # <= 800 jobs: no food
+            (
+                250,
+                [],
+                "Small / Community-Scale Childcare Facility",
+                "Small / Community-Scale Bank / Financial Institution",
+            ),
+            # Edge case: None / NaN jobs and None features
+            (
+                None,
+                None,
+                "Small / Community-Scale Childcare Facility",
+                "Small / Community-Scale Bank / Financial Institution",
+            ),
+        ],
+    )
+    def test_all_branches_return_canonical_feature_options_and_io_matrix_keys(
+        self,
+        baseline_jobs,
+        detected_features,
+        expected_likely,
+        expected_dream,
+    ):
+        likely, dream = recommend_tract_anchors(baseline_jobs, detected_features)
+        assert likely == expected_likely
+        assert dream == expected_dream
+        assert likely in FEATURE_OPTIONS
+        assert likely in IO_MATRIX
+        assert dream in FEATURE_OPTIONS
+        assert dream in IO_MATRIX
+
+    def test_apply_recommended_anchor_is_idempotent_and_validates_catalog(self):
+        mods: dict[str, list[str]] = {}
+        anchor_a = "Medium / Regional-Scale College / University"
+        anchor_b = "Large / Enterprise Mega-Scale Tech / R&D Campus"
+
+        updated, added = apply_recommended_anchor(mods, "42003020100", anchor_a)
+        assert added is True
+        assert updated == [anchor_a]
+        assert mods["42003020100"] == [anchor_a]
+
+        # Re-applying the same anchor does not duplicate it
+        updated_dup, added_dup = apply_recommended_anchor(mods, "42003020100", anchor_a)
+        assert added_dup is False
+        assert updated_dup == [anchor_a]
+        assert mods["42003020100"] == [anchor_a]
+
+        # Applying a second distinct anchor appends it cleanly
+        updated_both, added_second = apply_recommended_anchor(mods, "42003020100", anchor_b)
+        assert added_second is True
+        assert updated_both == [anchor_a, anchor_b]
+        assert mods["42003020100"] == [anchor_a, anchor_b]
+
+        # Reject non-canonical anchor names
+        with pytest.raises(ValueError, match="canonical IO_MATRIX"):
+            apply_recommended_anchor(mods, "42003020100", "Medium / Regional Hospital")

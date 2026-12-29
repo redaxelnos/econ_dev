@@ -87,7 +87,9 @@ def test_econ_dev_app_wires_tract_selector_and_map_nav():
 
 
 def test_map_navigation_controls_live_region_and_plain_labels():
-    source = (REPO_ROOT / "a11y_controls.py").read_text(encoding="utf-8")
+    import inspect
+
+    source = inspect.getsource(a11y_controls.render_map_navigation_controls)
     assert "queue_live_announcement(" in source
     assert "flush_live_announcement(" in source
     assert "mount_live_region(" in source
