@@ -114,7 +114,7 @@ All datasets are queried live at runtime and cached in memory via `@st.cache_dat
 
 ### Automated & Manual Refresh
 
-- **Automated Snapshot Refresh:** Runs on a monthly schedule (and manually via `workflow_dispatch`) in [`.github/workflows/refresh_data.yml`](.github/workflows/refresh_data.yml), refreshing Parquet snapshots and recording provenance metadata in [`data/data_manifest.json`](data/data_manifest.json).
+- **Automated Snapshot Refresh:** Runs on a weekly schedule (and manually via `workflow_dispatch`) in [`.github/workflows/data-refresh.yml`](.github/workflows/data-refresh.yml), refreshing Parquet snapshots and recording provenance metadata in [`data/data_manifest.json`](data/data_manifest.json).
 - **Clear Runtime Cache:** Restart the Streamlit server or press **C** in the running app to clear `@st.cache_data` and fetch fresh upstream responses.
 - **Override Vintages:** Set `LODES_START_YEAR`, `LODES_END_YEAR`, `TIGER_YEAR`, `ACS_YEAR`, or `QCT_VINTAGE` in your environment or `.streamlit/secrets.toml` without modifying `app.py`.
 
