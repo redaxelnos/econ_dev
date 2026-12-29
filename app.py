@@ -32,6 +32,7 @@ from a11y_helpers import (
 )
 from lodes_aggregation import aggregate_wac_chunks, build_xwalk_map
 from scenario_snapshots import (
+    build_intervention_marker_labels,
     build_scenario_comparison,
     delete_scenario_snapshot,
     export_comparison_csv,
@@ -1502,11 +1503,13 @@ def main() -> None:
                 if not tract_geom.empty:
                     centroid = tract_geom.geometry.centroid.iloc[0]
                     t_label = str(tract_geom.iloc[0].get("tract_tooltip_label", f"Tract {geoid}"))
-                    marker_desc = f"Simulated intervention marker for {t_label}: {', '.join(mods)}"
+                    popup_html, tooltip_html, marker_desc = build_intervention_marker_labels(
+                        t_label, mods
+                    )
                     folium.Marker(
                         location=[centroid.y, centroid.x],
-                        popup=f"{t_label}: {', '.join(mods)}",
-                        tooltip=marker_desc,
+                        popup=popup_html,
+                        tooltip=tooltip_html,
                         alt=marker_desc,
                         icon=folium.Icon(color="green", icon="industry", prefix="fa"),
                     ).add_to(sim_group)
