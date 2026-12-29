@@ -13,7 +13,7 @@ import statistics
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any
 
 import geopandas as gpd
 
@@ -21,7 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_PATH = REPO_ROOT / "data" / "pa_tracts_lodes8_acs_20261228T164951Z.parquet"
 
 
-def _load_project_modules() -> Tuple[Any, Any]:
+def _load_project_modules() -> tuple[Any, Any]:
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
     import scenario_snapshots
@@ -33,7 +33,7 @@ def _load_project_modules() -> Tuple[Any, Any]:
 def build_benchmark_fixtures(
     gdf: gpd.GeoDataFrame,
     scenario_snapshots: Any,
-) -> Tuple[Dict[str, Dict[str, Any]], str, Dict[str, List[str]]]:
+) -> tuple[dict[str, dict[str, Any]], str, dict[str, list[str]]]:
     """Construct 5 multi-tract scenarios and an active-tract fixture from PA tracts."""
     geoids = [str(g) for g in gdf["GEOID"].iloc[:15].tolist()]
     anchors_pool = [
@@ -59,7 +59,7 @@ def build_benchmark_fixtures(
         ],
     ]
 
-    snapshots: Dict[str, Dict[str, Any]] = {}
+    snapshots: dict[str, dict[str, Any]] = {}
     for idx in range(5):
         mods = {
             geoids[idx * 3]: anchors_pool[idx],
@@ -82,7 +82,7 @@ def build_benchmark_fixtures(
     return snapshots, active_geoid, active_mods
 
 
-def run_benchmark(label: str, iterations: int = 5) -> Dict[str, Any]:
+def run_benchmark(label: str, iterations: int = 5) -> dict[str, Any]:
     """Run wall-clock benchmarks for 5-scenario comparison and active-tract export reruns."""
     scenario_snapshots, simulation_utils = _load_project_modules()
     gdf = gpd.read_parquet(DATA_PATH)
@@ -101,7 +101,7 @@ def run_benchmark(label: str, iterations: int = 5) -> Dict[str, Any]:
     supports_precomputed = "precomputed_projections" in records_sig.parameters
     supports_memo = hasattr(simulation_utils, "get_memoized_scenario_exports")
 
-    comp_times: List[float] = []
+    comp_times: list[float] = []
     for _ in range(iterations):
         t0 = time.perf_counter()
         comparison = scenario_snapshots.build_scenario_comparison(
@@ -134,7 +134,7 @@ def run_benchmark(label: str, iterations: int = 5) -> Dict[str, Any]:
         active_geoid, row_data, active_mods[active_geoid], active_halo
     )
 
-    export_times_uncached: List[float] = []
+    export_times_uncached: list[float] = []
     for _ in range(iterations):
         t0 = time.perf_counter()
         if supports_precomputed:
@@ -159,9 +159,9 @@ def run_benchmark(label: str, iterations: int = 5) -> Dict[str, Any]:
         simulation_utils.export_scenario_json(records, selected_region="Pittsburgh", scope="active")
         export_times_uncached.append(time.perf_counter() - t0)
 
-    export_times_memoized: List[float] = []
+    export_times_memoized: list[float] = []
     if supports_memo:
-        session_state: Dict[str, Any] = {}
+        session_state: dict[str, Any] = {}
         simulation_utils.get_memoized_scenario_exports(
             session_state=session_state,
             gdf_mapped=gdf,

@@ -1,7 +1,14 @@
+import base64
+import binascii
+import html
 import json
+import math
 import re
-from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, MutableMapping, Optional, Tuple
+import urllib.parse
+import zlib
+from collections.abc import Iterable, Mapping, MutableMapping
+from datetime import UTC, datetime
+from typing import Any
 
 import geopandas as gpd
 import numpy as np
@@ -351,15 +358,101 @@ IO_MATRIX = {
     },
 }
 
+_MEDICAL_AMENITIES = frozenset({"Hospital", "Clinic", "Dentist", "Doctors", "Pharmacy"})
+_FOOD_AMENITIES = frozenset({"Supermarket", "Convenience", "Mall"})
+_EDUCATION_AMENITIES = frozenset({"University", "College"})
+_FINANCIAL_AMENITIES = frozenset({"Bank"})
+
+
+def recommend_tract_anchors(
+    baseline_jobs: float | None,
+    detected_features: Iterable[str] | None,
+) -> tuple[str, str]:
+    """Return canonical ``(likely_anchor, dream_anchor)`` keys from ``FEATURE_OPTIONS``.
+
+    Both returned strings are guaranteed to exist in ``FEATURE_OPTIONS`` and ``IO_MATRIX``.
+    """
+    jobs = float(baseline_jobs) if baseline_jobs is not None and not pd.isna(baseline_jobs) else 0.0
+    features = set(detected_features or ())
+
+    has_med = bool(features & _MEDICAL_AMENITIES)
+    has_food = bool(features & _FOOD_AMENITIES)
+    has_edu = bool(features & _EDUCATION_AMENITIES)
+    has_fin = bool(features & _FINANCIAL_AMENITIES)
+
+    if jobs > 3000:
+        if has_med and not has_edu:
+            return (
+                "Medium / Regional-Scale College / University",
+                "Large / Enterprise Mega-Scale Tech / R&D Campus",
+            )
+        if has_edu and not has_med:
+            return (
+                "Medium / Regional-Scale Hospital / Medical Center",
+                "Large / Enterprise Mega-Scale Advanced Manufacturing",
+            )
+        return (
+            "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+            "Large / Enterprise Smart Freight Corridor",
+        )
+
+    if jobs > 800:
+        if has_food and has_fin:
+            return (
+                "Small / Community-Scale Childcare Facility",
+                "Medium / Regional-Scale Hospital / Medical Center",
+            )
+        if has_food and not has_fin:
+            return (
+                "Small / Community-Scale Bank / Financial Institution",
+                "Medium / Regional-Scale Tech / R&D Campus",
+            )
+        return (
+            "Small / Community-Scale Grocery Store / Supermarket",
+            "Large / Enterprise Mega-Scale Hospital / Medical Center",
+        )
+
+    if has_food:
+        return (
+            "Small / Community EV Charging & Micro-Grid Hub",
+            "Medium / Regional-Scale Advanced Manufacturing",
+        )
+    return (
+        "Small / Community-Scale Childcare Facility",
+        "Small / Community-Scale Bank / Financial Institution",
+    )
+
+
+def apply_recommended_anchor(
+    tract_modifications: MutableMapping[str, list[str]],
+    geoid: str,
+    anchor: str,
+) -> tuple[list[str], bool]:
+    """Idempotently deploy a canonical anchor onto a tract in ``tract_modifications``.
+
+    Returns ``(updated_anchors, was_added)``. Raises ``ValueError`` if ``anchor`` is not
+    present in ``IO_MATRIX``.
+    """
+    if anchor not in IO_MATRIX:
+        raise ValueError(f"Anchor '{anchor}' is not in the canonical IO_MATRIX catalog.")
+    geoid_key = str(geoid)
+    existing = list(tract_modifications.get(geoid_key, []))
+    if anchor in existing:
+        tract_modifications[geoid_key] = existing
+        return existing, False
+    existing.append(anchor)
+    tract_modifications[geoid_key] = existing
+    return existing, True
+
 
 def make_loader_status(
     source: str,
     ok: bool,
     partial: bool = False,
-    error: Optional[str] = None,
+    error: str | None = None,
     record_count: int = 0,
     skipped: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Return a plain, @st.cache_data-serializable status dictionary."""
     return {
         "source": source,
@@ -371,7 +464,7 @@ def make_loader_status(
     }
 
 
-def _clean_error_message(error: Optional[str], max_len: int = 180) -> str:
+def _clean_error_message(error: str | None, max_len: int = 180) -> str:
     """Strip HTML tags, collapse whitespace, and truncate overly verbose API error bodies."""
     if not error:
         return "Unknown error"
@@ -384,7 +477,7 @@ def _clean_error_message(error: Optional[str], max_len: int = 180) -> str:
     return cleaned or "Unknown error"
 
 
-def format_status_warning(status: Dict[str, Any]) -> Optional[str]:
+def format_status_warning(status: dict[str, Any]) -> str | None:
     """Return a human-readable warning banner message if a loader failed or partially loaded."""
     if not status or status.get("skipped"):
         return None
@@ -405,7 +498,7 @@ def format_status_warning(status: Dict[str, Any]) -> Optional[str]:
     )
 
 
-def fetch_permit_data() -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_permit_data() -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
     """Fetch Pittsburgh commercial permit data from WPRDC with explicit error reporting."""
     source = "WPRDC Commercial Permits"
     wprdc_url = "https://data.wprdc.org/api/3/action/datastore_search"
@@ -461,8 +554,8 @@ def _is_osm_empty_response(exc: Exception, ox_module: Any) -> bool:
 
 
 def fetch_osm_regional(
-    query_str: Optional[str], ox_module: Any
-) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+    query_str: str | None, ox_module: Any
+) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
     """Fetch regional OpenStreetMap amenities with explicit error vs empty handling."""
     source = "OpenStreetMap (Regional)"
     if not query_str:
@@ -492,7 +585,7 @@ def fetch_osm_regional(
         raise
 
 
-def fetch_osm_tract(wkt_polygon: str, ox_module: Any) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_osm_tract(wkt_polygon: str, ox_module: Any) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
     """Fetch tract-level OpenStreetMap amenities with explicit error vs empty handling."""
     source = "OpenStreetMap (Tract)"
     try:
@@ -521,7 +614,7 @@ def fetch_osm_tract(wkt_polygon: str, ox_module: Any) -> Tuple[gpd.GeoDataFrame,
         raise
 
 
-def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_federal_boundaries(layer_type: str) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
     """Fetch paginated ArcGIS QCT or OZ boundaries and report full, partial, or failed status."""
     source = "ArcGIS HUD QCT" if layer_type == "QCT" else "ArcGIS Opportunity Zones"
     url = (
@@ -532,9 +625,9 @@ def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[st
     out_fields = "GEOID,TRACT,NAME" if layer_type == "QCT" else "TRACT,STATE_NAME"
     where_clause = "GEOID LIKE '42%'" if layer_type == "QCT" else "TRACT LIKE '42%'"
 
-    all_features: List[Dict[str, Any]] = []
+    all_features: list[dict[str, Any]] = []
     offset = 0
-    error_msg: Optional[str] = None
+    error_msg: str | None = None
 
     while offset < 4000:
         params = {
@@ -610,7 +703,7 @@ def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[st
     )
 
 
-def compute_percentile_bounds(series: pd.Series) -> Tuple[float, float]:
+def compute_percentile_bounds(series: pd.Series) -> tuple[float, float]:
     """Compute clipped 5th and 95th percentile bounds for choropleth coloring."""
     clean = pd.to_numeric(series, errors="coerce").dropna()
     if clean.empty:
@@ -622,7 +715,7 @@ def compute_percentile_bounds(series: pd.Series) -> Tuple[float, float]:
     return vmin, vmax
 
 
-def clamp_value(value: Any, vmin: float, vmax: float) -> Optional[float]:
+def clamp_value(value: Any, vmin: float, vmax: float) -> float | None:
     """Clamp numeric value into [vmin, vmax], returning None for missing/NaN inputs."""
     if value is None:
         return None
@@ -635,7 +728,7 @@ def clamp_value(value: Any, vmin: float, vmax: float) -> Optional[float]:
     return max(vmin, min(vmax, numeric))
 
 
-def resolve_region_geoid(gdf_mapped: gpd.GeoDataFrame, coords: List[float]) -> Optional[str]:
+def resolve_region_geoid(gdf_mapped: gpd.GeoDataFrame, coords: list[float]) -> str | None:
     """Resolve the tract GEOID containing [lat, lon], falling back to the nearest centroid."""
     if gdf_mapped is None or gdf_mapped.empty or "GEOID" not in gdf_mapped.columns:
         return None
@@ -658,7 +751,7 @@ def resolve_region_geoid(gdf_mapped: gpd.GeoDataFrame, coords: List[float]) -> O
     return str(gdf_mapped.loc[nearest_idx, "GEOID"])
 
 
-def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> Tuple[List[str], Dict[str, str]]:
+def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> tuple[list[str], dict[str, str]]:
     """Build sorted GEOID list and searchable human-readable labels."""
     if gdf_mapped is None or gdf_mapped.empty or "GEOID" not in gdf_mapped.columns:
         return [], {}
@@ -666,7 +759,7 @@ def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> Tuple[List[str], Dict[st
     has_namelsad = "NAMELSAD" in gdf_mapped.columns
     has_name = "NAME" in gdf_mapped.columns
 
-    labels: Dict[str, str] = {}
+    labels: dict[str, str] = {}
     for _, row in gdf_mapped.iterrows():
         geoid = str(row["GEOID"])
         if has_namelsad and pd.notna(row["NAMELSAD"]):
@@ -680,7 +773,7 @@ def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> Tuple[List[str], Dict[st
     return sorted_geoids, labels
 
 
-def build_spillover_spatial_lookup(gdf_mapped: Optional[gpd.GeoDataFrame]) -> Dict[str, Any]:
+def build_spillover_spatial_lookup(gdf_mapped: gpd.GeoDataFrame | None) -> dict[str, Any]:
     """Build an O(1) string-GEOID position map and STRtree spatial index for spillover queries."""
     if gdf_mapped is None or gdf_mapped.empty:
         return {
@@ -690,7 +783,7 @@ def build_spillover_spatial_lookup(gdf_mapped: Optional[gpd.GeoDataFrame]) -> Di
         }
 
     geoid_values = [str(val) for val in gdf_mapped["GEOID"].tolist()]
-    geoid_to_pos: Dict[str, int] = {}
+    geoid_to_pos: dict[str, int] = {}
     for pos, geoid in enumerate(geoid_values):
         geoid_to_pos.setdefault(geoid, pos)
 
@@ -704,9 +797,9 @@ def build_spillover_spatial_lookup(gdf_mapped: Optional[gpd.GeoDataFrame]) -> Di
 def compute_spillover_halo(
     gdf_mapped: gpd.GeoDataFrame,
     primary_geoid: str,
-    anchors: List[str],
-    spatial_lookup: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    anchors: list[str],
+    spatial_lookup: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Compute topology zone type, halo radius, and intersecting spillover tract GEOIDs."""
     result = {
         "base_radius_m": 0,
@@ -734,8 +827,8 @@ def compute_spillover_halo(
     lookup = (
         spatial_lookup if spatial_lookup is not None else build_spillover_spatial_lookup(gdf_mapped)
     )
-    geoid_to_pos: Dict[str, int] = lookup["geoid_to_pos"]
-    geoid_values: List[str] = lookup["geoid_values"]
+    geoid_to_pos: dict[str, int] = lookup["geoid_to_pos"]
+    geoid_values: list[str] = lookup["geoid_values"]
     sindex = lookup["sindex"]
 
     primary_geoid_str = str(primary_geoid)
@@ -766,7 +859,7 @@ def compute_spillover_halo(
             .iloc[0]
         )
         if sindex is None:
-            spillover_geoids: List[str] = []
+            spillover_geoids: list[str] = []
         else:
             matched_positions = sindex.query(buffer_4326, predicate="intersects")
             spillover_geoids = [
@@ -796,8 +889,8 @@ def compute_spillover_halo(
 
 def compute_multi_tract_spillover(
     gdf_mapped: gpd.GeoDataFrame,
-    tract_modifications: Dict[str, List[str]],
-) -> Tuple[List[str], List[str]]:
+    tract_modifications: dict[str, list[str]],
+) -> tuple[list[str], list[str]]:
     """Return (simulated_geoids, spillover_geoids) across all tracts with deployed anchors."""
     simulated_geoids = [str(g) for g, mods in tract_modifications.items() if mods]
     simulated_set = set(simulated_geoids)
@@ -822,10 +915,10 @@ def compute_multi_tract_spillover(
 
 def filter_counterfactual_tracts(
     gdf_mapped: gpd.GeoDataFrame,
-    simulated_geoids: List[str],
-    spillover_geoids: List[str],
+    simulated_geoids: list[str],
+    spillover_geoids: list[str],
     focus_mode: str,
-) -> Tuple[gpd.GeoDataFrame, bool]:
+) -> tuple[gpd.GeoDataFrame, bool]:
     """Filter tracts for Counterfactual Simulation mode.
 
     Returns (filtered_gdf, used_fallback_all) where used_fallback_all is True when
@@ -844,12 +937,176 @@ def filter_counterfactual_tracts(
     return gdf_mapped[geoid_series.isin(target_ids)], False
 
 
+DEFAULT_LOCAL_CAPTURE = 0.40
+DEFAULT_HALO_CAPTURE = 0.60
+DEFAULT_HALO_TAX_RATIO = 0.35
+DEFAULT_MULTIPLIER_SCALE = 1.0
+MIN_MULTIPLIER_SCALE = 0.5
+MAX_MULTIPLIER_SCALE = 2.0
+MIN_LOCAL_CAPTURE = 0.10
+MAX_LOCAL_CAPTURE = 0.90
+SENSITIVITY_LOW_FACTOR = 0.8
+SENSITIVITY_BASE_FACTOR = 1.0
+SENSITIVITY_HIGH_FACTOR = 1.2
+
+
+def _parse_finite_float(value: Any) -> Optional[float]:
+    """Return a finite float or None if value is missing or non-numeric."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
+
+
+def sanitize_tract_overrides(overrides: Optional[Dict[str, Any]]) -> Dict[str, float]:
+    """Validate and clamp per-tract override inputs to safe numeric bounds."""
+    if not isinstance(overrides, dict):
+        return {}
+
+    cleaned: Dict[str, float] = {}
+
+    capex_val = _parse_finite_float(overrides.get("capex"))
+    if capex_val is not None:
+        cleaned["capex"] = round(max(0.0, capex_val), 4)
+
+    direct_val = _parse_finite_float(overrides.get("direct"))
+    if direct_val is not None:
+        cleaned["direct"] = max(0.0, direct_val)
+
+    mult_val = _parse_finite_float(overrides.get("multiplier_scale"))
+    if mult_val is not None:
+        cleaned["multiplier_scale"] = round(
+            min(MAX_MULTIPLIER_SCALE, max(MIN_MULTIPLIER_SCALE, mult_val)), 4
+        )
+
+    local_cap_val = _parse_finite_float(overrides.get("local_capture"))
+    if local_cap_val is not None:
+        cleaned["local_capture"] = round(
+            min(MAX_LOCAL_CAPTURE, max(MIN_LOCAL_CAPTURE, local_cap_val)), 4
+        )
+
+    halo_tax_val = _parse_finite_float(overrides.get("halo_tax_ratio"))
+    if halo_tax_val is not None:
+        cleaned["halo_tax_ratio"] = round(min(1.0, max(0.0, halo_tax_val)), 4)
+
+    return cleaned
+
+
+def compute_preset_baseline_totals(anchors: Iterable[str]) -> Dict[str, float]:
+    """Return raw summed IO_MATRIX preset baselines for the provided anchors."""
+    totals = {
+        "capex": 0.0,
+        "const": 0.0,
+        "direct": 0.0,
+        "indirect": 0.0,
+        "induced": 0.0,
+        "tax": 0.0,
+        "retail": 0.0,
+        "housing": 0.0,
+    }
+    for anchor_name in anchors or ():
+        if anchor_name in IO_MATRIX:
+            entry = IO_MATRIX[anchor_name]
+            totals["capex"] += float(entry["capex"])
+            totals["const"] += float(entry["const"])
+            totals["direct"] += float(entry["direct"])
+            totals["indirect"] += float(entry["indirect"])
+            totals["induced"] += float(entry["induced"])
+            totals["tax"] += float(entry["tax"])
+            totals["retail"] += float(entry["retail"])
+            totals["housing"] += float(entry["housing"])
+    totals["capex"] = round(totals["capex"], 2)
+    return totals
+
+
+def compute_sensitivity_band(projection: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
+    """Compute Low (0.8x), Base (1.0x), and High (1.2x) sensitivity bands."""
+    local_jobs = float(projection.get("primary_jobs_created", 0.0))
+    halo_jobs = float(projection.get("halo_total_jobs", 0.0))
+    host_tax = float(projection.get("tot_tax", 0.0))
+    halo_tax = float(projection.get("halo_tax", 0.0))
+    total_tax = host_tax + halo_tax
+
+    def _band(base_val: float) -> Dict[str, float]:
+        return {
+            "low": round(base_val * SENSITIVITY_LOW_FACTOR, 2),
+            "base": round(base_val * SENSITIVITY_BASE_FACTOR, 2),
+            "high": round(base_val * SENSITIVITY_HIGH_FACTOR, 2),
+        }
+
+    return {
+        "local_jobs_created": _band(local_jobs),
+        "halo_jobs": _band(halo_jobs),
+        "host_tax_lift": _band(host_tax),
+        "halo_tax_lift": _band(halo_tax),
+        "total_annual_tax_lift": _band(total_tax),
+    }
+
+
+def build_sensitivity_summary_df(
+    projection: Dict[str, Any],
+    focus: str = "local",
+) -> pd.DataFrame:
+    """Build a compact Low / Base / High sensitivity table for UI display."""
+    band = projection.get("sensitivity_band") or compute_sensitivity_band(projection)
+
+    def _fmt_jobs(vals: Dict[str, float]) -> Tuple[str, str, str]:
+        return (
+            f"{round(vals['low']):,}",
+            f"{round(vals['base']):,}",
+            f"{round(vals['high']):,}",
+        )
+
+    def _fmt_dollars(vals: Dict[str, float]) -> Tuple[str, str, str]:
+        return (
+            f"${round(vals['low']):,}",
+            f"${round(vals['base']):,}",
+            f"${round(vals['high']):,}",
+        )
+
+    if focus == "halo":
+        specs = [
+            ("Halo Jobs", _fmt_jobs(band["halo_jobs"])),
+            ("Local Jobs Created", _fmt_jobs(band["local_jobs_created"])),
+            ("Halo Municipal Tax Lift", _fmt_dollars(band["halo_tax_lift"])),
+            ("Total Annual Tax Lift", _fmt_dollars(band["total_annual_tax_lift"])),
+        ]
+    else:
+        specs = [
+            ("Local Jobs Created", _fmt_jobs(band["local_jobs_created"])),
+            ("Halo Jobs", _fmt_jobs(band["halo_jobs"])),
+            ("Host Municipal Tax Lift", _fmt_dollars(band["host_tax_lift"])),
+            ("Total Annual Tax Lift", _fmt_dollars(band["total_annual_tax_lift"])),
+        ]
+
+    rows = [
+        {
+            "Metric": label,
+            "Low (0.8x)": low_s,
+            "Base (1.0x)": base_s,
+            "High (1.2x)": high_s,
+        }
+        for label, (low_s, base_s, high_s) in specs
+    ]
+    return pd.DataFrame(rows)
+
+
 def compute_tract_io_projection(
     geoid: str,
     row_data: Any,
     anchors: List[str],
     halo_info: Optional[Dict[str, Any]] = None,
+    overrides: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    """Compute Input-Output (I-O) projections with optional inline calibration overrides."""
+    anchors: list[str],
+    halo_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Compute Input-Output (I-O) projections preserving exact multiplier math."""
     base_j = float(
         row_data["baseline_jobs"]
@@ -858,28 +1115,29 @@ def compute_tract_io_projection(
     )
     raw_home_val = (
         row_data["median_home_value"]
-        if "median_home_value" in row_data and pd.notna(row_data["median_home_value"])
+        if "median_home_value" in row_data
         else row_data.get("baseline_home_value", 0.0)
     )
     base_val = float(raw_home_val) if pd.notna(raw_home_val) and float(raw_home_val) > 0 else 0.0
+    base_val = float(row_data["baseline_home_value"])
     job_growth = int(row_data["job_growth"])
     high_wage_growth = int(row_data["high_wage_growth"])
 
-    tot_capex = 0.0
-    tot_const = 0
-    tot_direct = 0
-    tot_indirect = 0
-    tot_induced = 0
-    tot_tax = 0
-    tot_retail = 0
-    tot_housing_pct = 0.0
+    base_capex = 0.0
+    base_const = 0
+    base_direct = 0
+    base_indirect = 0
+    base_induced = 0
+    base_tax = 0
+    base_retail = 0
+    base_housing_pct = 0.0
     has_commercial = False
     has_transit = False
     max_build_years = 1
     job_categories = set()
-    dream_flags: List[str] = []
-    stretch_flags: List[str] = []
-    plausible_flags: List[str] = []
+    dream_flags: list[str] = []
+    stretch_flags: list[str] = []
+    plausible_flags: list[str] = []
 
     if anchors:
         for anchor_name in anchors:
@@ -953,26 +1211,60 @@ def compute_tract_io_projection(
                     )
 
                 d = IO_MATRIX[anchor_name]
-                tot_capex += d["capex"]
-                tot_const += d["const"]
-                tot_direct += d["direct"]
-                tot_indirect += d["indirect"]
-                tot_induced += d["induced"]
-                tot_tax += d["tax"]
-                tot_retail += d["retail"]
-                tot_housing_pct += d["housing"]
+                base_capex += d["capex"]
+                base_const += d["const"]
+                base_direct += d["direct"]
+                base_indirect += d["indirect"]
+                base_induced += d["induced"]
+                base_tax += d["tax"]
+                base_retail += d["retail"]
+                base_housing_pct += d["housing"]
+
+    sanitized_overrides = sanitize_tract_overrides(overrides)
+    multiplier_scale = sanitized_overrides.get("multiplier_scale", DEFAULT_MULTIPLIER_SCALE)
+    local_capture = sanitized_overrides.get("local_capture", DEFAULT_LOCAL_CAPTURE)
+    halo_capture = round(1.0 - local_capture, 10)
+    halo_tax_ratio = sanitized_overrides.get("halo_tax_ratio", DEFAULT_HALO_TAX_RATIO)
+
+    if "capex" in sanitized_overrides:
+        tot_capex = float(sanitized_overrides["capex"])
+        capex_ratio = (tot_capex / base_capex) if base_capex > 0 else 0.0
+        tot_const = round(base_const * capex_ratio)
+    else:
+        tot_capex = float(base_capex)
+        tot_const = int(base_const)
+
+    if "direct" in sanitized_overrides:
+        tot_direct_pre = float(sanitized_overrides["direct"])
+        direct_ratio = (tot_direct_pre / base_direct) if base_direct > 0 else 0.0
+    else:
+        tot_direct_pre = float(base_direct)
+        direct_ratio = 1.0 if base_direct > 0 else 0.0
+
+    secondary_scale = direct_ratio * multiplier_scale
+    if secondary_scale == 1.0:
+        tot_indirect_pre = base_indirect
+        tot_induced_pre = base_induced
+        tot_retail_pre = base_retail
+        tot_tax_pre = base_tax
+        tot_housing_pre = base_housing_pct
+    else:
+        tot_indirect_pre = base_indirect * secondary_scale
+        tot_induced_pre = base_induced * secondary_scale
+        tot_retail_pre = base_retail * secondary_scale
+        tot_tax_pre = base_tax * secondary_scale
+        tot_housing_pre = base_housing_pct * secondary_scale
 
     synergy_active = has_commercial and has_transit
     synergy_multiplier = 1.25 if synergy_active else 1.0
 
-    tot_direct = int(tot_direct * synergy_multiplier)
-    tot_indirect = int(tot_indirect * synergy_multiplier)
-    tot_induced = int(tot_induced * synergy_multiplier)
-    tot_retail = int(tot_retail * synergy_multiplier)
-    tot_tax = int(tot_tax * synergy_multiplier)
-    tot_housing_pct = tot_housing_pct * synergy_multiplier
+    tot_direct = int(tot_direct_pre * synergy_multiplier)
+    tot_indirect = int(tot_indirect_pre * synergy_multiplier)
+    tot_induced = int(tot_induced_pre * synergy_multiplier)
+    tot_retail = int(tot_retail_pre * synergy_multiplier)
+    tot_tax = int(tot_tax_pre * synergy_multiplier)
+    tot_housing_pct = tot_housing_pre * synergy_multiplier
 
-    local_capture, halo_capture = 0.40, 0.60
     primary_indirect = tot_indirect * local_capture
     primary_induced = tot_induced * local_capture
     primary_retail = tot_retail * local_capture
@@ -984,7 +1276,7 @@ def compute_tract_io_projection(
     halo_induced = tot_induced * halo_capture
     halo_retail = tot_retail * halo_capture
     halo_total_jobs = halo_indirect + halo_induced + halo_retail
-    halo_tax = tot_tax * 0.35
+    halo_tax = tot_tax * halo_tax_ratio
 
     halo_data = halo_info or {
         "zone_type": "Unknown",
@@ -992,7 +1284,7 @@ def compute_tract_io_projection(
         "spillover_geoids": [],
     }
 
-    return {
+    result = {
         "geoid": str(geoid),
         "deployed_anchors": list(anchors),
         "baseline_jobs": int(base_j),
@@ -1004,6 +1296,19 @@ def compute_tract_io_projection(
         "dream_flags": dream_flags,
         "synergy_active": synergy_active,
         "synergy_multiplier": synergy_multiplier,
+        "multiplier_scale": multiplier_scale,
+        "local_capture": local_capture,
+        "halo_capture": halo_capture,
+        "halo_tax_ratio": halo_tax_ratio,
+        "preset_defaults": {
+            "capex": round(base_capex, 2),
+            "direct": int(base_direct),
+            "multiplier_scale": DEFAULT_MULTIPLIER_SCALE,
+            "local_capture": DEFAULT_LOCAL_CAPTURE,
+            "halo_capture": DEFAULT_HALO_CAPTURE,
+            "halo_tax_ratio": DEFAULT_HALO_TAX_RATIO,
+        },
+        "overrides_applied": dict(sanitized_overrides),
         "max_build_years": max_build_years,
         "job_categories": sorted(job_categories),
         "tot_capex": round(tot_capex, 2),
@@ -1025,14 +1330,16 @@ def compute_tract_io_projection(
         "halo_retail": halo_retail,
         "halo_total_jobs": halo_total_jobs,
         "halo_tax": halo_tax,
-        "halo_housing_pct": tot_housing_pct * 0.35,
+        "halo_housing_pct": tot_housing_pct * halo_tax_ratio,
         "zone_type": halo_data.get("zone_type", "Unknown"),
         "halo_radius_miles": halo_data.get("halo_radius_miles", 0.0),
         "spillover_geoids": list(halo_data.get("spillover_geoids", [])),
     }
+    result["sensitivity_band"] = compute_sensitivity_band(result)
+    return result
 
 
-def build_io_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
+def build_io_breakdown_df(projection: dict[str, Any]) -> pd.DataFrame:
     """Build DataFrame for the interactive I-O job breakdown chart."""
     rows = [
         {"Category": "Direct (Local)", "Projected Jobs": round(projection["tot_direct"], 1)},
@@ -1053,7 +1360,7 @@ def build_io_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("Category")
 
 
-def build_halo_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
+def build_halo_breakdown_df(projection: dict[str, Any]) -> pd.DataFrame:
     """Build DataFrame for the regional halo spillover job breakdown chart."""
     rows = [
         {
@@ -1072,7 +1379,7 @@ def build_halo_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("Spillover Channel")
 
 
-def build_phase_timeline_df(projection: Dict[str, Any]) -> pd.DataFrame:
+def build_phase_timeline_df(projection: dict[str, Any]) -> pd.DataFrame:
     """Build multi-year phased workforce timeline DataFrame for Years 0 through Maturation."""
     max_build = int(projection["max_build_years"])
     tot_const = int(projection["tot_const"])
@@ -1117,13 +1424,17 @@ def build_phase_timeline_df(projection: Dict[str, Any]) -> pd.DataFrame:
 
 def build_scenario_export_records(
     gdf_mapped: gpd.GeoDataFrame,
-    tract_modifications: Dict[str, List[str]],
+    tract_modifications: dict[str, list[str]],
     selected_geoid: str,
     selected_region: str,
     scope: str = "active",
     precomputed_halos: Optional[Dict[str, Dict[str, Any]]] = None,
     precomputed_projections: Optional[Dict[str, Dict[str, Any]]] = None,
+    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
+    precomputed_halos: dict[str, dict[str, Any]] | None = None,
+    precomputed_projections: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Build exportable scenario records for either the active tract or all simulated tracts."""
     if scope == "all":
         target_geoids = sorted(str(g) for g, mods in tract_modifications.items() if mods)
@@ -1132,16 +1443,16 @@ def build_scenario_export_records(
     else:
         target_geoids = [str(selected_geoid)]
 
-    spatial_lookup = None
-    geoid_to_pos: Dict[str, int] = {}
-    records: List[Dict[str, Any]] = []
+    spatial_lookup: dict[str, Any] | None = None
+    geoid_to_pos: dict[str, int] | None = None
+    records: list[dict[str, Any]] = []
     for geoid in target_geoids:
         proj = precomputed_projections.get(geoid) if precomputed_projections is not None else None
         if proj is None:
             if spatial_lookup is None:
                 spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
                 geoid_to_pos = spatial_lookup["geoid_to_pos"]
-            row_pos = geoid_to_pos.get(geoid)
+            row_pos = geoid_to_pos.get(geoid) if geoid_to_pos is not None else None
             if row_pos is None:
                 continue
             row_data = gdf_mapped.iloc[row_pos]
@@ -1151,7 +1462,21 @@ def build_scenario_export_records(
                 halo_info = compute_spillover_halo(
                     gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
                 )
-            proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
+            geoid_overrides = (
+                tract_input_overrides.get(geoid)
+                if isinstance(tract_input_overrides, dict)
+                else None
+            )
+            proj = compute_tract_io_projection(
+                geoid,
+                row_data,
+                anchors,
+                halo_info,
+                overrides=geoid_overrides,
+            )
+
+        overrides_applied = proj.get("overrides_applied") or {}
+        band = proj.get("sensitivity_band") or compute_sensitivity_band(proj)
         records.append(
             {
                 "geoid": proj["geoid"],
@@ -1167,6 +1492,13 @@ def build_scenario_export_records(
                 "dream_anchors": proj["dream_flags"],
                 "tod_synergy_active": proj["synergy_active"],
                 "synergy_multiplier": proj["synergy_multiplier"],
+                "overrides_active": bool(overrides_applied),
+                "override_capex_millions": overrides_applied.get("capex"),
+                "override_direct_jobs": overrides_applied.get("direct"),
+                "multiplier_scale": proj.get("multiplier_scale", DEFAULT_MULTIPLIER_SCALE),
+                "local_capture_share": proj.get("local_capture", DEFAULT_LOCAL_CAPTURE),
+                "halo_capture_share": proj.get("halo_capture", DEFAULT_HALO_CAPTURE),
+                "halo_tax_ratio": proj.get("halo_tax_ratio", DEFAULT_HALO_TAX_RATIO),
                 "topology_zone_type": proj["zone_type"],
                 "halo_radius_miles": proj["halo_radius_miles"],
                 "spillover_tract_count": len(proj["spillover_geoids"]),
@@ -1192,6 +1524,15 @@ def build_scenario_export_records(
                     proj["primary_jobs_created"] + proj["halo_total_jobs"]
                 ),
                 "total_annual_tax_yield": round(proj["tot_tax"] + proj["halo_tax"], 2),
+                "sensitivity_local_jobs_low": band["local_jobs_created"]["low"],
+                "sensitivity_local_jobs_base": band["local_jobs_created"]["base"],
+                "sensitivity_local_jobs_high": band["local_jobs_created"]["high"],
+                "sensitivity_halo_jobs_low": band["halo_jobs"]["low"],
+                "sensitivity_halo_jobs_base": band["halo_jobs"]["base"],
+                "sensitivity_halo_jobs_high": band["halo_jobs"]["high"],
+                "sensitivity_total_tax_low": band["total_annual_tax_lift"]["low"],
+                "sensitivity_total_tax_base": band["total_annual_tax_lift"]["base"],
+                "sensitivity_total_tax_high": band["total_annual_tax_lift"]["high"],
                 "max_build_years": proj["max_build_years"],
                 "job_categories": proj["job_categories"],
             }
@@ -1242,7 +1583,7 @@ def sanitize_dataframe_for_csv(df: pd.DataFrame) -> pd.DataFrame:
     return sanitized
 
 
-def export_scenario_csv(records: List[Dict[str, Any]]) -> str:
+def export_scenario_csv(records: list[dict[str, Any]]) -> str:
     """Serialize scenario export records to a flat CSV string."""
     flat_rows = []
     for rec in records:
@@ -1257,13 +1598,13 @@ def export_scenario_csv(records: List[Dict[str, Any]]) -> str:
 
 
 def export_scenario_json(
-    records: List[Dict[str, Any]],
+    records: list[dict[str, Any]],
     selected_region: str,
     scope: str,
 ) -> str:
     """Serialize scenario export records with summary metadata to a JSON string."""
     payload = {
-        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "exported_at": datetime.now(UTC).isoformat(),
         "scope": scope,
         "selected_region": selected_region,
         "tract_count": len(records),
@@ -1274,6 +1615,36 @@ def export_scenario_json(
             "total_halo_jobs": round(sum(r["halo_total_jobs"] for r in records), 2),
             "total_stabilized_jobs": int(sum(r["total_stabilized_jobs"] for r in records)),
             "total_annual_tax_yield": round(sum(r["total_annual_tax_yield"] for r in records), 2),
+            "overrides_active_tract_count": sum(1 for r in records if r.get("overrides_active")),
+            "sensitivity_band": {
+                "local_jobs_created": {
+                    "low": round(sum(r.get("sensitivity_local_jobs_low", 0.0) for r in records), 2),
+                    "base": round(
+                        sum(r.get("sensitivity_local_jobs_base", 0.0) for r in records), 2
+                    ),
+                    "high": round(
+                        sum(r.get("sensitivity_local_jobs_high", 0.0) for r in records), 2
+                    ),
+                },
+                "halo_jobs": {
+                    "low": round(sum(r.get("sensitivity_halo_jobs_low", 0.0) for r in records), 2),
+                    "base": round(
+                        sum(r.get("sensitivity_halo_jobs_base", 0.0) for r in records), 2
+                    ),
+                    "high": round(
+                        sum(r.get("sensitivity_halo_jobs_high", 0.0) for r in records), 2
+                    ),
+                },
+                "total_annual_tax_lift": {
+                    "low": round(sum(r.get("sensitivity_total_tax_low", 0.0) for r in records), 2),
+                    "base": round(
+                        sum(r.get("sensitivity_total_tax_base", 0.0) for r in records), 2
+                    ),
+                    "high": round(
+                        sum(r.get("sensitivity_total_tax_high", 0.0) for r in records), 2
+                    ),
+                },
+            },
         },
         "tracts": records,
     }
@@ -1281,12 +1652,12 @@ def export_scenario_json(
 
 
 def _normalize_modifications_key(
-    tract_modifications: Optional[Dict[str, Iterable[str]]],
-) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
+    tract_modifications: dict[str, Iterable[str]] | None,
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """Return a canonical hashable representation of tract modifications."""
     if not isinstance(tract_modifications, dict):
         return ()
-    items: List[Tuple[str, Tuple[str, ...]]] = []
+    items: list[tuple[str, tuple[str, ...]]] = []
     for geoid in sorted(tract_modifications.keys(), key=str):
         anchors = tract_modifications[geoid]
         if not anchors:
@@ -1297,26 +1668,80 @@ def _normalize_modifications_key(
     return tuple(items)
 
 
+def _normalize_overrides_key(
+    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]],
+) -> Tuple[Tuple[str, Tuple[Tuple[str, float], ...]], ...]:
+    """Return a canonical hashable representation of per-tract input overrides."""
+    if not isinstance(tract_input_overrides, dict):
+        return ()
+    items: List[Tuple[str, Tuple[Tuple[str, float], ...]]] = []
+    for geoid in sorted(tract_input_overrides.keys(), key=str):
+        cleaned = sanitize_tract_overrides(tract_input_overrides[geoid])
+        if cleaned:
+            items.append((str(geoid), tuple(sorted(cleaned.items()))))
+    return tuple(items)
+
+
 def get_memoized_scenario_exports(
     session_state: MutableMapping[str, Any],
     gdf_mapped: gpd.GeoDataFrame,
-    tract_modifications: Dict[str, List[str]],
+    tract_modifications: dict[str, list[str]],
     selected_geoid: str,
     selected_region: str,
     scope: str = "active",
-    precomputed_halos: Optional[Dict[str, Dict[str, Any]]] = None,
-    precomputed_projections: Optional[Dict[str, Dict[str, Any]]] = None,
+    precomputed_halos: dict[str, dict[str, Any]] | None = None,
+    precomputed_projections: dict[str, dict[str, Any]] | None = None,
     cache_state_key: str = "_scenario_export_payload_cache",
-) -> Tuple[List[Dict[str, Any]], str, str]:
-    """Return memoized ``(records, csv_payload, json_payload)`` keyed by export inputs."""
+    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+    tract_display_names: Optional[Dict[str, str]] = None,
+    data_provenance: Optional[Dict[str, Any]] = None,
+    tract_display_names: dict[str, str] | None = None,
+    data_provenance: dict[str, Any] | None = None,
+    include_html: bool = False,
+) -> tuple[Any, ...]:
+    """Return memoized scenario export payloads keyed by export inputs.
+
+    Returns ``(records, csv_payload, json_payload)`` by default for backwards
+    compatibility, or ``(records, csv_payload, json_payload, html_payload)``
+    when ``include_html=True``. The HTML executive brief payload is always
+    memoized inside ``session_state[cache_state_key]``.
+    """
+    display_names_key = (
+        tuple(sorted((str(k), str(v)) for k, v in tract_display_names.items()))
+        if isinstance(tract_display_names, dict)
+        else ()
+    )
+    provenance_key = (
+        tuple(sorted((str(k), str(v)) for k, v in data_provenance.items()))
+        if isinstance(data_provenance, dict)
+        else ()
+    )
     cache_key = (
         str(scope),
         str(selected_region),
         str(selected_geoid),
         _normalize_modifications_key(tract_modifications),
+        _normalize_overrides_key(tract_input_overrides),
+        display_names_key,
+        provenance_key,
     )
     cached = session_state.get(cache_state_key)
     if isinstance(cached, dict) and cached.get("key") == cache_key:
+        if include_html:
+            if "html_payload" not in cached:
+                cached["html_payload"] = export_scenario_html_brief(
+                    cached["records"],
+                    selected_region=selected_region,
+                    scope=scope,
+                    tract_display_names=tract_display_names,
+                    data_provenance=data_provenance,
+                )
+            return (
+                cached["records"],
+                cached["csv_payload"],
+                cached["json_payload"],
+                cached["html_payload"],
+            )
         return cached["records"], cached["csv_payload"], cached["json_payload"]
 
     records = build_scenario_export_records(
@@ -1327,6 +1752,7 @@ def get_memoized_scenario_exports(
         scope=scope,
         precomputed_halos=precomputed_halos,
         precomputed_projections=precomputed_projections,
+        tract_input_overrides=tract_input_overrides,
     )
     csv_payload = export_scenario_csv(records)
     json_payload = export_scenario_json(
@@ -1334,10 +1760,1148 @@ def get_memoized_scenario_exports(
         selected_region=selected_region,
         scope=scope,
     )
+    html_payload = export_scenario_html_brief(
+        records,
+        selected_region=selected_region,
+        scope=scope,
+        tract_display_names=tract_display_names,
+        data_provenance=data_provenance,
+    )
     session_state[cache_state_key] = {
         "key": cache_key,
         "records": records,
         "csv_payload": csv_payload,
         "json_payload": json_payload,
+        "html_payload": html_payload,
     }
+    if include_html:
+        return records, csv_payload, json_payload, html_payload
     return records, csv_payload, json_payload
+
+
+# ---------------------------------------------------------------------------
+# Compact URL State Codec & Validation
+# ---------------------------------------------------------------------------
+
+MAX_URL_QUERY_LENGTH = 1800
+
+ANALYSIS_MODE_OPTIONS: tuple[str, ...] = (
+    "Full Spectrum View (All Tracts)",
+    "Severely Disadvantaged Focus",
+    "Turnaround Target Focus",
+    "High-Growth Scaling Focus",
+    "Counterfactual Simulation",
+)
+
+ANALYSIS_MODE_SLUGS: dict[str, str] = {
+    "Full Spectrum View (All Tracts)": "full",
+    "Severely Disadvantaged Focus": "disadvantaged",
+    "Turnaround Target Focus": "turnaround",
+    "High-Growth Scaling Focus": "growth",
+    "Counterfactual Simulation": "simulation",
+}
+_SLUG_TO_ANALYSIS_MODE: dict[str, str] = {v: k for k, v in ANALYSIS_MODE_SLUGS.items()}
+
+BASE_METRIC_OPTIONS: tuple[str, ...] = (
+    "Total Job Growth (All Wages)",
+    "High-Wage Job Growth (Exceeding $40k/yr)",
+)
+
+BASE_METRIC_SLUGS: dict[str, str] = {
+    "Total Job Growth (All Wages)": "total",
+    "High-Wage Job Growth (Exceeding $40k/yr)": "high_wage",
+}
+_SLUG_TO_BASE_METRIC: dict[str, str] = {v: k for k, v in BASE_METRIC_SLUGS.items()}
+
+FEATURE_INDEX_BY_NAME: dict[str, int] = {name: idx for idx, name in enumerate(FEATURE_OPTIONS)}
+
+URL_STATE_PARAM_KEYS: tuple[str, ...] = (
+    "region",
+    "tract",
+    "mode",
+    "metric",
+    "anchors",
+    "mods",
+)
+
+
+def _first_query_value(query_params: Mapping[str, Any], key: str) -> str | None:
+    """Extract a single stripped string value from a query parameter mapping."""
+    if key not in query_params:
+        return None
+    raw = query_params[key]
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            return None
+        raw = raw[0]
+    val = str(raw).strip()
+    return val if val else None
+
+
+def _encode_anchor_indices(anchors: Iterable[str]) -> list[int]:
+    """Map valid IO_MATRIX anchor names to unique stable indices in FEATURE_OPTIONS."""
+    indices: list[int] = []
+    seen: set[int] = set()
+    for anchor in anchors:
+        name = str(anchor).strip()
+        if name not in IO_MATRIX:
+            continue
+        idx = FEATURE_INDEX_BY_NAME.get(name)
+        if idx is not None and idx not in seen:
+            indices.append(idx)
+            seen.add(idx)
+    return indices
+
+
+def _decode_anchor_tokens(tokens: Iterable[str]) -> tuple[list[str], list[str]]:
+    """Decode anchor index tokens or full names, validating against IO_MATRIX."""
+    valid: list[str] = []
+    seen: set[str] = set()
+    invalid: list[str] = []
+    for raw_token in tokens:
+        token = str(raw_token).strip()
+        if not token:
+            continue
+        resolved: str | None = None
+        if token.isdigit():
+            idx = int(token)
+            if 0 <= idx < len(FEATURE_OPTIONS):
+                candidate = FEATURE_OPTIONS[idx]
+                if candidate in IO_MATRIX:
+                    resolved = candidate
+        elif token in IO_MATRIX:
+            resolved = token
+
+        if resolved is None:
+            invalid.append(token)
+        elif resolved not in seen:
+            valid.append(resolved)
+            seen.add(resolved)
+    return valid, invalid
+
+
+def _compress_mods_payload(compact_text: str) -> str:
+    """Compress a compact multi-tract string using zlib + URL-safe base64."""
+    compressed = zlib.compress(compact_text.encode("utf-8"), level=9)
+    b64 = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+    return f"z:{b64}"
+
+
+def _decompress_mods_payload(encoded: str) -> str:
+    """Decompress a ``z:``-prefixed URL-safe base64 zlib payload."""
+    body = encoded[2:]
+    padding = "=" * (-len(body) % 4)
+    raw_bytes = base64.urlsafe_b64decode((body + padding).encode("ascii"))
+    return zlib.decompress(raw_bytes).decode("utf-8")
+
+
+def encode_scenario_url_state(
+    selected_region: str,
+    selected_geoid: str,
+    analysis_mode: str = ANALYSIS_MODE_OPTIONS[0],
+    base_metric: str = BASE_METRIC_OPTIONS[0],
+    tract_modifications: dict[str, list[str]] | None = None,
+    max_length: int = MAX_URL_QUERY_LENGTH,
+) -> dict[str, Any]:
+    """Encode active scenario state into compact URL query parameters.
+
+    Single-tract modifications on ``selected_geoid`` use ``anchors=1,26``;
+    multi-tract portfolios use URL-safe compressed ``mods=z:...``.
+    If the encoded query string exceeds ``max_length`` (default 1,800 chars),
+    modifications are omitted from the URL and a warning advising JSON export
+    is returned.
+    """
+    params: dict[str, str] = {}
+    region_str = str(selected_region).strip()
+    geoid_str = str(selected_geoid).strip()
+    if region_str:
+        params["region"] = region_str
+    if geoid_str:
+        params["tract"] = geoid_str
+
+    mode_slug = ANALYSIS_MODE_SLUGS.get(str(analysis_mode).strip())
+    if mode_slug and mode_slug != ANALYSIS_MODE_SLUGS[ANALYSIS_MODE_OPTIONS[0]]:
+        params["mode"] = mode_slug
+
+    metric_slug = BASE_METRIC_SLUGS.get(str(base_metric).strip())
+    if metric_slug and metric_slug != BASE_METRIC_SLUGS[BASE_METRIC_OPTIONS[0]]:
+        params["metric"] = metric_slug
+
+    normalized_mods: dict[str, list[int]] = {}
+    if isinstance(tract_modifications, dict):
+        for g in sorted(tract_modifications.keys(), key=str):
+            g_str = str(g).strip()
+            if not g_str:
+                continue
+            idxs = _encode_anchor_indices(tract_modifications.get(g) or [])
+            if idxs:
+                normalized_mods[g_str] = idxs
+
+    if len(normalized_mods) == 1 and geoid_str in normalized_mods:
+        params["anchors"] = ",".join(str(i) for i in normalized_mods[geoid_str])
+    elif normalized_mods:
+        compact_parts = [
+            f"{g}:{','.join(str(i) for i in idxs)}" for g, idxs in normalized_mods.items()
+        ]
+        compact_text = ";".join(compact_parts)
+        compressed_val = _compress_mods_payload(compact_text)
+        params["mods"] = (
+            compressed_val if len(compressed_val) <= len(compact_text) else compact_text
+        )
+
+    def _build_qs(p: dict[str, str]) -> str:
+        encoded = urllib.parse.urlencode(p, safe=",:")
+        return f"?{encoded}" if encoded else ""
+
+    query_string = _build_qs(params)
+    truncated = False
+    warning: str | None = None
+
+    if len(query_string) > max_length:
+        truncated = True
+        params.pop("mods", None)
+        params.pop("anchors", None)
+        query_string = _build_qs(params)
+        warning = (
+            f"The current multi-tract simulation portfolio exceeds the {max_length:,}-character "
+            "shareable URL limit. Use **Download Scenario JSON** to share the full portfolio."
+        )
+
+    return {
+        "params": params,
+        "query_string": query_string,
+        "truncated": truncated,
+        "warning": warning,
+    }
+
+
+def decode_scenario_url_state(
+    query_params: Mapping[str, Any],
+    valid_regions: Iterable[str],
+    valid_geoids: Iterable[str] | None = None,
+    default_region: str = "Pittsburgh",
+    default_geoid: str = "42003020100",
+) -> dict[str, Any]:
+    """Decode and validate scenario state from URL query parameters.
+
+    Malformed, unknown, or truncated values are ignored safely and reported in
+    the returned ``warnings`` list without raising exceptions.
+    """
+    valid_region_list = [str(r) for r in valid_regions]
+    valid_region_set = set(valid_region_list)
+    valid_geoid_set = {str(g) for g in valid_geoids} if valid_geoids is not None else None
+
+    fallback_region = (
+        default_region
+        if default_region in valid_region_set
+        else (valid_region_list[0] if valid_region_list else default_region)
+    )
+
+    warnings: list[str] = []
+    has_params = any(k in query_params for k in URL_STATE_PARAM_KEYS)
+
+    # 1. Region
+    selected_region = fallback_region
+    raw_region = _first_query_value(query_params, "region")
+    if raw_region is not None:
+        if raw_region in valid_region_set:
+            selected_region = raw_region
+        else:
+            warnings.append(f"Ignored unrecognized region '{raw_region}'.")
+
+    # 2. Active tract GEOID
+    selected_geoid = str(default_geoid)
+    geoid_from_url = False
+    raw_tract = _first_query_value(query_params, "tract")
+    if raw_tract is not None:
+        if valid_geoid_set is not None and raw_tract not in valid_geoid_set:
+            warnings.append(f"Ignored unknown tract GEOID '{raw_tract}'.")
+        else:
+            selected_geoid = raw_tract
+            geoid_from_url = True
+
+    # 3. Map objective (analysis_mode)
+    analysis_mode = ANALYSIS_MODE_OPTIONS[0]
+    raw_mode = _first_query_value(query_params, "mode")
+    if raw_mode is not None:
+        if raw_mode in _SLUG_TO_ANALYSIS_MODE:
+            analysis_mode = _SLUG_TO_ANALYSIS_MODE[raw_mode]
+        elif raw_mode in ANALYSIS_MODE_SLUGS:
+            analysis_mode = raw_mode
+        else:
+            warnings.append(f"Ignored unrecognized map objective '{raw_mode}'.")
+
+    # 4. Base heatmap metric
+    base_metric = BASE_METRIC_OPTIONS[0]
+    raw_metric = _first_query_value(query_params, "metric")
+    if raw_metric is not None:
+        if raw_metric in _SLUG_TO_BASE_METRIC:
+            base_metric = _SLUG_TO_BASE_METRIC[raw_metric]
+        elif raw_metric in BASE_METRIC_SLUGS:
+            base_metric = raw_metric
+        else:
+            warnings.append(f"Ignored unrecognized base metric '{raw_metric}'.")
+
+    # 5. Simulated anchors (single-tract `anchors` and/or multi-tract `mods`)
+    tract_modifications: dict[str, list[str]] = {}
+    raw_mods = _first_query_value(query_params, "mods")
+    if raw_mods is not None:
+        decoded_mods_text: str | None = None
+        if raw_mods.startswith("z:"):
+            try:
+                decoded_mods_text = _decompress_mods_payload(raw_mods)
+            except (binascii.Error, zlib.error, UnicodeDecodeError, ValueError):
+                warnings.append("Ignored malformed or truncated multi-tract 'mods' parameter.")
+        else:
+            decoded_mods_text = raw_mods
+
+        if decoded_mods_text:
+            for entry in decoded_mods_text.split(";"):
+                entry = entry.strip()
+                if not entry:
+                    continue
+                if ":" not in entry:
+                    warnings.append(f"Ignored malformed tract entry '{entry}'.")
+                    continue
+                g_part, anchors_part = entry.split(":", 1)
+                g_str = g_part.strip()
+                if not g_str:
+                    warnings.append(f"Ignored malformed tract entry '{entry}'.")
+                    continue
+                if valid_geoid_set is not None and g_str not in valid_geoid_set:
+                    warnings.append(f"Ignored unknown tract GEOID '{g_str}'.")
+                    continue
+                valid_anchors, invalid_anchors = _decode_anchor_tokens(anchors_part.split(","))
+                warnings.extend(
+                    f"Ignored unrecognized anchor '{bad}' for tract '{g_str}'."
+                    for bad in invalid_anchors
+                )
+                if valid_anchors:
+                    tract_modifications[g_str] = valid_anchors
+
+    raw_anchors = _first_query_value(query_params, "anchors")
+    if raw_anchors is not None:
+        valid_anchors, invalid_anchors = _decode_anchor_tokens(raw_anchors.split(","))
+        warnings.extend(f"Ignored unrecognized anchor '{bad}'." for bad in invalid_anchors)
+        if valid_anchors:
+            if valid_geoid_set is not None and selected_geoid not in valid_geoid_set:
+                warnings.append(f"Ignored anchors for unknown tract GEOID '{selected_geoid}'.")
+            else:
+                tract_modifications[selected_geoid] = valid_anchors
+
+    return {
+        "has_params": has_params,
+        "selected_region": selected_region,
+        "selected_geoid": selected_geoid,
+        "analysis_mode": analysis_mode,
+        "base_metric": base_metric,
+        "tract_modifications": tract_modifications,
+        "warnings": warnings,
+        "geoid_from_url": geoid_from_url,
+    }
+
+
+def validate_hydrated_geoids(
+    selected_geoid: str,
+    tract_modifications: dict[str, list[str]],
+    valid_geoids: Iterable[str],
+    geoid_from_url: bool = False,
+) -> tuple[str | None, dict[str, list[str]], list[str]]:
+    """Validate hydrated GEOIDs against ``gdf_mapped`` after dataset loading."""
+    valid_set = {str(g) for g in valid_geoids}
+    warnings: list[str] = []
+
+    validated_geoid: str | None = str(selected_geoid)
+    if valid_set and validated_geoid not in valid_set:
+        if geoid_from_url:
+            warnings.append(f"Ignored unknown tract GEOID '{validated_geoid}'.")
+        validated_geoid = None
+
+    validated_mods: dict[str, list[str]] = {}
+    for g, anchors in (tract_modifications or {}).items():
+        g_str = str(g)
+        if valid_set and g_str not in valid_set:
+            if not (geoid_from_url and g_str == str(selected_geoid)):
+                warnings.append(f"Ignored unknown tract GEOID '{g_str}' in simulated portfolio.")
+            continue
+        cleaned_anchors, bad_anchors = _decode_anchor_tokens(anchors or [])
+        warnings.extend(
+            f"Ignored unrecognized anchor '{bad}' for tract '{g_str}'." for bad in bad_anchors
+        )
+        if cleaned_anchors:
+            validated_mods[g_str] = cleaned_anchors
+
+    return validated_geoid, validated_mods, warnings
+
+
+# ---------------------------------------------------------------------------
+# Print-Ready HTML Executive Brief Builder
+# ---------------------------------------------------------------------------
+
+
+def _format_currency_compact(amount_dollars: float) -> str:
+    """Format a dollar value cleanly for executive tables (e.g. $5.0M or $450,000)."""
+    val = float(amount_dollars)
+    if abs(val) >= 1_000_000:
+        return f"${val / 1_000_000:,.1f}M"
+    return f"${val:,.0f}"
+
+
+def _format_capex_millions(capex_m: float) -> str:
+    """Format capital investment in millions (e.g. $270M or $18.5M)."""
+    val = float(capex_m)
+    if abs(val - round(val)) < 0.05:
+        return f"${round(val):,}M"
+    return f"${val:,.1f}M"
+
+
+def _build_anchor_tier_map(record: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    """Map anchor names in a record to ``(label, css_class)`` feasibility tags."""
+    tier_map: dict[str, tuple[str, str]] = {}
+    for name in record.get("plausible_anchors", []) or []:
+        tier_map[str(name)] = ("Plausible Fit", "badge-plausible")
+    for name in record.get("stretch_anchors", []) or []:
+        tier_map[str(name)] = ("Stretch Goal", "badge-stretch")
+    for name in record.get("dream_anchors", []) or []:
+        tier_map[str(name)] = ("Dream Scenario", "badge-dream")
+    return tier_map
+
+
+def export_scenario_html_brief(
+    records: list[dict[str, Any]],
+    selected_region: str,
+    scope: str = "active",
+    tract_display_names: dict[str, str] | None = None,
+    data_provenance: dict[str, Any] | None = None,
+) -> str:
+    """Build a self-contained, print-ready HTML executive brief from scenario records.
+
+    All dynamic tract names, region labels, anchor names, and provenance metadata
+    are escaped with ``html.escape(..., quote=True)``.
+    """
+
+    def esc(value: Any) -> str:
+        return html.escape(str(value), quote=True)
+
+    names_lookup = {str(k): str(v) for k, v in (tract_display_names or {}).items()}
+    prov = data_provenance or {}
+
+    region_safe = esc(selected_region or "Pennsylvania")
+    generated_at = esc(datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC"))
+
+    total_capex = sum(float(r.get("capex_millions", 0.0)) for r in records)
+    total_const = int(sum(int(r.get("construction_jobs", 0)) for r in records))
+    total_direct = int(sum(int(r.get("direct_jobs", 0)) for r in records))
+    total_local_created = sum(float(r.get("local_jobs_created", 0.0)) for r in records)
+    total_halo_jobs = sum(float(r.get("halo_total_jobs", 0.0)) for r in records)
+    total_halo_indirect = sum(float(r.get("halo_indirect_jobs", 0.0)) for r in records)
+    total_halo_induced = sum(float(r.get("halo_induced_jobs", 0.0)) for r in records)
+    total_halo_retail = sum(float(r.get("halo_retail_jobs", 0.0)) for r in records)
+    total_local_indirect = sum(float(r.get("local_indirect_jobs", 0.0)) for r in records)
+    total_local_induced = sum(float(r.get("local_induced_jobs", 0.0)) for r in records)
+    total_local_retail = sum(float(r.get("local_retail_jobs", 0.0)) for r in records)
+    total_stabilized = int(sum(int(r.get("total_stabilized_jobs", 0)) for r in records))
+    total_host_tax = sum(float(r.get("host_tax_lift", 0.0)) for r in records)
+    total_halo_tax = sum(float(r.get("halo_tax_lift", 0.0)) for r in records)
+    total_tax = sum(float(r.get("total_annual_tax_yield", 0.0)) for r in records)
+    avg_housing_lift = (
+        sum(float(r.get("housing_lift_pct", 0.0)) for r in records) / len(records)
+        if records
+        else 0.0
+    )
+    avg_halo_housing_lift = (
+        sum(float(r.get("halo_housing_lift_pct", 0.0)) for r in records) / len(records)
+        if records
+        else 0.0
+    )
+    max_build_years = max((int(r.get("max_build_years", 1)) for r in records), default=1)
+    total_anchors = sum(len(r.get("deployed_anchors", []) or []) for r in records)
+    unique_spillover_geoids: set[str] = set()
+    for r in records:
+        for sg in r.get("spillover_geoids", []) or []:
+            unique_spillover_geoids.add(str(sg))
+    synergy_active_any = any(bool(r.get("tod_synergy_active", False)) for r in records)
+
+    all_job_categories: list[str] = []
+    seen_cats: set[str] = set()
+    for r in records:
+        for cat in r.get("job_categories", []) or []:
+            cat_str = str(cat)
+            if cat_str not in seen_cats:
+                all_job_categories.append(cat_str)
+                seen_cats.add(cat_str)
+    core_sectors_safe = esc(
+        ", ".join(all_job_categories[:6])
+        if all_job_categories
+        else "Mixed Commercial & Civic Operations"
+    )
+
+    is_single = len(records) == 1 and scope != "all"
+    if is_single:
+        rec0 = records[0]
+        geoid0 = str(rec0.get("geoid", ""))
+        tract_label = names_lookup.get(geoid0) or f"Census Tract {geoid0}"
+        title_safe = f"Economic Impact Executive Brief — {esc(tract_label)} ({region_safe})"
+        footer_badge_safe = f"Tract {esc(geoid0)}"
+        zone_summary = (
+            f"{esc(rec0.get('topology_zone_type', 'Unknown'))} "
+            f"({float(rec0.get('halo_radius_miles', 0.0)):.1f}-mile trade area)"
+        )
+    else:
+        tract_count = len(records)
+        title_safe = (
+            f"Economic Impact Executive Brief — Multi-Tract Portfolio "
+            f"({tract_count} Tract{'s' if tract_count != 1 else ''}, {region_safe})"
+        )
+        footer_badge_safe = f"{tract_count} Simulated Tract{'s' if tract_count != 1 else ''}"
+        zone_summary = f"{len(unique_spillover_geoids):,} unique intersecting neighbor tracts"
+
+    # Executive Summary Prose
+    if total_anchors == 0:
+        summary_prose = (
+            f"No simulated anchor developments are currently deployed for this "
+            f"{region_safe} scenario. Baseline Census LEHD LODES8 employment and "
+            f"housing figures are shown below for reference."
+        )
+    elif is_single:
+        geoid0 = esc(records[0].get("geoid", ""))
+        summary_prose = (
+            f"Deploying {total_anchors} simulated anchor investment"
+            f"{'s' if total_anchors != 1 else ''} in Census Tract {geoid0} "
+            f"({region_safe}) catalyzes {_format_capex_millions(total_capex)} in direct "
+            f"capital investment and {total_const:,} temporary peak construction jobs. "
+            f"At full maturation, the portfolio is projected to generate "
+            f"{total_stabilized:,} stabilized jobs (including {round(total_halo_jobs):,} "
+            f"regional spillover halo jobs across {len(unique_spillover_geoids):,} neighboring "
+            f"tracts) and {_format_currency_compact(total_tax)} in annual municipal tax yield."
+        )
+    else:
+        summary_prose = (
+            f"Deploying {total_anchors} simulated anchor investments across "
+            f"{len(records)} census tracts in {region_safe} catalyzes "
+            f"{_format_capex_millions(total_capex)} in direct capital investment and "
+            f"{total_const:,} temporary peak construction jobs. At full maturation, "
+            f"the combined portfolio is projected to sustain {total_stabilized:,} "
+            f"stabilized jobs (including {round(total_halo_jobs):,} regional spillover "
+            f"halo jobs across {len(unique_spillover_geoids):,} neighboring tracts) and "
+            f"{_format_currency_compact(total_tax)} in annual municipal tax yield."
+        )
+
+    # Deployed Anchor Portfolio HTML
+    anchor_items_html: list[str] = []
+    for rec in records:
+        geoid = str(rec.get("geoid", ""))
+        tract_name = names_lookup.get(geoid) or f"Census Tract {geoid}"
+        tier_map = _build_anchor_tier_map(rec)
+        anchors = rec.get("deployed_anchors", []) or []
+        for anchor in anchors:
+            anchor_str = str(anchor)
+            idx = FEATURE_INDEX_BY_NAME.get(anchor_str)
+            idx_badge = f"Anchor #{idx}" if idx is not None else "Custom Anchor"
+            tier_label, tier_cls = tier_map.get(anchor_str, ("Simulated", "badge-neutral"))
+            tract_prefix = (
+                f'<span class="anchor-tract">{esc(tract_name)} ({esc(geoid)})</span>'
+                if not is_single
+                else ""
+            )
+            anchor_items_html.append(
+                "<li>"
+                f'<div class="anchor-main"><span class="anchor-name">{esc(anchor_str)}</span>{tract_prefix}</div>'
+                f'<div class="anchor-badges">'
+                f'<span class="badge {tier_cls}">{esc(tier_label)}</span>'
+                f'<span class="badge badge-index">{esc(idx_badge)}</span>'
+                "</div>"
+                "</li>"
+            )
+
+    if anchor_items_html:
+        anchors_section_html = f'<ul class="anchor-list">{"".join(anchor_items_html)}</ul>'
+    else:
+        anchors_section_html = (
+            '<p class="empty-note">No simulated anchors deployed yet. Select a tract and '
+            "deploy one or more commercial, civic, or transit anchors to model economic impact.</p>"
+        )
+
+    # Phased Workforce Trajectory Table (reusing exact build_phase_timeline_df math)
+    combined_proj = {
+        "max_build_years": max_build_years,
+        "tot_const": total_const,
+        "tot_direct": total_direct,
+        "primary_indirect": total_local_indirect,
+        "primary_induced": total_local_induced,
+        "primary_retail": total_local_retail,
+        "halo_total_jobs": total_halo_jobs,
+    }
+    timeline_df = build_phase_timeline_df(combined_proj)
+    timeline_rows_html = []
+    for year_label, row in timeline_df.iterrows():
+        c_jobs = int(row["Construction Jobs (Temporary)"])
+        d_jobs = int(row["Direct Permanent Jobs"])
+        s_jobs = int(row["Indirect, Induced & Halo Jobs"])
+        tot_yr = c_jobs + d_jobs + s_jobs
+        timeline_rows_html.append(
+            "<tr>"
+            f"<td>{esc(year_label)}</td>"
+            f'<td class="num">{c_jobs:,}</td>'
+            f'<td class="num">{d_jobs:,}</td>'
+            f'<td class="num">{s_jobs:,}</td>'
+            f'<td class="num strong">{tot_yr:,}</td>'
+            "</tr>"
+        )
+
+    # Multi-tract comparison table when >1 tract
+    multi_tract_section_html = ""
+    if len(records) > 1:
+        tract_rows = []
+        for rec in records:
+            g = str(rec.get("geoid", ""))
+            t_label = names_lookup.get(g) or f"Census Tract {g}"
+            tract_rows.append(
+                "<tr>"
+                f'<td><strong>{esc(t_label)}</strong><div class="sub-meta">{esc(g)}</div></td>'
+                f'<td class="num">{int(rec.get("anchor_count", 0))}</td>'
+                f'<td class="num">{_format_capex_millions(float(rec.get("capex_millions", 0.0)))}</td>'
+                f'<td class="num">{int(rec.get("construction_jobs", 0)):,}</td>'
+                f'<td class="num">{int(rec.get("total_stabilized_jobs", 0)):,}</td>'
+                f'<td class="num">{_format_currency_compact(float(rec.get("total_annual_tax_yield", 0.0)))}</td>'
+                f'<td class="num accent">+{float(rec.get("housing_lift_pct", 0.0)):.1f}%</td>'
+                "</tr>"
+            )
+        multi_tract_section_html = (
+            '<section class="brief-section">'
+            "<h3>Simulated Tracts Breakdown</h3>"
+            '<div class="table-wrap">'
+            "<table>"
+            "<thead><tr>"
+            '<th style="width:28%">Census Tract</th>'
+            '<th class="num" style="width:10%">Anchors</th>'
+            '<th class="num" style="width:12%">CapEx</th>'
+            '<th class="num" style="width:13%">Const. Jobs</th>'
+            '<th class="num" style="width:13%">Stab. Jobs</th>'
+            '<th class="num" style="width:13%">Annual Tax</th>'
+            '<th class="num" style="width:11%">Home Lift</th>'
+            "</tr></thead>"
+            f"<tbody>{''.join(tract_rows)}</tbody>"
+            "</table>"
+            "</div>"
+            "</section>"
+        )
+
+    # Data Provenance details
+    lodes_years = esc(prov.get("lodes_years", "2016 & 2021"))
+    acs_year = esc(prov.get("acs_year", "2022"))
+    acs_status = esc(prov.get("acs_status", "ACS 5-Year B25077_001E / modeled proxy fallback"))
+    tiger_year = esc(prov.get("tiger_year", "2021"))
+    data_sources_line = (
+        f"Data Sources: U.S. Census LEHD LODES8 ({lodes_years}), "
+        f"American Community Survey ({acs_year} — {acs_status}), "
+        f"U.S. Census TIGER/Line Tracts ({tiger_year}), HUD QCT &amp; Federal Opportunity Zones, "
+        "and OpenStreetMap."
+    )
+
+    synergy_badge = (
+        '<span class="meta-pill meta-pill-synergy">TOD Synergy Active (+25%)</span>'
+        if synergy_active_any
+        else ""
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{title_safe}</title>
+  <style>
+    :root {{
+      --primary: #004541;
+      --primary-container: #0f5e59;
+      --surface: #ffffff;
+      --surface-tint: #f4f7fb;
+      --border: #bec9c7;
+      --ink: #111c2d;
+      --muted: #3f4947;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 24px;
+      background: #f9f9ff;
+      color: var(--ink);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }}
+    .brief-container {{
+      max-width: 920px;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }}
+    .brief-topbar {{
+      background: var(--surface-tint);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }}
+    .topbar-kicker {{
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      letter-spacing: 0.02em;
+    }}
+    .topbar-tag {{
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--primary);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }}
+    .brief-body {{
+      padding: 24px;
+    }}
+    .memo-header {{
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 16px;
+      margin-bottom: 20px;
+    }}
+    h1 {{
+      margin: 0 0 8px 0;
+      font-size: 20px;
+      line-height: 1.3;
+      color: var(--ink);
+    }}
+    .meta-row {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }}
+    .meta-pill {{
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface-tint);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 2px 8px;
+      font-variant-numeric: tabular-nums;
+    }}
+    .meta-pill-synergy {{
+      color: var(--primary);
+      background: #e6f4f1;
+      border-color: #8fd3cc;
+    }}
+    .summary-prose {{
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.55;
+    }}
+    .brief-section {{
+      margin-bottom: 22px;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    h3 {{
+      margin: 0 0 8px 0;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }}
+    .table-wrap {{
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+      word-wrap: break-word;
+    }}
+    thead {{
+      display: table-header-group;
+    }}
+    th {{
+      background: var(--surface-tint);
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 600;
+      text-align: left;
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+    }}
+    td {{
+      padding: 9px 14px;
+      border-bottom: 1px solid #e3e9ea;
+      color: var(--ink);
+      vertical-align: top;
+    }}
+    tbody tr:last-child td {{
+      border-bottom: none;
+    }}
+    tr {{
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    .num {{
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+    }}
+    .strong {{
+      font-weight: 700;
+    }}
+    .accent {{
+      color: var(--primary);
+      font-weight: 700;
+    }}
+    .sub-meta {{
+      font-size: 11px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }}
+    .anchor-list {{
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }}
+    .anchor-list li {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 14px;
+      border-bottom: 1px solid #e3e9ea;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    .anchor-list li:last-child {{
+      border-bottom: none;
+    }}
+    .anchor-main {{
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }}
+    .anchor-name {{
+      font-weight: 500;
+      color: var(--ink);
+    }}
+    .anchor-tract {{
+      font-size: 12px;
+      color: var(--muted);
+    }}
+    .anchor-badges {{
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }}
+    .badge {{
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }}
+    .badge-index {{
+      color: var(--primary);
+      background: var(--surface-tint);
+    }}
+    .badge-plausible {{
+      color: #065f46;
+      background: #ecfdf5;
+      border-color: #a7f3d0;
+    }}
+    .badge-stretch {{
+      color: #92400e;
+      background: #fffbeb;
+      border-color: #fde68a;
+    }}
+    .badge-dream {{
+      color: #6b21a8;
+      background: #faf5ff;
+      border-color: #e9d5ff;
+    }}
+    .badge-neutral {{
+      color: var(--muted);
+      background: var(--surface-tint);
+    }}
+    .phase-grid {{
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      margin-bottom: 12px;
+    }}
+    .phase-card {{
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      background: var(--surface-tint);
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    .phase-card h4 {{
+      margin: 0 0 6px 0;
+      font-size: 13px;
+      color: var(--primary);
+    }}
+    .phase-card p {{
+      margin: 0 0 4px 0;
+      font-size: 12px;
+      color: var(--ink);
+    }}
+    .phase-card p:last-child {{
+      margin-bottom: 0;
+    }}
+    .empty-note {{
+      margin: 0;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface-tint);
+      color: var(--muted);
+      font-size: 13px;
+    }}
+    .memo-footer {{
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      font-size: 12px;
+      color: var(--muted);
+    }}
+    .footer-note {{
+      margin: 4px 0 0 0;
+      font-size: 11px;
+      color: var(--muted);
+    }}
+    .footer-badge {{
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }}
+    @page {{
+      size: letter;
+      margin: 0.55in;
+    }}
+    @media print {{
+      body {{
+        background: #ffffff;
+        padding: 0;
+        font-size: 12px;
+        print-color-adjust: exact;
+        -webkit-print-color-adjust: exact;
+      }}
+      .brief-container {{
+        max-width: none;
+        border: none;
+        border-radius: 0;
+      }}
+      .brief-body {{
+        padding: 16px 0 0 0;
+      }}
+      .brief-topbar {{
+        padding: 8px 0;
+        background: transparent;
+      }}
+      .phase-grid {{
+        grid-template-columns: repeat(3, 1fr);
+      }}
+    }}
+    @media (max-width: 640px) {{
+      body {{ padding: 12px; }}
+      .phase-grid {{ grid-template-columns: 1fr; }}
+    }}
+  </style>
+</head>
+<body>
+  <article class="brief-container">
+    <header class="brief-topbar">
+      <span class="topbar-kicker">PA Economic &amp; Infrastructure Gap Analysis</span>
+      <span class="topbar-tag">Print-Ready Executive Brief</span>
+    </header>
+    <div class="brief-body">
+      <section class="memo-header">
+        <h1>{title_safe}</h1>
+        <div class="meta-row">
+          <span class="meta-pill">Region: {region_safe}</span>
+          <span class="meta-pill">Scope: {esc("All Simulated Tracts" if scope == "all" else "Active Tract")}</span>
+          <span class="meta-pill">Spillover: {zone_summary}</span>
+          <span class="meta-pill">Generated: {generated_at}</span>
+          {synergy_badge}
+        </div>
+        <p class="summary-prose">{summary_prose}</p>
+      </section>
+
+      <section class="brief-section">
+        <h3>Projected Economic &amp; Fiscal Impact</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:65%">Impact Metric</th>
+                <th class="num" style="width:35%">Simulated Value</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Capital Investment</td>
+                <td class="num">{_format_capex_millions(total_capex)}</td>
+              </tr>
+              <tr>
+                <td>Construction Jobs (Temporary Peak)</td>
+                <td class="num">{total_const:,}</td>
+              </tr>
+              <tr>
+                <td>Direct Permanent Jobs</td>
+                <td class="num">{total_direct:,}</td>
+              </tr>
+              <tr>
+                <td>Local Net Jobs Created</td>
+                <td class="num">{round(total_local_created):,}</td>
+              </tr>
+              <tr>
+                <td>Regional Spillover Halo Jobs</td>
+                <td class="num">{round(total_halo_jobs):,}</td>
+              </tr>
+              <tr>
+                <td>Total Stabilized Jobs</td>
+                <td class="num strong">{total_stabilized:,}</td>
+              </tr>
+              <tr>
+                <td>Annual Municipal Tax Yield (Host + Halo)</td>
+                <td class="num">{_format_currency_compact(total_tax)}</td>
+              </tr>
+              <tr>
+                <td>Housing Value Lift</td>
+                <td class="num accent">+{avg_housing_lift:.1f}%</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="brief-section">
+        <h3>Deployed Anchor Portfolio</h3>
+        {anchors_section_html}
+      </section>
+
+      {multi_tract_section_html}
+
+      <section class="brief-section">
+        <h3>Regional Spillover Impact</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:65%">Spillover Component</th>
+                <th class="num" style="width:35%">Projected Value</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Trade-Area Context &amp; Neighboring Tracts</td>
+                <td class="num">{zone_summary} ({len(unique_spillover_geoids):,} tracts)</td>
+              </tr>
+              <tr>
+                <td>Halo Indirect Jobs (Supply Chain)</td>
+                <td class="num">+{round(total_halo_indirect):,}</td>
+              </tr>
+              <tr>
+                <td>Halo Induced Jobs (Worker Spending)</td>
+                <td class="num">+{round(total_halo_induced):,}</td>
+              </tr>
+              <tr>
+                <td>Halo Retail &amp; Dining Service Jobs</td>
+                <td class="num">+{round(total_halo_retail):,}</td>
+              </tr>
+              <tr>
+                <td>Total Regional Spillover Jobs</td>
+                <td class="num strong">+{round(total_halo_jobs):,}</td>
+              </tr>
+              <tr>
+                <td>Halo Municipal Tax Lift</td>
+                <td class="num">+${total_halo_tax:,.0f}</td>
+              </tr>
+              <tr>
+                <td>Secondary Neighbor Housing Lift</td>
+                <td class="num accent">+{avg_halo_housing_lift:.1f}%</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="brief-section">
+        <h3>Phased Workforce Milestones</h3>
+        <div class="phase-grid">
+          <div class="phase-card">
+            <h4>Phase 1: Years 0&ndash;{max_build_years} (Development)</h4>
+            <p><strong>Peak Construction:</strong> {total_const:,} temporary jobs</p>
+            <p><strong>CapEx Deployed:</strong> {_format_capex_millions(total_capex)}</p>
+          </div>
+          <div class="phase-card">
+            <h4>Phase 2: Years {max_build_years + 1}&ndash;{max_build_years + 3} (Ramp-Up)</h4>
+            <p><strong>Direct Hiring:</strong> {total_direct:,} permanent jobs</p>
+            <p><strong>Core Sectors:</strong> {core_sectors_safe}</p>
+            <p><strong>Host Tax Base (50%):</strong> ${total_host_tax * 0.5:,.0f}</p>
+          </div>
+          <div class="phase-card">
+            <h4>Phase 3: Years {max_build_years + 4}+ (Maturation)</h4>
+            <p><strong>Full Stabilization:</strong> {total_stabilized:,} total jobs</p>
+            <p><strong>Full Annual Tax Yield:</strong> ${total_tax:,.0f}</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:20%">Milestone</th>
+                <th class="num" style="width:20%">Construction (Temp)</th>
+                <th class="num" style="width:20%">Direct Permanent</th>
+                <th class="num" style="width:20%">Indirect, Induced &amp; Halo</th>
+                <th class="num" style="width:20%">Combined Jobs</th>
+              </tr>
+            </thead>
+            <tbody>
+              {"".join(timeline_rows_html)}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <footer class="memo-footer">
+        <div>
+          <div>{data_sources_line}</div>
+          <p class="footer-note">
+            Note: Economic impact figures are stylized Input-Output (I-O) planning estimates for
+            comparative scenario evaluation and do not constitute formal fiscal appraisals.
+          </p>
+        </div>
+        <span class="footer-badge">{footer_badge_safe}</span>
+      </footer>
+    </div>
+  </article>
+</body>
+</html>
+"""

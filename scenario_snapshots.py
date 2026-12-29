@@ -6,27 +6,41 @@ from __future__ import annotations
 
 import copy
 import html
+import itertools
 import json
 import re
-from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from typing import Any
 
 import geopandas as gpd
 import pandas as pd
 
 from simulation_utils import (
+    DEFAULT_HALO_CAPTURE,
+    DEFAULT_HALO_TAX_RATIO,
+    DEFAULT_LOCAL_CAPTURE,
+    DEFAULT_MULTIPLIER_SCALE,
     IO_MATRIX,
+    SENSITIVITY_BASE_FACTOR,
+    SENSITIVITY_HIGH_FACTOR,
+    SENSITIVITY_LOW_FACTOR,
     build_spillover_spatial_lookup,
-    compute_spillover_halo,
     compute_tract_io_projection,
     sanitize_dataframe_for_csv,
+    sanitize_tract_overrides,
 )
 
 SCENARIO_SCHEMA_VERSION = "1.0"
+MAX_IMPORT_BYTES = 1_048_576
+MAX_SCENARIOS = 25
+MAX_TRACTS_PER_SCENARIO = 100
+MAX_ANCHORS_PER_TRACT = 20
+MAX_SCENARIO_NAME_LEN = 120
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 # Ordered core I-O metrics for side-by-side comparison and delta computation.
-COMPARISON_METRIC_SPECS: List[Tuple[str, str]] = [
+COMPARISON_METRIC_SPECS: list[tuple[str, str]] = [
     ("capex_millions", "CapEx ($M)"),
     ("construction_jobs", "Construction Jobs"),
     ("direct_jobs", "Direct Jobs"),
@@ -45,16 +59,16 @@ COMPARISON_METRIC_SPECS: List[Tuple[str, str]] = [
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def normalize_tract_modifications(
-    tract_modifications: Optional[Dict[str, Iterable[str]]],
-) -> Dict[str, List[str]]:
+    tract_modifications: dict[str, Iterable[str]] | None,
+) -> dict[str, list[str]]:
     """Return a deep-copied dict of {geoid_str: [anchor, ...]} containing only IO_MATRIX anchors."""
     if not isinstance(tract_modifications, dict):
         return {}
-    normalized: Dict[str, List[str]] = {}
+    normalized: dict[str, list[str]] = {}
     for geoid, anchors in tract_modifications.items():
         if not anchors:
             continue
@@ -65,13 +79,13 @@ def normalize_tract_modifications(
         ]
         if cleaned:
             normalized[str(geoid)] = list(cleaned)
-    return copy.deepcopy(normalized)
+    return normalized
 
 
 def build_intervention_marker_labels(
     tract_label: str,
     mods: Iterable[str],
-) -> Tuple[str, str, str]:
+) -> tuple[str, str, str]:
     """Return ``(popup_html, tooltip_html, alt_text)`` for a Folium intervention marker.
 
     ``popup_html`` and ``tooltip_html`` escape ``tract_label`` and every anchor name
@@ -88,41 +102,80 @@ def build_intervention_marker_labels(
     return popup_html, tooltip_html, alt_text
 
 
+def normalize_tract_input_overrides(
+    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]],
+) -> Dict[str, Dict[str, float]]:
+    """Return a deep-copied dict of {geoid_str: sanitized_overrides} with non-empty entries."""
+    if not isinstance(tract_input_overrides, dict):
+        return {}
+    normalized: Dict[str, Dict[str, float]] = {}
+    for geoid, raw_override in tract_input_overrides.items():
+        cleaned = sanitize_tract_overrides(raw_override)
+        if cleaned:
+            normalized[str(geoid)] = cleaned
+    return copy.deepcopy(normalized)
+
+
 def save_scenario_snapshot(
-    snapshots: Dict[str, Dict[str, Any]],
+    snapshots: dict[str, dict[str, Any]],
     name: str,
     tract_modifications: Optional[Dict[str, Iterable[str]]],
     created_at: Optional[str] = None,
-) -> Tuple[bool, str]:
+    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+    tract_modifications: dict[str, Iterable[str]] | None,
+    created_at: str | None = None,
+    *,
+    existing_lower: dict[str, str] | None = None,
+) -> tuple[bool, str]:
     """Save a deep-copied named scenario snapshot into ``snapshots`` without overwriting.
 
-    Returns ``(ok, message)``. Rejects empty/whitespace-only or duplicate names
-    (case-insensitive after trimming).
+    Returns ``(ok, message)``. Rejects empty/whitespace-only, overly long, or duplicate names
+    (case-insensitive after trimming), and enforces ``MAX_SCENARIOS``.
     """
     cleaned_name = (name or "").strip()
     if not cleaned_name:
         return False, "Please enter a non-empty scenario name before saving."
+    if len(cleaned_name) > MAX_SCENARIO_NAME_LEN:
+        return (
+            False,
+            f"Scenario name must be at most {MAX_SCENARIO_NAME_LEN} characters.",
+        )
+    if len(snapshots) >= MAX_SCENARIOS:
+        return (
+            False,
+            f"Maximum of {MAX_SCENARIOS} saved scenarios reached. Delete an existing snapshot before saving another.",
+        )
 
-    existing_lower = {k.strip().lower(): k for k in snapshots.keys()}
-    if cleaned_name.lower() in existing_lower:
-        existing_name = existing_lower[cleaned_name.lower()]
+    lower_lookup = (
+        existing_lower if existing_lower is not None else {k.strip().lower(): k for k in snapshots}
+    )
+    cleaned_lower = cleaned_name.lower()
+    if cleaned_lower in lower_lookup:
+        existing_name = lower_lookup[cleaned_lower]
         return (
             False,
             f"A scenario named '{existing_name}' already exists. Choose a unique name or delete the existing snapshot first.",
         )
 
-    snapshots[cleaned_name] = {
+    snapshot_entry: Dict[str, Any] = {
         "name": cleaned_name,
         "created_at": created_at or _utc_now_iso(),
         "tract_modifications": normalize_tract_modifications(tract_modifications),
     }
+    normalized_overrides = normalize_tract_input_overrides(tract_input_overrides)
+    if normalized_overrides:
+        snapshot_entry["tract_input_overrides"] = normalized_overrides
+
+    snapshots[cleaned_name] = snapshot_entry
+    if existing_lower is not None:
+        existing_lower[cleaned_lower] = cleaned_name
     return True, f"Saved scenario snapshot '{cleaned_name}'."
 
 
 def load_scenario_snapshot(
-    snapshots: Dict[str, Dict[str, Any]],
+    snapshots: dict[str, dict[str, Any]],
     name: str,
-) -> Optional[Dict[str, List[str]]]:
+) -> dict[str, list[str]] | None:
     """Return a deep copy of a saved scenario's ``tract_modifications``, or None if missing."""
     snapshot = snapshots.get(name)
     if not snapshot:
@@ -131,9 +184,9 @@ def load_scenario_snapshot(
 
 
 def delete_scenario_snapshot(
-    snapshots: Dict[str, Dict[str, Any]],
+    snapshots: dict[str, dict[str, Any]],
     name: str,
-) -> Tuple[bool, str]:
+) -> tuple[bool, str]:
     """Delete a saved scenario snapshot by exact name."""
     if name not in snapshots:
         return False, f"Scenario '{name}' was not found."
@@ -141,7 +194,7 @@ def delete_scenario_snapshot(
     return True, f"Deleted scenario snapshot '{name}'."
 
 
-def _format_anchors_summary(tract_modifications: Dict[str, List[str]]) -> str:
+def _format_anchors_summary(tract_modifications: dict[str, list[str]]) -> str:
     """Format tract anchor assignments into a concise readable string for tables/CSV."""
     if not tract_modifications:
         return "None (No Anchors)"
@@ -156,15 +209,19 @@ def _format_anchors_summary(tract_modifications: Dict[str, List[str]]) -> str:
 def compute_scenario_portfolio(
     gdf_mapped: gpd.GeoDataFrame,
     tract_modifications: Optional[Dict[str, Iterable[str]]],
+    tract_input_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    tract_modifications: dict[str, Iterable[str]] | None,
+) -> dict[str, Any]:
     """Aggregate tract-level and multi-tract portfolio I-O totals for a scenario.
 
     Uses ``compute_tract_io_projection`` for every modified tract so formulas
     match single-tract simulation exactly without running unused spatial halo scans.
     """
     mods = normalize_tract_modifications(tract_modifications)
+    normalized_overrides = normalize_tract_input_overrides(tract_input_overrides)
 
-    totals: Dict[str, Any] = {
+    totals: dict[str, Any] = {
         "modified_tract_count": 0,
         "anchor_count": 0,
         "anchors_summary": _format_anchors_summary(mods),
@@ -182,6 +239,12 @@ def compute_scenario_portfolio(
         "total_tax_lift": 0.0,
         "housing_lift_pct": 0.0,
         "max_build_years": 0,
+        "overrides_applied": {},
+        "sensitivity_band": {
+            "local_jobs_created": {"low": 0.0, "base": 0.0, "high": 0.0},
+            "halo_jobs": {"low": 0.0, "base": 0.0, "high": 0.0},
+            "total_annual_tax_lift": {"low": 0.0, "base": 0.0, "high": 0.0},
+        },
         "missing_geoids": [],
         "tract_breakdowns": [],
     }
@@ -191,8 +254,8 @@ def compute_scenario_portfolio(
         return totals
 
     spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
-    geoid_to_pos: Dict[str, int] = spatial_lookup["geoid_to_pos"]
-    housing_pcts: List[float] = []
+    geoid_to_pos: dict[str, int] = spatial_lookup["geoid_to_pos"]
+    housing_pcts: list[float] = []
 
     for geoid in sorted(mods.keys()):
         anchors = mods[geoid]
@@ -202,16 +265,22 @@ def compute_scenario_portfolio(
             continue
 
         row_data = gdf_mapped.iloc[row_pos]
-        halo_info = compute_spillover_halo(
-            gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
+        geoid_overrides = normalized_overrides.get(geoid)
+        proj = compute_tract_io_projection(
+            geoid,
+            row_data,
+            anchors,
+            overrides=geoid_overrides,
         )
-        proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
 
         tract_total_stabilized = round(
             float(proj["primary_jobs_created"]) + float(proj["halo_total_jobs"]), 2
         )
         tract_total_tax = round(float(proj["tot_tax"]) + float(proj["halo_tax"]), 2)
         tract_housing_pct = round(float(proj["tot_housing_pct"]) * 100.0, 2)
+        applied = proj.get("overrides_applied") or {}
+        if applied:
+            totals["overrides_applied"][geoid] = dict(applied)
 
         totals["modified_tract_count"] += 1
         totals["anchor_count"] += len(anchors)
@@ -238,6 +307,12 @@ def compute_scenario_portfolio(
                 "anchors": "; ".join(anchors),
                 "anchor_count": len(anchors),
                 "tod_synergy_active": bool(proj["synergy_active"]),
+                "overrides_active": bool(applied),
+                "overrides_applied": dict(applied),
+                "multiplier_scale": proj.get("multiplier_scale", DEFAULT_MULTIPLIER_SCALE),
+                "local_capture_share": proj.get("local_capture", DEFAULT_LOCAL_CAPTURE),
+                "halo_capture_share": proj.get("halo_capture", DEFAULT_HALO_CAPTURE),
+                "halo_tax_ratio": proj.get("halo_tax_ratio", DEFAULT_HALO_TAX_RATIO),
                 "capex_millions": round(float(proj["tot_capex"]), 2),
                 "construction_jobs": int(proj["tot_const"]),
                 "direct_jobs": int(proj["tot_direct"]),
@@ -251,6 +326,7 @@ def compute_scenario_portfolio(
                 "halo_tax_lift": round(float(proj["halo_tax"]), 2),
                 "total_tax_lift": tract_total_tax,
                 "housing_lift_pct": tract_housing_pct,
+                "sensitivity_band": proj.get("sensitivity_band", {}),
                 "max_build_years": int(proj["max_build_years"]),
             }
         )
@@ -264,42 +340,61 @@ def compute_scenario_portfolio(
     totals["housing_lift_pct"] = (
         round(sum(housing_pcts) / len(housing_pcts), 2) if housing_pcts else 0.0
     )
+    totals["sensitivity_band"] = {
+        "local_jobs_created": {
+            "low": round(totals["local_jobs_created"] * SENSITIVITY_LOW_FACTOR, 2),
+            "base": round(totals["local_jobs_created"] * SENSITIVITY_BASE_FACTOR, 2),
+            "high": round(totals["local_jobs_created"] * SENSITIVITY_HIGH_FACTOR, 2),
+        },
+        "halo_jobs": {
+            "low": round(totals["halo_jobs"] * SENSITIVITY_LOW_FACTOR, 2),
+            "base": round(totals["halo_jobs"] * SENSITIVITY_BASE_FACTOR, 2),
+            "high": round(totals["halo_jobs"] * SENSITIVITY_HIGH_FACTOR, 2),
+        },
+        "total_annual_tax_lift": {
+            "low": round(totals["total_tax_lift"] * SENSITIVITY_LOW_FACTOR, 2),
+            "base": round(totals["total_tax_lift"] * SENSITIVITY_BASE_FACTOR, 2),
+            "high": round(totals["total_tax_lift"] * SENSITIVITY_HIGH_FACTOR, 2),
+        },
+    }
 
     return totals
 
 
 def build_scenario_comparison(
     gdf_mapped: gpd.GeoDataFrame,
-    snapshots: Dict[str, Dict[str, Any]],
+    snapshots: dict[str, dict[str, Any]],
     baseline_name: str,
-    comparison_names: Optional[List[str]] = None,
-) -> Dict[str, Any]:
+    comparison_names: list[str] | None = None,
+) -> dict[str, Any]:
     """Build side-by-side comparison records, display DataFrame, and per-tract breakdowns."""
     if baseline_name not in snapshots:
         raise KeyError(f"Baseline scenario '{baseline_name}' does not exist.")
 
-    ordered_names: List[str] = [baseline_name]
+    ordered_names: list[str] = [baseline_name]
     for name in comparison_names or []:
         if name in snapshots and name != baseline_name and name not in ordered_names:
             ordered_names.append(name)
 
-    portfolios: Dict[str, Dict[str, Any]] = {}
+    portfolios: dict[str, dict[str, Any]] = {}
     for name in ordered_names:
         snap = snapshots[name]
         portfolios[name] = compute_scenario_portfolio(
-            gdf_mapped, snap.get("tract_modifications", {})
+            gdf_mapped,
+            snap.get("tract_modifications", {}),
+            tract_input_overrides=snap.get("tract_input_overrides"),
         )
 
     base_port = portfolios[baseline_name]
-    comparison_records: List[Dict[str, Any]] = []
-    tract_breakdowns_by_scenario: Dict[str, pd.DataFrame] = {}
+    comparison_records: list[dict[str, Any]] = []
+    tract_breakdowns_by_scenario: dict[str, pd.DataFrame] = {}
 
     for name in ordered_names:
         snap = snapshots[name]
         port = portfolios[name]
         is_baseline = name == baseline_name
 
-        record: Dict[str, Any] = {
+        record: dict[str, Any] = {
             "scenario_name": name,
             "role": "Baseline" if is_baseline else "Comparison",
             "baseline_scenario": baseline_name,
@@ -322,7 +417,7 @@ def build_scenario_comparison(
         tract_breakdowns_by_scenario[name] = pd.DataFrame(port["tract_breakdowns"])
 
     # Build a clean side-by-side display DataFrame (rows = metrics, columns = scenarios + deltas)
-    metric_rows: List[Dict[str, Any]] = [
+    metric_rows: list[dict[str, Any]] = [
         {
             "Metric": "Modified Tracts",
             baseline_name: base_port["modified_tract_count"],
@@ -357,7 +452,7 @@ def build_scenario_comparison(
     ]
 
     for metric_key, metric_label in COMPARISON_METRIC_SPECS:
-        row: Dict[str, Any] = {
+        row: dict[str, Any] = {
             "Metric": metric_label,
             baseline_name: base_port[metric_key],
         }
@@ -382,7 +477,7 @@ def build_scenario_comparison(
     }
 
 
-def export_comparison_csv(comparison_records: List[Dict[str, Any]]) -> str:
+def export_comparison_csv(comparison_records: list[dict[str, Any]]) -> str:
     """Serialize scenario comparison records (totals + deltas) to a UTF-8 CSV string."""
     if not comparison_records:
         return ""
@@ -392,9 +487,9 @@ def export_comparison_csv(comparison_records: List[Dict[str, Any]]) -> str:
 
 def export_scenarios_json(
     gdf_mapped: gpd.GeoDataFrame,
-    snapshots: Dict[str, Dict[str, Any]],
-    selected_names: Optional[List[str]] = None,
-    portfolios: Optional[Dict[str, Dict[str, Any]]] = None,
+    snapshots: dict[str, dict[str, Any]],
+    selected_names: list[str] | None = None,
+    portfolios: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Serialize scenario definitions and computed portfolio metrics to a JSON bundle."""
     names_to_export = (
@@ -407,20 +502,26 @@ def export_scenarios_json(
     for name in names_to_export:
         snap = snapshots[name]
         mods = normalize_tract_modifications(snap.get("tract_modifications", {}))
+        overrides = normalize_tract_input_overrides(snap.get("tract_input_overrides"))
         if portfolios is not None and name in portfolios:
             portfolio = portfolios[name]
         else:
-            portfolio = compute_scenario_portfolio(gdf_mapped, mods)
+            portfolio = compute_scenario_portfolio(
+                gdf_mapped,
+                mods,
+                tract_input_overrides=overrides,
+            )
         portfolio_summary = {k: v for k, v in portfolio.items() if k != "tract_breakdowns"}
-        exported_scenarios.append(
-            {
-                "name": name,
-                "created_at": snap.get("created_at", _utc_now_iso()),
-                "tract_modifications": mods,
-                "portfolio_totals": portfolio_summary,
-                "tract_breakdowns": portfolio["tract_breakdowns"],
-            }
-        )
+        exported_entry: Dict[str, Any] = {
+            "name": name,
+            "created_at": snap.get("created_at", _utc_now_iso()),
+            "tract_modifications": mods,
+            "portfolio_totals": portfolio_summary,
+            "tract_breakdowns": portfolio["tract_breakdowns"],
+        }
+        if overrides:
+            exported_entry["tract_input_overrides"] = overrides
+        exported_scenarios.append(exported_entry)
 
     payload = {
         "schema_version": SCENARIO_SCHEMA_VERSION,
@@ -433,14 +534,27 @@ def export_scenarios_json(
 
 def import_scenarios_json(
     raw_json_text: str,
-    existing_snapshots: Dict[str, Dict[str, Any]],
-) -> Tuple[Dict[str, Dict[str, Any]], List[str], List[str]]:
+    existing_snapshots: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
     """Parse and restore scenario snapshots from an exported JSON bundle.
 
     Does not mutate ``existing_snapshots`` in place; returns
     ``(updated_snapshots, imported_names, warnings)``.
-    Raises ``ValueError`` if the JSON is malformed or missing required structure.
+    Raises ``ValueError`` if the payload exceeds size/count bounds, is malformed JSON,
+    or is missing required structure.
     """
+    if isinstance(raw_json_text, str):
+        raw_byte_len = len(raw_json_text.encode("utf-8"))
+    elif isinstance(raw_json_text, (bytes, bytearray)):
+        raw_byte_len = len(raw_json_text)
+    else:
+        raise ValueError("Invalid JSON file: expected a JSON string.")
+
+    if raw_byte_len > MAX_IMPORT_BYTES:
+        raise ValueError(
+            f"Scenario JSON bundle exceeds the maximum allowed size of {MAX_IMPORT_BYTES:,} bytes."
+        )
+
     try:
         payload = json.loads(raw_json_text)
     except (json.JSONDecodeError, TypeError) as exc:
@@ -453,11 +567,23 @@ def import_scenarios_json(
     if not isinstance(raw_scenarios, list):
         raise ValueError("Invalid scenario bundle: 'scenarios' must be a list.")
 
+    if len(raw_scenarios) > MAX_SCENARIOS:
+        raise ValueError(
+            f"Scenario bundle contains {len(raw_scenarios)} scenarios, exceeding the maximum allowed ({MAX_SCENARIOS})."
+        )
+
     updated = copy.deepcopy(existing_snapshots)
-    imported_names: List[str] = []
-    warnings: List[str] = []
+    existing_lower = {k.strip().lower(): k for k in updated}
+    imported_names: list[str] = []
+    warnings: list[str] = []
 
     for idx, item in enumerate(raw_scenarios):
+        if len(updated) >= MAX_SCENARIOS:
+            warnings.append(
+                f"Reached maximum of {MAX_SCENARIOS} saved scenarios; skipped remaining scenario(s) in bundle."
+            )
+            break
+
         if not isinstance(item, dict):
             warnings.append(f"Skipped entry #{idx + 1}: expected a scenario object.")
             continue
@@ -465,6 +591,11 @@ def import_scenarios_json(
         name = str(item.get("name", "")).strip()
         if not name:
             warnings.append(f"Skipped entry #{idx + 1}: missing scenario name.")
+            continue
+        if len(name) > MAX_SCENARIO_NAME_LEN:
+            warnings.append(
+                f"Skipped entry #{idx + 1}: scenario name exceeds {MAX_SCENARIO_NAME_LEN} characters."
+            )
             continue
 
         raw_mods = item.get("tract_modifications")
@@ -474,18 +605,37 @@ def import_scenarios_json(
             warnings.append(f"Skipped '{name}': 'tract_modifications' must be an object.")
             continue
 
-        cleaned_mods: Dict[str, List[str]] = {}
-        unknown_anchors: List[str] = []
-        for geoid, anchors in raw_mods.items():
+        if len(raw_mods) > MAX_TRACTS_PER_SCENARIO:
+            warnings.append(
+                f"Scenario '{name}' exceeded the maximum of {MAX_TRACTS_PER_SCENARIO} modified tracts; "
+                f"only the first {MAX_TRACTS_PER_SCENARIO} tract entries were processed."
+            )
+
+        cleaned_mods: dict[str, list[str]] = {}
+        unknown_anchors: list[str] = []
+        duplicate_anchor_count = 0
+        capped_anchor_tracts = 0
+        for geoid, anchors in itertools.islice(raw_mods.items(), MAX_TRACTS_PER_SCENARIO):
             if not isinstance(anchors, list):
                 continue
-            valid_list = []
+            seen_anchors: set[str] = set()
+            valid_list: list[str] = []
+            tract_capped = False
             for anchor in anchors:
                 anchor_str = str(anchor)
                 if anchor_str not in IO_MATRIX:
                     unknown_anchors.append(anchor_str)
                     continue
+                if anchor_str in seen_anchors:
+                    duplicate_anchor_count += 1
+                    continue
+                if len(valid_list) >= MAX_ANCHORS_PER_TRACT:
+                    tract_capped = True
+                    break
+                seen_anchors.add(anchor_str)
                 valid_list.append(anchor_str)
+            if tract_capped:
+                capped_anchor_tracts += 1
             if valid_list:
                 cleaned_mods[str(geoid)] = valid_list
 
@@ -493,16 +643,29 @@ def import_scenarios_json(
             warnings.append(
                 f"Scenario '{name}' skipped unrecognized anchor(s): {', '.join(sorted(set(unknown_anchors)))}."
             )
+        if duplicate_anchor_count:
+            warnings.append(
+                f"Scenario '{name}' removed {duplicate_anchor_count} duplicate anchor(s)."
+            )
+        if capped_anchor_tracts:
+            warnings.append(
+                f"Scenario '{name}' capped {capped_anchor_tracts} tract(s) at {MAX_ANCHORS_PER_TRACT} anchors."
+            )
 
         created_at = item.get("created_at")
         cleaned_created_at = _CONTROL_CHAR_RE.sub("", str(created_at)).strip() if created_at else ""
         created_at_str = cleaned_created_at or _utc_now_iso()
+
+        raw_overrides = item.get("tract_input_overrides")
+        cleaned_overrides = normalize_tract_input_overrides(raw_overrides)
 
         ok, msg = save_scenario_snapshot(
             updated,
             name=name,
             tract_modifications=cleaned_mods,
             created_at=created_at_str,
+            tract_input_overrides=cleaned_overrides or None,
+            existing_lower=existing_lower,
         )
         if ok:
             imported_names.append(name)
