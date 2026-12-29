@@ -9,7 +9,8 @@ from __future__ import annotations
 import html
 import math
 import re
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 import pandas as pd
 import streamlit as st
@@ -59,9 +60,9 @@ def decorative_icon(emoji: str) -> str:
 def build_heading_html(
     text: str,
     level: int = 2,
-    visual_level: Optional[Union[int, str]] = None,
+    visual_level: int | str | None = None,
     extra_class: str = "",
-    emoji: Optional[str] = None,
+    emoji: str | None = None,
 ) -> str:
     """Build an HTML heading tag with visual sizing decoupled from semantic level."""
     if not isinstance(level, int) or isinstance(level, bool) or level < 1 or level > 6:
@@ -92,10 +93,10 @@ def build_heading_html(
 def render_heading(
     text: str,
     level: int = 2,
-    visual_level: Optional[Union[int, str]] = None,
+    visual_level: int | str | None = None,
     container: Any = None,
     extra_class: str = "",
-    emoji: Optional[str] = None,
+    emoji: str | None = None,
     sidebar: bool = False,
 ) -> None:
     """Render a semantic HTML heading (<h1..h6>) with optional aria-hidden emoji and styling."""
@@ -120,7 +121,7 @@ def strip_bullet_prefix(item: str) -> str:
 def format_markdown_list(
     items: Iterable[str],
     ordered: bool = False,
-    intro: Optional[str] = None,
+    intro: str | None = None,
 ) -> str:
     """Format items as a native Markdown list so Streamlit emits semantic <ul>/<ol> and <li>."""
     cleaned = [strip_bullet_prefix(item) for item in items if str(item).strip()]
@@ -141,7 +142,7 @@ def format_markdown_list(
 def render_semantic_list(
     items: Iterable[str],
     ordered: bool = False,
-    intro: Optional[str] = None,
+    intro: str | None = None,
     container: Any = None,
 ) -> None:
     """Render a native Markdown list (<ul>/<ol>) in the given Streamlit container."""
