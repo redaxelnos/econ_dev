@@ -949,10 +949,11 @@ def compute_tract_io_projection(
     )
     raw_home_val = (
         row_data["median_home_value"]
-        if "median_home_value" in row_data and pd.notna(row_data["median_home_value"])
+        if "median_home_value" in row_data
         else row_data.get("baseline_home_value", 0.0)
     )
     base_val = float(raw_home_val) if pd.notna(raw_home_val) and float(raw_home_val) > 0 else 0.0
+    base_val = float(row_data["baseline_home_value"])
     job_growth = int(row_data["job_growth"])
     high_wage_growth = int(row_data["high_wage_growth"])
 
@@ -1223,8 +1224,8 @@ def build_scenario_export_records(
     else:
         target_geoids = [str(selected_geoid)]
 
-    spatial_lookup = None
-    geoid_to_pos: Dict[str, int] = {}
+    spatial_lookup: Optional[Dict[str, Any]] = None
+    geoid_to_pos: Optional[Dict[str, int]] = None
     records: List[Dict[str, Any]] = []
     for geoid in target_geoids:
         proj = precomputed_projections.get(geoid) if precomputed_projections is not None else None
@@ -1232,7 +1233,7 @@ def build_scenario_export_records(
             if spatial_lookup is None:
                 spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
                 geoid_to_pos = spatial_lookup["geoid_to_pos"]
-            row_pos = geoid_to_pos.get(geoid)
+            row_pos = geoid_to_pos.get(geoid) if geoid_to_pos is not None else None
             if row_pos is None:
                 continue
             row_data = gdf_mapped.iloc[row_pos]

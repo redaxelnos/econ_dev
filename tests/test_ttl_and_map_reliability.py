@@ -67,6 +67,41 @@ def test_federal_boundaries_surfaces_degraded_status_on_snapshot_failure(tmp_pat
         res_ok = app.fetch_federal_boundaries_with_status("QCT", url)
     assert res_ok["status"] == "ok"
     assert len(res_ok["data"]) > 0
+def test_permit_loader_raises_typed_error_and_does_not_cache_failure(tmp_path):
+    app.load_permit_data.clear()
+    missing_manifest = tmp_path / "missing_manifest.json"
+    with patch.object(app, "MANIFEST_PATH", missing_manifest):
+        res_fail = app.fetch_permit_data_with_status(
+            "https://data.wprdc.org/api/3/action/datastore_search", "res-1"
+        )
+        assert res_fail["status"] == "degraded"
+        assert res_fail["data"].empty
+        assert "https://" not in res_fail["message"]
+        assert "Traceback" not in res_fail["message"]
+
+    app.load_permit_data.clear()
+    res_ok = app.fetch_permit_data_with_status(
+        "https://data.wprdc.org/api/3/action/datastore_search", "res-1"
+    )
+    assert res_ok["status"] == "ok"
+    assert not res_ok["data"].empty
+
+
+def test_federal_boundaries_partial_pagination_raises_and_does_not_cache(tmp_path):
+    app.load_federal_boundaries.clear()
+    missing_manifest = tmp_path / "missing_manifest.json"
+    url = "https://services6.arcgis.com/example/FeatureServer/0/query"
+    with patch.object(app, "MANIFEST_PATH", missing_manifest):
+        res_partial = app.fetch_federal_boundaries_with_status("QCT", url)
+        assert res_partial["status"] == "degraded"
+        assert res_partial["data"].empty
+        assert "https://" not in res_partial["message"]
+        assert "Traceback" not in res_partial["message"]
+
+    app.load_federal_boundaries.clear()
+    res_ok = app.fetch_federal_boundaries_with_status("QCT", url)
+    assert res_ok["status"] == "ok"
+    assert not res_ok["data"].empty
 
 
 def test_osm_loaders_distinguish_outage_from_empty_with_structured_status():
@@ -121,7 +156,7 @@ def test_census_loader_raises_plain_language_error_without_urls():
     config = app.build_data_config()
 
     with patch(
-        "app.pd.read_csv",
+        "app._download_to_file",
         side_effect=requests.ConnectionError("https://lehd.ces.census.gov/secret-path 500"),
     ):
         res = app.fetch_census_with_status(config)

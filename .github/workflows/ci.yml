@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  verify:
+  lint:
     runs-on: ubuntu-latest
 
     steps:
@@ -25,60 +25,83 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
-          cache-dependency-path: requirements.txt
 
-      - name: Install system geospatial dependencies
-        run: |
-          sudo apt-get update
-          tr -d '\r' < packages.txt | grep -v '^\s*#' | grep -v '^\s*$' | xargs -r sudo apt-get install -y --no-install-recommends
-
-      - name: Install Python dependencies and CI tools
+      - name: Install lint and YAML validation tools
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install ruff==0.17.6 pytest==9.2.0 pyyaml
+          python -m pip install ruff==0.17.6 pyyaml
 
-      - name: Compile all Python files
-        run: python -m compileall -q .
-
-      - name: Validate TOML and workflow YAML files
+      - name: Install Python dependencies and CI tools
+      - name: Validate TOML and GitHub workflow YAML files (no syntax errors or duplicate keys)
         run: |
-          python -c "
-          import pathlib, tomllib, yaml
-          for p in sorted(pathlib.Path('.').rglob('*.toml')):
-              if '.git' in p.parts:
+          python - <<'PY'
+          import pathlib
+          import tomllib
+          import yaml
+
+          for p in sorted(pathlib.Path(".").rglob("*.toml")):
+              if ".git" in p.parts:
                   continue
-              tomllib.loads(p.read_text(encoding='utf-8'))
-              print(f'TOML OK: {p}')
-          for p in sorted(pathlib.Path('.github/workflows').glob('*.yml')):
-              yaml.safe_load(p.read_text(encoding='utf-8'))
-              print(f'YAML OK: {p}')
-          "
+              tomllib.loads(p.read_text(encoding="utf-8"))
+              print(f"Validated TOML: {p}")
 
-      - name: Check for duplicate top-level definitions in app and accessibility modules
+          class UniqueKeyLoader(yaml.SafeLoader):
+              pass
+
+          def construct_mapping(loader, node, deep=False):
+              mapping = {}
+              for key_node, value_node in node.value:
+                  key = loader.construct_object(key_node, deep=deep)
+                  if key in mapping:
+                      raise ValueError(f"Duplicate YAML key: {key!r}")
+                  mapping[key] = loader.construct_object(value_node, deep=deep)
+              return mapping
+
+          UniqueKeyLoader.add_constructor(
+              yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+              construct_mapping,
+          )
+
+          workflow_files = sorted(pathlib.Path(".github/workflows").glob("*.y*ml"))
+          assert workflow_files, "No workflow files found"
+          for wf in workflow_files:
+              data = yaml.load(wf.read_text(encoding="utf-8"), Loader=UniqueKeyLoader)
+              assert isinstance(data, dict) and "jobs" in data, f"Invalid workflow: {wf}"
+              print(f"Validated workflow YAML: {wf}")
+          PY
+
+      - name: Lint and format check with Ruff
         run: |
-          python -c "
-          import ast, pathlib, sys
-          targets = ['app.py', 'a11y_helpers.py', 'a11y_controls.py']
-          failed = False
-          for rel in targets:
+          ruff check .
+          ruff format --check .
+
+      - name: Compile all tracked Python files
+        run: |
+          git ls-files '*.py' -z | xargs -0 python -m py_compile
+
+      - name: Check AST integrity in app and accessibility modules
+        run: |
+          python - <<'PY'
+          import ast
+          import pathlib
+
+          errors = []
+          for rel in ["app.py", "a11y_helpers.py", "a11y_controls.py"]:
               p = pathlib.Path(rel)
               if not p.exists():
                   continue
-              tree = ast.parse(p.read_text(encoding='utf-8'), filename=rel)
-              seen = {}
+              src = p.read_text(encoding="utf-8")
+              tree = ast.parse(src, filename=rel)
+
+              seen = set()
+              duplicates = []
               for node in tree.body:
                   if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                      seen.setdefault(node.name, []).append(node.lineno)
-              dups = {k: v for k, v in seen.items() if len(v) > 1}
-              if dups:
-                  print(f'ERROR: Duplicate top-level definitions in {rel}: {dups}', file=sys.stderr)
-                  failed = True
-          if failed:
-              sys.exit(1)
-          print('No duplicate top-level definitions found in app or accessibility modules')
-          "
+                      if node.name in seen:
+                          duplicates.append((node.name, node.lineno))
+                      seen.add(node.name)
+              if duplicates:
+                  errors.append(f"Duplicate top-level definitions in {rel}: {duplicates}")
 
       - name: Verify app.py entrypoint structure
         run: |
@@ -135,9 +158,76 @@ jobs:
           EOF
 
       - name: Lint and format check with Ruff
+              if rel == "app.py":
+                  main_defs = sum(
+                      1
+                      for node in tree.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "main"
+                  )
+                  main_guards = sum(
+                      1
+                      for node in tree.body
+                      if isinstance(node, ast.If)
+                      and isinstance(node.test, ast.Compare)
+                      and isinstance(node.test.left, ast.Name)
+                      and node.test.left.id == "__name__"
+                      and len(node.test.comparators) == 1
+                      and isinstance(node.test.comparators[0], ast.Constant)
+                      and node.test.comparators[0].value == "__main__"
+                  )
+                  set_page_config_calls = [
+                      node.lineno
+                      for node in ast.walk(tree)
+                      if isinstance(node, ast.Call)
+                      and isinstance(node.func, ast.Attribute)
+                      and node.func.attr == "set_page_config"
+                  ]
+                  if len(set_page_config_calls) != 1:
+                      errors.append(
+                          f"Expected exactly 1 st.set_page_config call in app.py, found {len(set_page_config_calls)} at lines {set_page_config_calls}"
+                      )
+                  if main_defs != 1:
+                      errors.append(
+                          f"Expected exactly 1 top-level main() definition in app.py, found {main_defs}"
+                      )
+                  if main_guards != 1:
+                      errors.append(
+                          f"Expected exactly 1 if __name__ == '__main__' guard in app.py, found {main_guards}"
+                      )
+
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print("AST integrity check passed for app and accessibility modules.")
+          PY
+
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install system geospatial dependencies
         run: |
-          ruff check .
-          ruff format --check .
+          sudo apt-get update
+          tr -d '\r' < packages.txt | grep -v '^\s*#' | grep -v '^\s*$' | xargs -r sudo apt-get install -y --no-install-recommends
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install ruff==0.17.6 pytest==9.2.0 pyyaml
+
+      - name: Compile all tracked Python files
+        run: |
+          git ls-files '*.py' -z | xargs -0 python -m py_compile
 
       - name: Verify dependency imports
         run: |
@@ -202,3 +292,31 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install system geospatial dependencies
+        run: |
+          sudo apt-get update
+          tr -d '\r' < packages.txt | grep -v '^\s*#' | grep -v '^\s*$' | xargs -r sudo apt-get install -y --no-install-recommends
+
+      - name: Install Python dependencies and pytest
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest==9.2.0
+
+      - name: Run unit tests
+        run: pytest -v
