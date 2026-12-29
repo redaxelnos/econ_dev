@@ -167,7 +167,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install pytest
+          pip install ruff==0.17.6 pytest==9.2.0 pyyaml
 
       - name: Compile all tracked Python files
         run: |
@@ -188,5 +188,33 @@ jobs:
           print('All econ_dev dependencies imported successfully')
           "
 
+      - name: Run pytest suite (including accessibility tests)
+        run: pytest tests/test_a11y.py tests/test_a11y_controls.py
+
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install system geospatial dependencies
+        run: |
+          sudo apt-get update
+          tr -d '\r' < packages.txt | grep -v '^\s*#' | grep -v '^\s*$' | xargs -r sudo apt-get install -y --no-install-recommends
+
+      - name: Install Python dependencies and pytest
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest==9.2.0
+
       - name: Run unit tests
-        run: pytest
+        run: pytest -v
