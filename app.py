@@ -1,5 +1,6 @@
 import atexit
 import hashlib
+import html
 import http.cookiejar
 import json
 import logging
@@ -20,6 +21,7 @@ import osmnx as ox
 import pandas as pd
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 from folium.plugins import HeatMap
 from shapely import wkt
 from shapely.geometry import Point
@@ -54,11 +56,14 @@ from scenario_snapshots import (
     save_scenario_snapshot,
 )
 from simulation_utils import (
+    ANALYSIS_MODE_OPTIONS,
+    BASE_METRIC_OPTIONS,
     DEFAULT_LOCAL_CAPTURE,
     DEFAULT_MULTIPLIER_SCALE,
     FEATURE_OPTIONS,
     IO_MATRIX,
     OSM_TAGS,
+    URL_STATE_PARAM_KEYS,
     apply_recommended_anchor,
     build_halo_breakdown_df,
     build_io_breakdown_df,
@@ -71,11 +76,14 @@ from simulation_utils import (
     compute_sensitivity_band,
     compute_spillover_halo,
     compute_tract_io_projection,
+    decode_scenario_url_state,
+    encode_scenario_url_state,
     filter_counterfactual_tracts,
     get_memoized_scenario_exports,
     recommend_tract_anchors,
     resolve_region_geoid,
     sanitize_tract_overrides,
+    validate_hydrated_geoids,
 )
 
 logger = logging.getLogger(__name__)
@@ -1027,7 +1035,7 @@ def merge_acs_home_values(
         if verified
         else f"${round(val):,} (Job-Based Proxy — Modeled Home Value Estimate)"
         for val, verified in zip(
-            result["baseline_home_value"], result["home_value_is_verified"], strict=False
+            result["baseline_home_value"], result["home_value_is_verified"], strict=True
         )
     ]
     return result
@@ -1797,7 +1805,7 @@ def score_investment_risk(gdf_mapped, gdf_qct, gdf_oz):
     hw_ints = scored["high_wage_growth"].fillna(0).astype(int).to_numpy()
     scored["Investment_Rating"] = [
         f"{prefix} | Net job change: {g:+d} | High-Wage change: {hw:+d}."
-        for prefix, g, hw in zip(prefixes, growth_ints, hw_ints, strict=False)
+        for prefix, g, hw in zip(prefixes, growth_ints, hw_ints, strict=True)
     ]
 
     gdf_high_opp = scored.loc[prefixes == "🌟 High Opportunity Hub"].copy()
@@ -2857,6 +2865,175 @@ def serialize_base_tracts_geojson(
     return projected.to_json(drop_id=True)
 
 
+def _sync_scenario_query_params(encoded_params: Dict[str, str]) -> None:
+    """Sync encoded scenario parameters into ``st.query_params`` when changed."""
+    try:
+        current = {k: str(st.query_params[k]) for k in URL_STATE_PARAM_KEYS if k in st.query_params}
+        if current == encoded_params:
+            return
+        for key in URL_STATE_PARAM_KEYS:
+            if key in encoded_params:
+                st.query_params[key] = encoded_params[key]
+            elif key in st.query_params:
+                del st.query_params[key]
+    except Exception:
+        logger.debug("Unable to sync st.query_params in current Streamlit context", exc_info=True)
+
+
+def _render_shareable_link_strip(
+    query_string: str,
+    truncated_warning: Optional[str] = None,
+) -> None:
+    """Render a read-only shareable URL strip with a Copy Shareable Link button."""
+    if truncated_warning:
+        st.warning(truncated_warning)
+
+    qs_json = json.dumps(query_string or "")
+    qs_attr = html.escape(query_string or "", quote=True)
+    strip_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    padding: 2px 0;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: transparent;
+  }}
+  .strip-card {{
+    background: #ffffff;
+    border: 1px solid #bec9c7;
+    border-radius: 8px;
+    padding: 12px 14px;
+  }}
+  .strip-row {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }}
+  .url-input {{
+    flex: 1;
+    min-width: 0;
+    background: #f9f9ff;
+    border: 1px solid #bec9c7;
+    border-radius: 6px;
+    padding: 8px 12px;
+    font-size: 13px;
+    color: #111c2d;
+    font-variant-numeric: tabular-nums;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }}
+  .url-input:focus {{
+    outline: 2px solid #004541;
+    outline-offset: 1px;
+  }}
+  .copy-btn {{
+    background: #0f5e59;
+    color: #ffffff;
+    border: none;
+    border-radius: 6px;
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }}
+  .copy-btn:hover {{
+    background: #004541;
+  }}
+  .copy-btn:focus-visible {{
+    outline: 2px solid #004541;
+    outline-offset: 2px;
+  }}
+  .strip-caption {{
+    margin: 8px 0 0 0;
+    font-size: 0.875rem;
+    color: #3f4947;
+  }}
+  .sr-only {{
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    border: 0;
+  }}
+</style>
+</head>
+<body>
+  <div class="strip-card">
+    <div class="strip-row">
+      <label class="sr-only" for="shareable-url">Shareable Scenario URL</label>
+      <input
+        id="shareable-url"
+        class="url-input"
+        type="text"
+        readonly
+        value="{qs_attr}"
+        aria-label="Shareable Scenario URL"
+      />
+      <button id="copy-link-btn" class="copy-btn" type="button">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+        </svg>
+        <span id="copy-link-label">Copy Shareable Link</span>
+      </button>
+    </div>
+    <p class="strip-caption">URL stays synced with your active region, tract, and anchors</p>
+    <span id="copy-status" class="sr-only" aria-live="polite"></span>
+  </div>
+  <script>
+    (function() {{
+      const qs = {qs_json};
+      const input = document.getElementById("shareable-url");
+      const btn = document.getElementById("copy-link-btn");
+      const label = document.getElementById("copy-link-label");
+      const status = document.getElementById("copy-status");
+      let shareUrl = qs;
+      try {{
+        if (window.parent && window.parent.location && window.parent.location.origin && window.parent.location.origin !== "null") {{
+          shareUrl = window.parent.location.origin + window.parent.location.pathname + qs;
+        }}
+      }} catch (e) {{
+        shareUrl = qs;
+      }}
+      input.value = shareUrl;
+      btn.addEventListener("click", function() {{
+        const done = function() {{
+          label.textContent = "Copied";
+          status.textContent = "Shareable scenario link copied to clipboard.";
+          setTimeout(function() {{
+            label.textContent = "Copy Shareable Link";
+            status.textContent = "";
+          }}, 1800);
+        }};
+        if (navigator.clipboard && navigator.clipboard.writeText) {{
+          navigator.clipboard.writeText(input.value).then(done).catch(function() {{
+            input.select();
+            document.execCommand("copy");
+            done();
+          }});
+        }} else {{
+          input.select();
+          document.execCommand("copy");
+          done();
+        }}
+      }});
+    }})();
+  </script>
+</body>
+</html>"""
+    components.html(strip_html, height=96, scrolling=False)
+
+
 def main() -> None:
     st.set_page_config(page_title="PA Economic Gap Analysis", layout="wide")
     inject_a11y_styles(theme="light")
@@ -2869,9 +3046,32 @@ def main() -> None:
 
     data_config = build_data_config()
 
+    # --- URL QUERY PARAMETER HYDRATION (BEFORE WIDGET INITIALIZATION) ---
+    region_keys = list(REGIONS.keys())
+    if "_url_state_hydrated" not in st.session_state:
+        hydrated = decode_scenario_url_state(
+            query_params=st.query_params,
+            valid_regions=region_keys,
+            valid_geoids=None,
+            default_region=region_keys[0],
+            default_geoid="42003020100",
+        )
+        st.session_state["_url_state_hydrated"] = True
+        st.session_state["_url_hydration_warnings"] = list(hydrated["warnings"])
+        st.session_state["_url_geoid_validation_pending"] = bool(hydrated["has_params"])
+        st.session_state["_url_geoid_from_url"] = bool(hydrated["geoid_from_url"])
+        if hydrated["has_params"]:
+            st.session_state["econ_region_selector"] = hydrated["selected_region"]
+            st.session_state["econ_analysis_mode"] = hydrated["analysis_mode"]
+            st.session_state["econ_base_metric"] = hydrated["base_metric"]
+            st.session_state["selected_geoid"] = hydrated["selected_geoid"]
+            st.session_state["tract_modifications"] = hydrated["tract_modifications"]
+            st.session_state["last_region"] = hydrated["selected_region"]
+
     selected_region = st.sidebar.selectbox(
         "Select Target Analysis Region",
-        list(REGIONS.keys()),
+        region_keys,
+        key="econ_region_selector",
         help="Choose a Pennsylvania city or Statewide View to center the map and load local amenities.",
     )
     region_cfg = REGIONS[selected_region]
@@ -2941,6 +3141,23 @@ def main() -> None:
 
             # Synchronize selected_geoid when region changes BEFORE running spatial intersections
             valid_geoids = set(gdf_mapped["GEOID"].astype(str)) if not gdf_mapped.empty else set()
+
+            if st.session_state.get("_url_geoid_validation_pending") and valid_geoids:
+                validated_geoid, validated_mods, geoid_warnings = validate_hydrated_geoids(
+                    selected_geoid=str(st.session_state.selected_geoid),
+                    tract_modifications=st.session_state.tract_modifications,
+                    valid_geoids=valid_geoids,
+                    geoid_from_url=bool(st.session_state.get("_url_geoid_from_url")),
+                )
+                st.session_state.tract_modifications = validated_mods
+                if validated_geoid is not None:
+                    st.session_state.selected_geoid = validated_geoid
+                if geoid_warnings:
+                    existing_warnings = list(st.session_state.get("_url_hydration_warnings", []))
+                    existing_warnings.extend(geoid_warnings)
+                    st.session_state["_url_hydration_warnings"] = existing_warnings
+                st.session_state["_url_geoid_validation_pending"] = False
+
             region_changed = selected_region != st.session_state.last_region
             if region_changed or (
                 valid_geoids and str(st.session_state.selected_geoid) not in valid_geoids
@@ -3027,6 +3244,13 @@ def main() -> None:
     verified_tracts_count = int(gdf_mapped["home_value_is_verified"].sum())
     total_tracts_count = len(gdf_mapped)
 
+    url_hydration_warnings = st.session_state.get("_url_hydration_warnings") or []
+    if url_hydration_warnings:
+        warning_items = "\n".join(f"- {msg}" for msg in url_hydration_warnings)
+        st.warning(
+            f"**Some shared URL parameters were skipped and defaulted safely:**\n{warning_items}"
+        )
+
     if not acs_live:
         err_detail = (acs_result.get("error") or "API unavailable").rstrip(".")
         st.warning(
@@ -3049,7 +3273,7 @@ def main() -> None:
             zip(
                 gdf_mapped["GEOID"].astype(str),
                 gdf_mapped["tract_tooltip_label"].astype(str),
-                strict=False,
+                strict=True,
             )
         )
         if not gdf_mapped.empty
@@ -3105,21 +3329,26 @@ def main() -> None:
     st.sidebar.markdown("---")
     analysis_mode = st.sidebar.radio(
         "Select Map Objective",
-        [
-            "Full Spectrum View (All Tracts)",
-            "Severely Disadvantaged Focus",
-            "Turnaround Target Focus",
-            "High-Growth Scaling Focus",
-            "Counterfactual Simulation",
-        ],
+        list(ANALYSIS_MODE_OPTIONS),
+        key="econ_analysis_mode",
     )
 
     base_metric = st.sidebar.radio(
         "Base Heatmap Metric",
-        ["Total Job Growth (All Wages)", "High-Wage Job Growth (Exceeding $40k/yr)"],
+        list(BASE_METRIC_OPTIONS),
+        key="econ_base_metric",
     )
     metric_col = "job_growth" if "Total" in base_metric else "high_wage_growth"
     is_counterfactual_mode = "Counterfactual Simulation" in analysis_mode
+
+    url_state = encode_scenario_url_state(
+        selected_region=selected_region,
+        selected_geoid=primary_geoid,
+        analysis_mode=analysis_mode,
+        base_metric=base_metric,
+        tract_modifications=st.session_state.tract_modifications,
+    )
+    _sync_scenario_query_params(url_state["params"])
 
     if "Severely Disadvantaged" in analysis_mode:
         filtered_tracts = gdf_mapped[gdf_mapped["job_growth"] <= -30]
@@ -4381,7 +4610,43 @@ def main() -> None:
             horizontal=True,
         )
         export_scope = "all" if export_scope_label.startswith("All Simulated") else "active"
-        export_records, csv_payload, json_payload = get_memoized_scenario_exports(
+
+        # Shareable Scenario Link strip (auto-synced with st.query_params)
+        export_url_state = encode_scenario_url_state(
+            selected_region=selected_region,
+            selected_geoid=primary_geoid,
+            analysis_mode=analysis_mode,
+            base_metric=base_metric,
+            tract_modifications=st.session_state.tract_modifications,
+        )
+        _sync_scenario_query_params(export_url_state["params"])
+        _render_shareable_link_strip(
+            query_string=export_url_state["query_string"],
+            truncated_warning=export_url_state["warning"],
+        )
+
+        tract_display_name_map = (
+            dict(
+                zip(
+                    gdf_mapped["GEOID"].astype(str),
+                    gdf_mapped["tract_display_name"].astype(str),
+                    strict=False,
+                )
+            )
+            if not gdf_mapped.empty and "tract_display_name" in gdf_mapped.columns
+            else {primary_geoid: selected_display_name}
+        )
+        data_provenance = {
+            "lodes_years": f"{data_config.get('lodes_start_year', 2016)} & {data_config.get('lodes_end_year', 2021)}",
+            "acs_year": str(data_config.get("acs_year", 2022)),
+            "acs_status": (
+                "Live ACS 5-Year B25077_001E"
+                if acs_live
+                else "Job-Based Modeled Home Value Proxy fallback"
+            ),
+            "tiger_year": str(data_config.get("tiger_year", 2021)),
+        }
+        export_records, csv_payload, json_payload, html_payload = get_memoized_scenario_exports(
             session_state=st.session_state,
             gdf_mapped=gdf_mapped,
             tract_modifications=st.session_state.tract_modifications,
@@ -4391,6 +4656,9 @@ def main() -> None:
             precomputed_halos={primary_geoid: active_halo},
             precomputed_projections={primary_geoid: projection},
             tract_input_overrides=st.session_state.tract_input_overrides,
+            tract_display_names=tract_display_name_map,
+            data_provenance=data_provenance,
+            include_html=True,
         )
         file_suffix = (
             f"tract_{primary_geoid}"
@@ -4398,8 +4666,17 @@ def main() -> None:
             else f"multi_tract_{len(export_records)}"
         )
 
-        exp_col1, exp_col2 = st.columns(2)
+        exp_col1, exp_col2, exp_col3 = st.columns(3)
         with exp_col1:
+            st.download_button(
+                label="Download Executive Brief (HTML)",
+                data=html_payload,
+                file_name=f"pa_economic_brief_{file_suffix}.html",
+                mime="text/html",
+                type="primary",
+                width="stretch",
+            )
+        with exp_col2:
             st.download_button(
                 label="Download Scenario CSV",
                 data=csv_payload,
@@ -4407,7 +4684,7 @@ def main() -> None:
                 mime="text/csv",
                 width="stretch",
             )
-        with exp_col2:
+        with exp_col3:
             st.download_button(
                 label="Download Scenario JSON",
                 data=json_payload,
@@ -4415,6 +4692,9 @@ def main() -> None:
                 mime="application/json",
                 width="stretch",
             )
+
+        with st.expander("Preview Executive Brief (Print-Ready)", expanded=False):
+            components.html(html_payload, height=720, scrolling=True)
     else:
         alert_live_region.announce(f"No data found for selected tract {primary_geoid}.")
         kpi_live_region.clear()

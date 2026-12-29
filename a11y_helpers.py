@@ -98,7 +98,7 @@ def render_heading(
     emoji: Optional[str] = None,
     sidebar: bool = False,
 ) -> None:
-    """Render a semantic HTML heading (<h1..h6>) with independent visual styling."""
+    """Render a semantic HTML heading (<h1..h6>) with optional aria-hidden emoji and styling."""
     target = (st.sidebar if sidebar else st) if container is None else container
     target.markdown(
         build_heading_html(
@@ -407,7 +407,7 @@ def get_a11y_css(theme: str = "dark") -> str:
 
 
 def inject_a11y_styles(theme: str = "dark") -> None:
-    """Inject accessible heading, sr-only, summary, and table CSS into the Streamlit page."""
+    """Inject accessible heading, live-region, summary, and table CSS into the Streamlit page."""
     st.markdown(get_a11y_css(theme=theme), unsafe_allow_html=True)
 
 

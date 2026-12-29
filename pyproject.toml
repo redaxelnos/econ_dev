@@ -29,6 +29,7 @@ description = "Economic development geospatial Streamlit application"
 requires-python = ">=3.11"
 dependencies = [
     "branca",
+    "ev-grid-shared @ git+https://github.com/redaxelnos/ev-grid-simulator.git@ac0020da8639f879468050d865a99d45285ea65c#subdirectory=packages/ev-grid-shared",
     "folium",
     "geopandas",
     "numpy",
