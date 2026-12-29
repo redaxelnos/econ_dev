@@ -43,6 +43,7 @@ tr -d '\r' < packages.txt | grep -v '^\s*#' | grep -v '^\s*$' | xargs -r sudo ap
 ```bash
 python -m pip install --upgrade pip
 pip install -r requirements.txt
+pip install ruff==0.17.6
 ```
 
 ### 3. Syntax Compilation Check
@@ -65,6 +66,7 @@ import folium
 import requests
 import numpy
 import branca
+import shapely
 import streamlit_folium
 print('All econ_dev dependencies imported successfully')
 "
