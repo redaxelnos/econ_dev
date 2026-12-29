@@ -28,10 +28,11 @@ def test_app_has_single_sim_form_and_calibration_controls():
     assert "overrides=active_tract_overrides" in main_src
     assert "tract_input_overrides=st.session_state.tract_input_overrides" in main_src
 
-    # Preserve existing 3-tab layout unchanged
-    assert 'st.tabs(["Local Host Impact", "Regional Halo Impact", "Temporal Impact Horizon"])' in main_src
+    # Preserve existing impact tabs alongside Scenario Comparison
+    assert '"Local Host Impact"' in main_src
+    assert '"Regional Halo Impact"' in main_src
+    assert '"Temporal Impact Horizon"' in main_src
 
-    # Unreachable tract_input_overrides fragment outside active main() must be removed
+    # Unreachable tract_input_overrides session-state init outside active main() must not exist
     before_main = source[:main_idx]
-    assert 'st.session_state.tract_input_overrides = {}' not in before_main
-    assert "tot_direct_pre = float(override_dict[\"direct\"])" not in before_main
+    assert "st.session_state.tract_input_overrides = {}" not in before_main

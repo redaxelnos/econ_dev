@@ -56,7 +56,12 @@ def _make_sample_gdf() -> gpd.GeoDataFrame:
     return gpd.GeoDataFrame(
         {
             "GEOID": ["42003010300", "42003010400", "42101000100", "42101000200"],
-            "NAMELSAD": ["Census Tract 103", "Census Tract 104", "Census Tract 1", "Census Tract 2"],
+            "NAMELSAD": [
+                "Census Tract 103",
+                "Census Tract 104",
+                "Census Tract 1",
+                "Census Tract 2",
+            ],
             "C000_21": [2000, 400, 3500, 900],
             "job_growth": [50, -40, 120, 10],
             "high_wage_growth": [30, -15, 80, 5],
@@ -69,7 +74,7 @@ def _make_sample_gdf() -> gpd.GeoDataFrame:
 
 class TestPercentileClipping:
     def test_bounds_use_5th_and_95th_percentiles_not_extremes(self):
-        values = pd.Series([-10000] + list(range(-50, 51)) + [50000])
+        values = pd.Series([-10000, *list(range(-50, 51)), 50000])
         vmin, vmax = compute_percentile_bounds(values)
         expected_p5, expected_p95 = np.percentile(values, [5, 95])
         assert vmin == pytest.approx(expected_p5)
@@ -128,7 +133,9 @@ class TestExternalLoaders:
 
         fake_ox_empty = SimpleNamespace(
             _errors=SimpleNamespace(InsufficientResponseError=InsufficientResponseError),
-            features_from_place=MagicMock(side_effect=InsufficientResponseError("No matching features")),
+            features_from_place=MagicMock(
+                side_effect=InsufficientResponseError("No matching features")
+            ),
         )
         gdf_empty, status_empty = fetch_osm_regional("Allegheny County, PA", fake_ox_empty)
         assert gdf_empty.empty
@@ -150,7 +157,9 @@ class TestExternalLoaders:
             _errors=SimpleNamespace(),
             features_from_polygon=MagicMock(side_effect=TimeoutError("Overpass timeout")),
         )
-        poly_wkt = "POLYGON ((-80.02 40.42, -79.97 40.42, -79.97 40.46, -80.02 40.46, -80.02 40.42))"
+        poly_wkt = (
+            "POLYGON ((-80.02 40.42, -79.97 40.42, -79.97 40.46, -80.02 40.46, -80.02 40.42))"
+        )
         gdf, status = fetch_osm_tract(poly_wkt, fake_ox_err)
         assert gdf.empty
         assert status["ok"] is False
@@ -164,7 +173,15 @@ class TestExternalLoaders:
             "properties": {"GEOID": "42003010300", "TRACT": "010300", "NAME": "103"},
             "geometry": {
                 "type": "Polygon",
-                "coordinates": [[[-80.02, 40.42], [-79.97, 40.42], [-79.97, 40.46], [-80.02, 40.46], [-80.02, 40.42]]],
+                "coordinates": [
+                    [
+                        [-80.02, 40.42],
+                        [-79.97, 40.42],
+                        [-79.97, 40.46],
+                        [-80.02, 40.46],
+                        [-80.02, 40.42],
+                    ]
+                ],
             },
         }
         page1 = MagicMock(ok=True, status_code=200)
@@ -208,7 +225,9 @@ class TestCounterfactualSimulationAndIO:
         assert fallback is False
         assert set(filtered_both["GEOID"]) == {"42003010300", "42003010400"}
 
-        filtered_only, _ = filter_counterfactual_tracts(gdf, sim_ids, halo_ids, "Modified Tracts Only")
+        filtered_only, _ = filter_counterfactual_tracts(
+            gdf, sim_ids, halo_ids, "Modified Tracts Only"
+        )
         assert set(filtered_only["GEOID"]) == {"42003010300"}
 
         # Empty mods falls back to full map so analyst can still pick a tract
@@ -223,7 +242,7 @@ class TestCounterfactualSimulationAndIO:
         row = gdf[gdf["GEOID"] == "42003010400"].iloc[0]  # baseline_jobs = 400
         anchors = [
             "Large / Enterprise Mega-Scale Hospital / Medical Center",  # commercial, dream (<1500), 5 yrs
-            "Medium / Regional Bus Rapid Transit (BRT) Corridor",       # transit, stretch (<500), 3 yrs
+            "Medium / Regional Bus Rapid Transit (BRT) Corridor",  # transit, stretch (<500), 3 yrs
         ]
         halo = compute_spillover_halo(gdf, "42003010400", anchors)
         proj = compute_tract_io_projection("42003010400", row, anchors, halo)
@@ -276,7 +295,9 @@ class TestCounterfactualSimulationAndIO:
         assert timeline_df.loc["Year 00", "Construction Jobs (Temporary)"] == proj["tot_const"]
         assert timeline_df.iloc[-1]["Direct Permanent Jobs"] == proj["tot_direct"]
 
-        records_all = build_scenario_export_records(gdf, mods, "42101000100", "Philadelphia", scope="all")
+        records_all = build_scenario_export_records(
+            gdf, mods, "42101000100", "Philadelphia", scope="all"
+        )
         assert len(records_all) == 2
 
         csv_text = export_scenario_csv(records_all)
@@ -531,6 +552,7 @@ class TestSpilloverSpatialIndexing:
             assert len(actual["spillover_geoids"]) > 0
 
         assert indexed_elapsed < brute_elapsed
+
     def test_build_scenario_export_records_skips_halo_for_precomputed_tracts_with_identical_exports(
         self,
     ):
@@ -541,7 +563,9 @@ class TestSpilloverSpatialIndexing:
         }
         row_phl = gdf[gdf["GEOID"] == "42101000100"].iloc[0]
         halo_phl = compute_spillover_halo(gdf, "42101000100", mods["42101000100"])
-        proj_phl = compute_tract_io_projection("42101000100", row_phl, mods["42101000100"], halo_phl)
+        proj_phl = compute_tract_io_projection(
+            "42101000100", row_phl, mods["42101000100"], halo_phl
+        )
 
         expected_active_records = build_scenario_export_records(
             gdf, mods, "42101000100", "Philadelphia", scope="active"
@@ -632,7 +656,9 @@ class TestSpilloverSpatialIndexing:
         mods = {"42101000100": ["Medium / Regional-Scale Tech / R&D Campus"]}
         row_phl = gdf[gdf["GEOID"] == "42101000100"].iloc[0]
         halo_phl = compute_spillover_halo(gdf, "42101000100", mods["42101000100"])
-        proj_phl = compute_tract_io_projection("42101000100", row_phl, mods["42101000100"], halo_phl)
+        proj_phl = compute_tract_io_projection(
+            "42101000100", row_phl, mods["42101000100"], halo_phl
+        )
         session_state = {}
 
         with patch(
@@ -997,4 +1023,3 @@ class TestInlineOverridesAndSensitivityBands:
         )
         assert records2[0]["capex_millions"] == pytest.approx(60.0)
         assert records2[0]["direct_jobs"] == 200
-

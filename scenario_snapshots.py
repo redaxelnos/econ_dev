@@ -483,9 +483,7 @@ def export_scenarios_json(
                 mods,
                 tract_input_overrides=overrides,
             )
-        portfolio_summary = {
-            k: v for k, v in portfolio.items() if k != "tract_breakdowns"
-        }
+        portfolio_summary = {k: v for k, v in portfolio.items() if k != "tract_breakdowns"}
         exported_entry: Dict[str, Any] = {
             "name": name,
             "created_at": snap.get("created_at", _utc_now_iso()),
