@@ -2471,6 +2471,28 @@ def resolve_tract_fly_to(
     return [float(centroid.y), float(centroid.x)], int(zoom)
 
 
+TRACT_TABLE_SEARCH_MAX_CHARS = 120
+
+
+def filter_companion_tract_table(table_tracts: pd.DataFrame, tract_search: str) -> pd.DataFrame:
+    """Filter the companion tract table by case-insensitive literal substring match."""
+    if table_tracts.empty or not tract_search or not tract_search.strip():
+        return table_tracts
+    q = tract_search.strip().lower()
+    mask = (
+        table_tracts["tract_display_name"]
+        .astype(str)
+        .str.lower()
+        .str.contains(q, na=False, regex=False)
+        | table_tracts["GEOID"].astype(str).str.lower().str.contains(q, na=False, regex=False)
+        | table_tracts["Investment_Rating"]
+        .astype(str)
+        .str.lower()
+        .str.contains(q, na=False, regex=False)
+    )
+    return table_tracts[mask]
+
+
 def compute_baseline_io_totals(
     selected_anchors: List[str], io_matrix: Dict[str, Dict[str, Any]]
 ) -> Dict[str, Any]:
@@ -5095,6 +5117,7 @@ def main() -> None:
         tract_search = st.text_input(
             "Filter Companion Tract Table by County, Tract Name, GEOID, or Rating",
             value="",
+            max_chars=TRACT_TABLE_SEARCH_MAX_CHARS,
             key="econ_tract_table_search",
             help="Type a county name, tract name, Census GEOID, or rating keyword to narrow the data table.",
         )
@@ -5110,16 +5133,7 @@ def main() -> None:
         table_tracts = (
             filtered_tracts[table_cols].copy() if not filtered_tracts.empty else pd.DataFrame()
         )
-        if not table_tracts.empty and tract_search.strip():
-            q = tract_search.strip().lower()
-            table_tracts = table_tracts[
-                table_tracts["tract_display_name"].astype(str).str.lower().str.contains(q, na=False)
-                | table_tracts["GEOID"].astype(str).str.lower().str.contains(q, na=False)
-                | table_tracts["Investment_Rating"]
-                .astype(str)
-                .str.lower()
-                .str.contains(q, na=False)
-            ]
+        table_tracts = filter_companion_tract_table(table_tracts, tract_search)
         if not table_tracts.empty:
             table_tracts = table_tracts.sort_values(by=metric_col, ascending=False)
 

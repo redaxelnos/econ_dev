@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 
 import geopandas as gpd
+import pandas as pd
 import pytest
 from shapely.geometry import Polygon
 
@@ -235,3 +236,66 @@ class TestComputeIOImpact:
             "capex": 15.0,
             "direct": 50,
         }
+
+
+class TestFilterCompanionTractTable:
+    @staticmethod
+    def _make_sample_table() -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "tract_display_name": [
+                    "Allegheny County — Census Tract 103",
+                    "Philadelphia County — Census Tract [1] (Center)",
+                    "Dauphin County — Tract .* Special (a+)+$",
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!",
+                ],
+                "GEOID": [
+                    "42003010300",
+                    "42101000100",
+                    "42043020100",
+                    "42043020200",
+                ],
+                "Investment_Rating": [
+                    "High Opportunity",
+                    "High-Risk (Watch)",
+                    "Distressed",
+                    "Stable",
+                ],
+            }
+        )
+
+    def test_empty_and_whitespace_queries_bypass_filtering(self):
+        df = self._make_sample_table()
+        assert len(app.filter_companion_tract_table(df, "")) == len(df)
+        assert len(app.filter_companion_tract_table(df, "   \t\n  ")) == len(df)
+        assert app.filter_companion_tract_table(pd.DataFrame(), "allegheny").empty
+
+    def test_case_insensitive_literal_matching_across_three_columns(self):
+        df = self._make_sample_table()
+
+        by_name = app.filter_companion_tract_table(df, "  ALLEGHENY  ")
+        assert list(by_name["GEOID"]) == ["42003010300"]
+
+        by_geoid = app.filter_companion_tract_table(df, "42101000")
+        assert list(by_geoid["GEOID"]) == ["42101000100"]
+
+        by_rating = app.filter_companion_tract_table(df, "distressed")
+        assert list(by_rating["GEOID"]) == ["42043020100"]
+
+    @pytest.mark.parametrize(
+        ("query", "expected_geoids"),
+        [
+            ("[", ["42101000100"]),
+            ("(", ["42101000100", "42043020100"]),
+            (".*", ["42043020100"]),
+            ("(a+)+$", ["42043020100"]),
+        ],
+    )
+    def test_regex_metacharacters_match_literally_without_re_error(self, query, expected_geoids):
+        df = self._make_sample_table()
+        filtered = app.filter_companion_tract_table(df, query)
+        assert list(filtered["GEOID"]) == expected_geoids
+
+    def test_tract_table_search_max_chars_is_bounded(self):
+        assert isinstance(app.TRACT_TABLE_SEARCH_MAX_CHARS, int)
+        assert 1 <= app.TRACT_TABLE_SEARCH_MAX_CHARS <= 200
