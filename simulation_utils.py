@@ -598,11 +598,10 @@ def compute_tract_io_projection(
     )
     raw_home_val = (
         row_data["median_home_value"]
-        if "median_home_value" in row_data
+        if "median_home_value" in row_data and pd.notna(row_data["median_home_value"])
         else row_data.get("baseline_home_value", 0.0)
     )
     base_val = float(raw_home_val) if pd.notna(raw_home_val) and float(raw_home_val) > 0 else 0.0
-    base_val = float(row_data["baseline_home_value"])
     job_growth = int(row_data["job_growth"])
     high_wage_growth = int(row_data["high_wage_growth"])
 
@@ -860,21 +859,8 @@ def build_scenario_export_records(
     else:
         target_geoids = [str(selected_geoid)]
 
-    spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
-    geoid_to_pos: Dict[str, int] = spatial_lookup["geoid_to_pos"]
-
-    records: List[Dict[str, Any]] = []
-    for geoid in target_geoids:
-        row_pos = geoid_to_pos.get(geoid)
-        if row_pos is None:
-            continue
-        row_data = gdf_mapped.iloc[row_pos]
-        anchors = tract_modifications.get(geoid, [])
-        halo_info = compute_spillover_halo(
-            gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
-        )
-        proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
-    geoid_col = None
+    spatial_lookup = None
+    geoid_to_pos: Dict[str, int] = {}
     records: List[Dict[str, Any]] = []
     for geoid in target_geoids:
         proj = (
@@ -883,12 +869,13 @@ def build_scenario_export_records(
             else None
         )
         if proj is None:
-            if geoid_col is None:
-                geoid_col = gdf_mapped["GEOID"].astype(str)
-            row_df = gdf_mapped[geoid_col == geoid]
-            if row_df.empty:
+            if spatial_lookup is None:
+                spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
+                geoid_to_pos = spatial_lookup["geoid_to_pos"]
+            row_pos = geoid_to_pos.get(geoid)
+            if row_pos is None:
                 continue
-            row_data = row_df.iloc[0]
+            row_data = gdf_mapped.iloc[row_pos]
             anchors = tract_modifications.get(geoid, [])
             halo_info = (
                 precomputed_halos.get(geoid)
@@ -896,7 +883,9 @@ def build_scenario_export_records(
                 else None
             )
             if halo_info is None:
-                halo_info = compute_spillover_halo(gdf_mapped, geoid, anchors)
+                halo_info = compute_spillover_halo(
+                    gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
+                )
             proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
         records.append(
             {

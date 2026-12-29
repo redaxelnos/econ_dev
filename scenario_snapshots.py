@@ -178,8 +178,6 @@ def compute_scenario_portfolio(
             gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
         )
         proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
-        row_data = row_df.iloc[0]
-        proj = compute_tract_io_projection(geoid, row_data, anchors)
 
         tract_total_stabilized = round(
             float(proj["primary_jobs_created"]) + float(proj["halo_total_jobs"]), 2
