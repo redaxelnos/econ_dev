@@ -1,27 +1,8 @@
-import json
-import os
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
-
-import branca.colormap as cm
-import folium
-import logging
-from pathlib import Path
-
-import streamlit as st
-import pandas as pd
-import geopandas as gpd
-import osmnx as ox
-import folium
-import requests
-import atexit
-import http.cookiejar
 import hashlib
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import branca.colormap as cm
 import folium
@@ -42,11 +23,6 @@ from a11y_controls import (
     render_synced_selectbox,
 )
 from a11y_helpers import (
-    decorative_icon,
-    mount_live_region,
-    render_accessible_table,
-    render_heading,
-    render_viz_summary,
     inject_a11y_styles,
     mount_live_region,
     render_accessible_table,
@@ -71,38 +47,21 @@ from simulation_utils import (
     build_halo_breakdown_df,
     build_io_breakdown_df,
     build_phase_timeline_df,
-    build_scenario_export_records,
     clamp_value,
     compute_multi_tract_spillover,
     compute_percentile_bounds,
     compute_spillover_halo,
     compute_tract_io_projection,
-    export_scenario_csv,
-    export_scenario_json,
     filter_counterfactual_tracts,
     get_memoized_scenario_exports,
     resolve_region_geoid,
 )
-from simulation_utils import IO_MATRIX
 
 logger = logging.getLogger(__name__)
-
-DATA_DIR = Path(__file__).resolve().parent / "data"
-MANIFEST_PATH = DATA_DIR / "data_manifest.json"
-ACS_UNAVAILABLE_LABEL = "Unavailable (ACS Suppressed)"
 
 # Prevent OpenStreetMap from hanging the cloud server
 ox.settings.timeout = 20
 
-# Prebuilt snapshot manifest paths & ACS suppression label
-DATA_DIR = Path(__file__).resolve().parent / "data"
-MANIFEST_PATH = DATA_DIR / "data_manifest.json"
-ACS_UNAVAILABLE_LABEL = "Unavailable (ACS Suppressed)"
-
-# Cache TTL (24 hours) for all live dataset loaders
-CACHE_TTL_SECONDS = 86400
-
-# Fixed Input-Output (I-O) simulation model factors (disclosed in Data Sources & I-O Methodology Disclosures)
 # Cache TTL (24 hours) for all live dataset loaders
 CACHE_TTL_SECONDS = 86400
 
@@ -252,63 +211,8 @@ REGIONS = {
 }
 
 
-# ---------------------------------------------------------
-# Typed External Data Exceptions (Prevent Caching Failures)
-# ---------------------------------------------------------
-class ExternalDataError(RuntimeError):
-    """Base exception raised by cached data loaders so failures are never cached."""
-
-    def __init__(self, source: str, message: str, status: str = "unavailable") -> None:
-        super().__init__(message)
-        self.source = source
-        self.user_message = message
-        self.status = status
-
-
-class CensusDataError(ExternalDataError):
-    """Raised when core Pennsylvania Census LODES or TIGER data fails to load."""
-
-
-class PermitDataError(ExternalDataError):
-    """Raised when WPRDC commercial permit data fails to load."""
-
-
-class OSMDataError(ExternalDataError):
-    """Raised when OpenStreetMap Overpass/OSMnx queries fail."""
-
-
-class FederalBoundaryError(ExternalDataError):
-    """Raised when ArcGIS QCT or OZ boundary queries fail or paginate partially."""
-
-
 def _utc_now_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-
-def _is_osm_empty_response(exc: Exception, ox_module: Any) -> bool:
-    """Return True if an OSMnx exception represents a valid empty query response."""
-    ox_errors = getattr(ox_module, "_errors", None)
-    insufficient_cls = getattr(ox_errors, "InsufficientResponseError", None)
-    if insufficient_cls is not None and isinstance(exc, insufficient_cls):
-        return True
-    return exc.__class__.__name__ == "InsufficientResponseError"
-
-
-def format_home_value(value: Any) -> str:
-    """Format ACS B25077_001E median home value or return an explicit unavailable label."""
-    if value is None or pd.isna(value) or float(value) <= 0:
-        return ACS_UNAVAILABLE_LABEL
-    return f"${int(round(float(value))):,}"
-
-
-def load_manifest() -> dict:
-    """Load snapshot metadata from data/data_manifest.json."""
-    if not MANIFEST_PATH.exists():
-        raise FileNotFoundError(
-            f"Snapshot manifest not found at {MANIFEST_PATH}. "
-            "Run `python scripts/refresh_data.py` to generate Parquet snapshots."
-        )
-    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
 
 def get_config_value(key: str, default: str = "") -> str:
@@ -333,6 +237,616 @@ def _parse_positive_int(raw_val: str, default: int) -> int:
         parsed = int(raw_val)
         return parsed if parsed > 0 else default
     except (TypeError, ValueError):
+        return default
+
+
+def build_data_config() -> dict:
+    """Centralized dataset vintages and endpoint URLs with env var / st.secrets overrides."""
+    lodes_base_url = get_config_value(
+        "LODES_BASE_URL", "https://lehd.ces.census.gov/data/lodes/LODES8/pa"
+    ).rstrip("/")
+    lodes_start_year = get_config_value("LODES_START_YEAR", "2018")
+    lodes_end_year = get_config_value("LODES_END_YEAR", "2023")
+    tiger_year = get_config_value("TIGER_YEAR", "2024")
+    acs_year = get_config_value("ACS_YEAR", "2023")
+    qct_vintage = get_config_value("QCT_VINTAGE", "2025")
+
+    return {
+        "lodes_base_url": lodes_base_url,
+        "lodes_start_year": lodes_start_year,
+        "lodes_end_year": lodes_end_year,
+        "lodes_xwalk_url": get_config_value("LODES_XWALK_URL", f"{lodes_base_url}/pa_xwalk.csv.gz"),
+        "lodes_start_wac_url": get_config_value(
+            "LODES_START_WAC_URL",
+            f"{lodes_base_url}/wac/pa_wac_S000_JT00_{lodes_start_year}.csv.gz",
+        ),
+        "lodes_end_wac_url": get_config_value(
+            "LODES_END_WAC_URL",
+            f"{lodes_base_url}/wac/pa_wac_S000_JT00_{lodes_end_year}.csv.gz",
+        ),
+        "tiger_year": tiger_year,
+        "tiger_tract_url": get_config_value(
+            "TIGER_TRACT_URL",
+            f"https://www2.census.gov/geo/tiger/TIGER{tiger_year}/TRACT/tl_{tiger_year}_42_tract.zip",
+        ),
+        "acs_year": acs_year,
+        "acs_api_url": get_config_value(
+            "ACS_API_URL",
+            f"https://api.census.gov/data/{acs_year}/acs/acs5",
+        ),
+        "acs_timeout_seconds": _parse_positive_int(
+            get_config_value("ACS_TIMEOUT_SECONDS", "15"), 15
+        ),
+        "census_api_key": get_config_value("CENSUS_API_KEY", ""),
+        "qct_vintage": qct_vintage,
+        "qct_service_url": get_config_value(
+            "QCT_SERVICE_URL",
+            f"https://services6.arcgis.com/zDzo4EZXf1AjkPjO/ArcGIS/rest/services/Qualified_Census_Tracts_{qct_vintage}/FeatureServer/0/query",
+        ),
+        "oz_service_url": get_config_value(
+            "OZ_SERVICE_URL",
+            "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/Opportunity_Zones/FeatureServer/0/query",
+        ),
+        "wprdc_url": get_config_value(
+            "WPRDC_URL", "https://data.wprdc.org/api/3/action/datastore_search"
+        ),
+        "wprdc_resource_id": get_config_value(
+            "WPRDC_RESOURCE_ID", "20162fb2-7a09-43c1-b0b3-34e87754d9a8"
+        ),
+        "cache_ttl_seconds": CACHE_TTL_SECONDS,
+    }
+
+
+def extract_county_fp(geoid: str, county_fp_attr: Optional[str] = None) -> str:
+    """Return a 3-digit county FIPS code from TIGER COUNTYFP or an 11-digit GEOID."""
+    if county_fp_attr is not None and pd.notna(county_fp_attr) and str(county_fp_attr).strip():
+        return str(county_fp_attr).strip().zfill(3)
+    geoid_str = str(geoid or "").strip()
+    if len(geoid_str) >= 5:
+        return geoid_str[2:5]
+    return ""
+
+
+def format_tract_display_name(
+    geoid: str,
+    namelsad: Optional[str] = None,
+    name: Optional[str] = None,
+    county_fp: Optional[str] = None,
+) -> Tuple[str, str]:
+    """Return (county_name, human_readable_tract_and_county) derived from TIGER attributes."""
+    geoid_str = str(geoid or "").strip()
+    cfp = extract_county_fp(geoid_str, county_fp)
+    county_name = PA_COUNTY_NAMES.get(cfp, f"County {cfp}" if cfp else "Pennsylvania")
+
+    if namelsad is not None and pd.notna(namelsad) and str(namelsad).strip():
+        tract_label = str(namelsad).strip()
+    elif name is not None and pd.notna(name) and str(name).strip():
+        tract_label = f"Census Tract {str(name).strip()}"
+    elif len(geoid_str) >= 11:
+        raw_tract = geoid_str[5:11]
+        major = raw_tract[:4].lstrip("0") or "0"
+        minor = raw_tract[4:]
+        tract_num = f"{major}.{minor}" if minor != "00" else major
+        tract_label = f"Census Tract {tract_num}"
+    else:
+        tract_label = f"Census Tract {geoid_str}"
+
+    return county_name, f"{tract_label}, {county_name}"
+
+
+def add_tract_display_columns(gdf_mapped: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Attach human-readable county_name, tract_display_name, and tract_tooltip_label columns."""
+    result = gdf_mapped.copy()
+    has_namelsad = "NAMELSAD" in result.columns
+    has_name = "NAME" in result.columns
+    has_countyfp = "COUNTYFP" in result.columns
+
+    county_names = []
+    display_names = []
+    tooltip_labels = []
+    for _, row in result.iterrows():
+        geoid_str = str(row["GEOID"])
+        namelsad = row["NAMELSAD"] if has_namelsad else None
+        name = row["NAME"] if has_name else None
+        cfp = row["COUNTYFP"] if has_countyfp else None
+        c_name, d_name = format_tract_display_name(
+            geoid_str, namelsad=namelsad, name=name, county_fp=cfp
+        )
+        county_names.append(c_name)
+        display_names.append(d_name)
+        tooltip_labels.append(f"{d_name} (GEOID: {geoid_str})")
+
+    result["county_name"] = county_names
+    result["tract_display_name"] = display_names
+    result["tract_tooltip_label"] = tooltip_labels
+    return result
+
+
+def resolve_geoid_for_region(gdf_mapped: gpd.GeoDataFrame, region_cfg: dict) -> Optional[str]:
+    """Resolve the tract GEOID inside a region's county containing region_coords (or fallback)."""
+    if gdf_mapped is None or gdf_mapped.empty or "GEOID" not in gdf_mapped.columns:
+        return region_cfg.get("default_geoid")
+
+    county_fp = region_cfg.get("county_fp")
+    candidates = gdf_mapped
+    if county_fp:
+        cfp = str(county_fp).zfill(3)
+        if "COUNTYFP" in gdf_mapped.columns:
+            county_mask = gdf_mapped["COUNTYFP"].astype(str).str.zfill(3) == cfp
+        else:
+            county_mask = gdf_mapped["GEOID"].astype(str).str.startswith(f"42{cfp}")
+        county_subset = gdf_mapped[county_mask]
+        if not county_subset.empty:
+            candidates = county_subset
+
+    resolved = resolve_region_geoid(candidates, region_cfg["coords"])
+    if resolved:
+        return str(resolved)
+
+    default_geoid = region_cfg.get("default_geoid")
+    if default_geoid and str(default_geoid) in set(gdf_mapped["GEOID"].astype(str)):
+        return str(default_geoid)
+
+    return str(candidates["GEOID"].iloc[0])
+
+
+def tract_matches_region(selected_geoid: str, region_cfg: dict) -> bool:
+    """Return True if selected_geoid belongs to the county covered by the loaded regional OSM query."""
+    county_fp = region_cfg.get("county_fp")
+    if not county_fp or not region_cfg.get("query"):
+        return False
+    return extract_county_fp(selected_geoid) == str(county_fp).zfill(3)
+
+
+def compute_modeled_home_value(high_wage_growth: pd.Series, baseline_jobs: pd.Series) -> pd.Series:
+    """Job-based modeled home value proxy used when Census ACS B25077_001E is unavailable."""
+    estimate = 180000 + (high_wage_growth * 1200) + (baseline_jobs * 45)
+    return estimate.clip(lower=95000, upper=650000)
+
+
+def merge_acs_home_values(
+    gdf_mapped: gpd.GeoDataFrame, acs_result: dict, acs_year: str
+) -> gpd.GeoDataFrame:
+    """Merge live ACS B25077_001E median home values into gdf_mapped with explicit proxy labeling."""
+    result = gdf_mapped.copy()
+    result["GEOID"] = result["GEOID"].astype(str)
+    modeled_values = compute_modeled_home_value(result["high_wage_growth"], result["baseline_jobs"])
+
+    acs_df = acs_result.get("data")
+    if (
+        isinstance(acs_df, pd.DataFrame)
+        and not acs_df.empty
+        and "GEOID" in acs_df.columns
+        and "acs_home_value" in acs_df.columns
+    ):
+        acs_clean = acs_df[["GEOID", "acs_home_value"]].copy()
+        acs_clean["GEOID"] = acs_clean["GEOID"].astype(str)
+        acs_clean = acs_clean.drop_duplicates(subset=["GEOID"])
+        result = result.merge(acs_clean, on="GEOID", how="left")
+    else:
+        result["acs_home_value"] = np.nan
+
+    valid_acs_mask = result["acs_home_value"].notna() & (result["acs_home_value"] > 0)
+    result["baseline_home_value"] = np.where(
+        valid_acs_mask, result["acs_home_value"], modeled_values
+    )
+    result["home_value_is_verified"] = valid_acs_mask
+    result["home_value_source"] = np.where(
+        valid_acs_mask,
+        f"ACS {acs_year} 5-Year (B25077_001E)",
+        "Job-Based Modeled Proxy (Modeled Home Value Estimate)",
+    )
+    result["home_value_display"] = [
+        f"${int(round(val)):,} (ACS {acs_year} B25077_001E)"
+        if verified
+        else f"${int(round(val)):,} (Job-Based Proxy — Modeled Home Value Estimate)"
+        for val, verified in zip(result["baseline_home_value"], result["home_value_is_verified"])
+    ]
+    return result
+
+
+def get_job_growth_label(start_year: str, end_year: str) -> str:
+    return f"Job Growth ({start_year}-{end_year})"
+
+
+def get_home_value_tooltip_alias(acs_live: bool, acs_year: str) -> str:
+    if acs_live:
+        return f"Median Home Value (ACS {acs_year} B25077_001E):"
+    return "Modeled Home Value Estimate:"
+
+
+def get_tab1_home_value_label(is_verified: bool, acs_year: str) -> str:
+    if is_verified:
+        return f"Host Median Home Value (ACS {acs_year})"
+    return "Modeled Home Value Estimate (Job-Based Proxy)"
+
+
+# 1. Federal Data (Pre-indexed Crosswalk & Chunked Aggregation)
+@st.cache_data(ttl=CACHE_TTL_SECONDS)
+def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger_tract_url: str):
+    xwalk = pd.read_csv(xwalk_url, usecols=["tabblk2020", "trct"], dtype=str)
+    xwalk_map = build_xwalk_map(xwalk)
+    del xwalk
+
+    tract_end = aggregate_wac_chunks(
+        pd.read_csv(
+            end_wac_url,
+            usecols=["w_geocode", "C000", "CE03"],
+            dtype={"w_geocode": str},
+            chunksize=50000,
+        ),
+        xwalk_map,
+    )
+    tract_start = aggregate_wac_chunks(
+        pd.read_csv(
+            start_wac_url,
+            usecols=["w_geocode", "C000", "CE03"],
+            dtype={"w_geocode": str},
+            chunksize=50000,
+        ),
+        xwalk_map,
+    )
+    del xwalk_map
+
+    df_jobs = pd.merge(
+        tract_end, tract_start, on="trct", suffixes=("_end", "_start"), how="outer"
+    ).fillna(0)
+    df_jobs["baseline_jobs"] = df_jobs["C000_end"]
+    df_jobs["C000_21"] = df_jobs["C000_end"]
+    df_jobs["job_growth"] = df_jobs["C000_end"] - df_jobs["C000_start"]
+    df_jobs["high_wage_growth"] = df_jobs["CE03_end"] - df_jobs["CE03_start"]
+
+    gdf_tracts = gpd.read_file(tiger_tract_url)
+    gdf_tracts["geometry"] = gdf_tracts["geometry"].simplify(
+        tolerance=0.001, preserve_topology=True
+    )
+
+    gdf_mapped = gdf_tracts.merge(df_jobs, left_on="GEOID", right_on="trct", how="left")
+    for col in ["job_growth", "high_wage_growth", "baseline_jobs", "C000_21"]:
+        gdf_mapped[col] = gdf_mapped[col].fillna(0)
+
+    gdf_mapped = add_tract_display_columns(gdf_mapped)
+    return gdf_mapped, _utc_now_str()
+
+
+# 1b. Live Census ACS 5-Year Median Home Value Loader (B25077_001E)
+@st.cache_data(ttl=CACHE_TTL_SECONDS)
+def load_acs_home_values(
+    acs_api_url: str,
+    acs_year: str,
+    timeout_seconds: int = 15,
+    has_api_key: bool = False,
+    _api_key: str = "",
+) -> dict:
+    """Query Census ACS 5-Year API for B25077_001E across all PA tracts (state:42)."""
+    loaded_at = _utc_now_str()
+    params = {
+        "get": "NAME,B25077_001E",
+        "for": "tract:*",
+        "in": "state:42",
+    }
+    if has_api_key and _api_key:
+        params["key"] = _api_key
+
+    empty_df = pd.DataFrame(columns=["GEOID", "acs_home_value"])
+
+    try:
+        response = requests.get(
+            acs_api_url,
+            params=params,
+            headers={"User-Agent": "PA-Economic-Gap-App/1.0"},
+            timeout=timeout_seconds,
+        )
+        response.raise_for_status()
+    except requests.Timeout:
+        return {
+            "data": empty_df,
+            "status": "fallback",
+            "error": f"Request timed out after {timeout_seconds}s.",
+            "loaded_at": loaded_at,
+            "acs_year": acs_year,
+            "source_url": acs_api_url,
+        }
+    except requests.RequestException as exc:
+        return {
+            "data": empty_df,
+            "status": "fallback",
+            "error": f"HTTP/network error while querying Census ACS API ({exc.__class__.__name__}).",
+            "loaded_at": loaded_at,
+            "acs_year": acs_year,
+            "source_url": acs_api_url,
+        }
+
+    try:
+        payload = response.json()
+    except ValueError:
+        body_lower = (response.text or "").lower()
+        if "missing key" in body_lower or "invalid key" in body_lower:
+            msg = "Census ACS API requires an API key or keyless quota was exceeded (configure CENSUS_API_KEY)."
+        else:
+            msg = "Census ACS API returned a non-JSON response."
+        return {
+            "data": empty_df,
+            "status": "fallback",
+            "error": msg,
+            "loaded_at": loaded_at,
+            "acs_year": acs_year,
+            "source_url": acs_api_url,
+        }
+
+    if not isinstance(payload, list) or len(payload) < 2:
+        return {
+            "data": empty_df,
+            "status": "fallback",
+            "error": "Census ACS API returned an empty or malformed payload.",
+            "loaded_at": loaded_at,
+            "acs_year":tr(geoid or "").strip()
+    cfp = extract_county_fp(geoid_str, county_fp)
+    county_name = PA_COUNTY_NAMES.get(cfp, f"County {cfp}" if cfp else "Pennsylvania")
+
+    if namelsad is not None and pd.notna(namelsad) and str(namelsad).strip():
+        tract_label = str(namelsad).strip()
+    elif name is not None and pd.notna(name) and str(name).strip():
+        tract_label = f"Census Tract {str(name).strip()}"
+    elif len(geoid_str) >= 11:
+        raw_tract = geoid_str[5:11]
+        major = raw_tract[:4].lstrip("0") or "0"
+        minor = raw_tract[4:]
+        tract_num = f"{major}.{minor}" if minor != "00" else major
+        tract_label = f"Census Tract {tract_num}"
+    else:
+        tract_label = f"Census Tract {geoid_str}"
+
+    return county_name, f"{tract_label}, {county_name}"
+
+
+def add_tract_display_columns(gdf_mapped: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """Attach human-readable county_name, tract_display_name, and tract_tooltip_label columns."""
+    result = gdf_mapped.copy()
+    has_namelsad = "NAMELSAD" in result.columns
+    has_name = "NAME" in result.columns
+    has_countyfp = "COUNTYFP" in result.columns
+
+    county_names = []
+    display_names = []
+    tooltip_labels = []
+    for _, row in result.iterrows():
+        geoid_str = str(row["GEOID"])
+        namelsad = row["NAMELSAD"] if has_namelsad else None
+        name = row["NAME"] if has_name else None
+        cfp = row["COUNTYFP"] if has_countyfp else None
+        c_name, d_name = format_tract_display_name(
+            geoid_str, namelsad=namelsad, name=name, county_fp=cfp
+        )
+        county_names.append(c_name)
+        display_names.append(d_name)
+        tooltip_labels.append(f"{d_name} (GEOID: {geoid_str})")
+
+    result["county_name"] = county_names
+    result["tract_display_name"] = display_names
+    result["tract_tooltip_label"] = tooltip_labels
+    return result
+
+
+def resolve_geoid_for_region(gdf_mapped: gpd.GeoDataFrame, region_cfg: dict) -> Optional[str]:
+    """Resolve the tract GEOID inside a region's county containing region_coords (or fallback)."""
+    if gdf_mapped is None or gdf_mapped.empty or "GEOID" not in gdf_mapped.columns:
+        return region_cfg.get("default_geoid")
+
+    county_fp = region_cfg.get("county_fp")
+    candidates = gdf_mapped
+    if county_fp:
+        cfp = str(county_fp).zfill(3)
+        if "COUNTYFP" in gdf_mapped.columns:
+            county_mask = gdf_mapped["COUNTYFP"].astype(str).str.zfill(3) == cfp
+        else:
+            county_mask = gdf_mapped["GEOID"].astype(str).str.startswith(f"42{cfp}")
+        county_subset = gdf_mapped[county_mask]
+        if not county_subset.empty:
+            candidates = county_subset
+
+    resolved = resolve_region_geoid(candidates, region_cfg["coords"])
+    if resolved:
+        return str(resolved)
+
+    default_geoid = region_cfg.get("default_geoid")
+    if default_geoid and str(default_geoid) in set(gdf_mapped["GEOID"].astype(str)):
+        return str(default_geoid)
+
+    return str(candidates["GEOID"].iloc[0])
+
+
+def tract_matches_region(selected_geoid: str, region_cfg: dict) -> bool:
+    """Return True if selected_geoid belongs to the county covered by the loaded regional OSM query."""
+    county_fp = region_cfg.get("county_fp")
+    if not county_fp or not region_cfg.get("query"):
+        return False
+    return extract_county_fp(selected_geoid) == str(county_fp).zfill(3)
+
+
+def compute_modeled_home_value(high_wage_growth: pd.Series, baseline_jobs: pd.Series) -> pd.Series:
+    """Job-based modeled home value proxy used when Census ACS B25077_001E is unavailable."""
+    estimate = 180000 + (high_wage_growth * 1200) + (baseline_jobs * 45)
+    return estimate.clip(lower=95000, upper=650000)
+
+
+def merge_acs_home_values(
+    gdf_mapped: gpd.GeoDataFrame, acs_result: dict, acs_year: str
+) -> gpd.GeoDataFrame:
+    """Merge live ACS B25077_001E median home values into gdf_mapped with explicit proxy labeling."""
+    result = gdf_mapped.copy()
+    result["GEOID"] = result["GEOID"].astype(str)
+    modeled_values = compute_modeled_home_value(result["high_wage_growth"], result["baseline_jobs"])
+
+    acs_df = acs_result.get("data")
+    if (
+        isinstance(acs_df, pd.DataFrame)
+        and not acs_df.empty
+        and "GEOID" in acs_df.columns
+        and "acs_home_value" in acs_df.columns
+    ):
+        acs_clean = acs_df[["GEOID", "acs_home_value"]].copy()
+        acs_clean["GEOID"] = acs_clean["GEOID"].astype(str)
+        acs_clean = acs_clean.drop_duplicates(subset=["GEOID"])
+        result = result.merge(acs_clean, on="GEOID", how="left")
+    else:
+        result["acs_home_value"] = np.nan
+
+    valid_acs_mask = result["acs_home_value"].notna() & (result["acs_home_value"] > 0)
+    result["baseline_home_value"] = np.where(
+        valid_acs_mask, result["acs_home_value"], modeled_values
+    )
+    result["home_value_is_verified"] = valid_acs_mask
+    result["home_value_source"] = np.where(
+        valid_acs_mask,
+        f"ACS {acs_year} 5-Year (B25077_001E)",
+        "Job-Based Modeled Proxy (Modeled Home Value Estimate)",
+    )
+    result["home_value_display"] = [
+        f"${int(round(val)):,} (ACS {acs_year} B25077_001E)"
+        if verified
+        else f"${int(round(val)):,} (Job-Based Proxy — Modeled Home Value Estimate)"
+        for val, verified in zip(result["baseline_home_value"], result["home_value_is_verified"])
+    ]
+    return result
+
+
+def get_job_growth_label(start_year: str, end_year: str) -> str:
+    return f"Job Growth ({start_year}-{end_year})"
+
+
+def get_home_value_tooltip_alias(acs_live: bool, acs_year: str) -> str:
+    if acs_live:
+        return f"Median Home Value (ACS {acs_year} B25077_001E):"
+    return "Modeled Home Value Estimate:"
+
+
+def get_tab1_home_value_label(is_verified: bool, acs_year: str) -> str:
+    if is_verified:
+        return f"Host Median Home Value (ACS {acs_year})"
+    return "Modeled Home Value Estimate (Job-Based Proxy)"
+
+
+# 1. Federal Data (Pre-indexed Crosswalk & Chunked Aggregation)
+@st.cache_data(ttl=CACHE_TTL_SECONDS)
+def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger_tract_url: str):
+    xwalk = pd.read_csv(xwalk_url, usecols=["tabblk2020", "trct"], dtype=str)
+    xwalk_map = build_xwalk_map(xwalk)
+    del xwalk
+
+    tract_end = aggregate_wac_chunks(
+        pd.read_csv(
+            end_wac_url,
+            usecols=["w_geocode", "C000", "CE03"],
+            dtype={"w_geocode": str},
+            chunksize=50000,
+        ),
+        xwalk_map,
+    )
+    tract_start = aggregate_wac_chunks(
+        pd.read_csv(
+            start_wac_url,
+            usecols=["w_geocode", "C000", "CE03"],
+            dtype={"w_geocode": str},
+            chunksize=50000,
+        ),
+        xwalk_map,
+    )
+    del xwalk_map
+
+    df_jobs = pd.merge(
+        tract_end, tract_start, on="trct", suffixes=("_end", "_start"), how="outer"
+    ).fillna(0)
+    df_jobs["baseline_jobs"] = df_jobs["C000_end"]
+    df_jobs["C000_21"] = df_jobs["C000_end"]
+    df_jobs["job_growth"] = df_jobs["C000_end"] - df_jobs["C000_start"]
+    df_jobs["high_wage_growth"] = df_jobs["CE03_end"] - df_jobs["CE03_start"]
+
+    gdf_tracts = gpd.read_file(tiger_tract_url)
+    gdf_tracts["geometry"] = gdf_tracts["geometry"].simplify(
+        tolerance=0.001, preserve_topology=True
+    )
+
+    gdf_mapped = gdf_tracts.merge(df_jobs, left_on="GEOID", right_on="trct", how="left")
+    for col in ["job_growth", "high_wage_growth", "baseline_jobs", "C000_21"]:
+        gdf_mapped[col] = gdf_mapped[col].fillna(0)
+
+    gdf_mapped = add_tract_display_columns(gdf_mapped)
+    return gdf_mapped, _utc_now_str()
+
+
+# 1b. Live Census ACS 5-Year Median Home Value Loader (B25077_001E)
+@st.cache_data(ttl=CACHE_TTL_SECONDS)
+def load_acs_home_values(
+    acs_api_url: str,
+    acs_year: str,
+    timeout_seconds: int = 15,
+    has_api_key: bool = False,
+    _api_key: str = "",
+) -> dict:
+    """Query Census ACS 5-Year API for B25077_001E across all PA tracts (state:42)."""
+    loaded_at = _utc_now_str()
+    params = {
+        "get": "NAME,B25077_001E",
+        "for": "tract:*",
+        "in": "state:42",
+    }
+    if has_api_key and _api_key:
+        params["key"] = _api_key
+
+    empty_df = pd.DataFrame(columns=["GEOID", "acs_home_value"])
+
+    try:
+        response = requests.get(
+            acs_api_url,
+            params=params,
+            headers={"User-Agent": "PA-Economic-Gap-App/1.0"},
+            timeout=timeout_seconds,
+        )
+        response.raise_for_status()
+    except requests.Timeout:
+        return {
+            "data": empty_df,
+            "status": "fallback",
+            "error": f"Request timed out after {timeout_seconds}s.",
+            "loaded_at": loaded_at,
+            "acs_year": acs_year,
+            "source_url": acs_api_url,
+        }
+    except requests.RequestException as exc:
+        return {
+            "data": empty_df,
+            "status": "fallback",
+            "error": f"HTTP/network error while querying Census ACS API ({exc.__class__.__name__}).",
+            "loaded_at": loaded_at,
+            "acs_year": acs_year,
+            "source_url": acs_api_url,
+        }
+
+    try:
+        payload = response.json()
+    except ValueError:
+        body_lower = (response.text or "").lower()
+        if "missing key" in body_lower or "invalid key" in body_lower:
+            msg = "Census ACS API requires an API key or keyless quota was exceeded (configure CENSUS_API_KEY)."
+        else:
+            msg = "Census ACS API returned a non-JSON response."
+        return {
+            "data": empty_df,
+            "status": "fallback",
+            "error": msg,
+            "loaded_at": loaded_at,
+            "acs_year": acs_year,
+            "source_url": acs_api_url,
+        }
+
+    if not isinstance(payload, list) or len(payload) < 2:
+        return {
+            "data": empty_df,
+            "status": "fallback",
+            "error": "Census ACS API returned an empty or malformed payload.",
+            "loaded_at": loaded_at,
+            "acs_year":r, ValueError):
         return default
 osm_tags = {
     "amenity": ["bank", "hospital", "childcare", "university", "college", "clinic", "dentist", "pharmacy"],
