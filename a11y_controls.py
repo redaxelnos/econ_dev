@@ -10,7 +10,7 @@ SC 2.5.1 (Pointer Gestures) alternatives for PyDeck and Folium map workflows:
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import streamlit as st
@@ -292,7 +292,9 @@ def render_synced_selectbox(
     selector_key: str,
     placeholder: str = "Choose an option...",
     help_text: str | None = None,
-    center_lookup: dict[Any, tuple[float, float]] | None = None,
+    center_lookup: (
+        Mapping[Any, tuple[float, float]] | Callable[[Any], tuple[float, float] | None] | None
+    ) = None,
     map_key_prefix: str | None = None,
     focus_min_zoom: float | None = None,
     external_state_key: str | None = None,
@@ -317,14 +319,18 @@ def render_synced_selectbox(
         st.session_state[source_key] = "selector"
         if external_state_key and new_val is not None:
             st.session_state[external_state_key] = new_val
-        if new_val is not None and center_lookup and map_key_prefix and new_val in center_lookup:
-            target_lat, target_lon = center_lookup[new_val]
-            focus_map_on(
-                key_prefix=map_key_prefix,
-                lat=target_lat,
-                lon=target_lon,
-                min_zoom=focus_min_zoom,
+        if new_val is not None and center_lookup is not None and map_key_prefix:
+            target_center = (
+                center_lookup(new_val) if callable(center_lookup) else center_lookup.get(new_val)
             )
+            if target_center is not None:
+                target_lat, target_lon = target_center
+                focus_map_on(
+                    key_prefix=map_key_prefix,
+                    lat=target_lat,
+                    lon=target_lon,
+                    min_zoom=focus_min_zoom,
+                )
 
     selected = st.selectbox(
         label,

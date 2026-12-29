@@ -109,6 +109,8 @@ def test_build_data_config_defaults_and_env_overrides(monkeypatch):
 def test_load_acs_home_values_success_and_sentinel_filtering():
     app.load_acs_home_values.clear()
     mock_resp = MagicMock()
+    mock_resp.__enter__.return_value = mock_resp
+    mock_resp.__exit__.return_value = False
     mock_resp.raise_for_status.return_value = None
     mock_resp.json.return_value = [
         ["NAME", "B25077_001E", "state", "county", "tract"],
@@ -116,8 +118,10 @@ def test_load_acs_home_values_success_and_sentinel_filtering():
         ["Census Tract 9800, Allegheny County, PA", "-666666666", "42", "003", "980000"],
         ["Census Tract 104, Allegheny County, PA", None, "42", "003", "010400"],
     ]
+    mock_session = MagicMock()
+    mock_session.get.return_value = mock_resp
 
-    with patch("app.requests.get", return_value=mock_resp) as mock_get:
+    with patch.object(app, "get_http_session", return_value=mock_session):
         res = app.load_acs_home_values(
             "https://api.census.gov/data/2023/acs/acs5",
             "2023",
@@ -137,16 +141,19 @@ def test_load_acs_home_values_success_and_sentinel_filtering():
     assert pd.isna(row_sentinel["acs_home_value"])
     assert pd.isna(row_null["acs_home_value"])
 
-    _, kwargs = mock_get.call_args
+    _, kwargs = mock_session.get.call_args
     assert kwargs["timeout"] == 12
     assert kwargs["params"]["key"] == "my-key"
     assert kwargs["params"]["in"] == "state:42"
     assert kwargs["params"]["get"] == "NAME,B25077_001E"
+    mock_resp.__exit__.assert_called_once()
 
 
 def test_load_acs_home_values_handles_timeout_http_error_and_html_missing_key():
     app.load_acs_home_values.clear()
-    with patch("app.requests.get", side_effect=requests.Timeout("timed out")):
+    mock_session = MagicMock()
+    mock_session.get.side_effect = requests.Timeout("timed out")
+    with patch.object(app, "get_http_session", return_value=mock_session):
         res_timeout = app.load_acs_home_values(
             "https://api.census.gov/data/2023/acs/acs5", "2023", timeout_seconds=5
         )
@@ -156,23 +163,33 @@ def test_load_acs_home_values_handles_timeout_http_error_and_html_missing_key():
 
     app.load_acs_home_values.clear()
     mock_html = MagicMock()
+    mock_html.__enter__.return_value = mock_html
+    mock_html.__exit__.return_value = False
     mock_html.raise_for_status.return_value = None
     mock_html.json.side_effect = ValueError("not json")
     mock_html.text = "<html><head><title>Missing Key</title></head></html>"
-    with patch("app.requests.get", return_value=mock_html):
+    mock_session_html = MagicMock()
+    mock_session_html.get.return_value = mock_html
+    with patch.object(app, "get_http_session", return_value=mock_session_html):
         res_html = app.load_acs_home_values("https://api.census.gov/data/2023/acs/acs5", "2023")
     assert res_html["status"] == "fallback"
     assert "CENSUS_API_KEY" in res_html["error"]
     assert res_html["data"].empty
+    mock_html.__exit__.assert_called_once()
 
     app.load_acs_home_values.clear()
     mock_http_err = MagicMock()
+    mock_http_err.__enter__.return_value = mock_http_err
+    mock_http_err.__exit__.return_value = False
     mock_http_err.raise_for_status.side_effect = requests.HTTPError("503 Service Unavailable")
-    with patch("app.requests.get", return_value=mock_http_err):
+    mock_session_err = MagicMock()
+    mock_session_err.get.return_value = mock_http_err
+    with patch.object(app, "get_http_session", return_value=mock_session_err):
         res_http = app.load_acs_home_values("https://api.census.gov/data/2023/acs/acs5", "2023")
     assert res_http["status"] == "fallback"
     assert res_http["error"] is not None
     assert res_http["data"].empty
+    mock_http_err.__exit__.assert_called_once()
 
 
 def test_merge_acs_home_values_live_partial_and_full_fallback():
