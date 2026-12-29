@@ -1,0 +1,56 @@
+name: Data Refresh
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  refresh-datasets:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+
+      - name: Run federal data refresh pipeline
+        env:
+          CENSUS_API_KEY: ${{ secrets.CENSUS_API_KEY }}
+        run: |
+          python scripts/refresh_data.py --output-dir data
+
+      - name: Validate snapshots and run test suite
+        run: |
+          pytest -v
+
+      - name: Open Pull Request for snapshot and manifest updates
+        uses: peter-evans/create-pull-request@v7
+        with:
+          add-paths: data/
+          commit-message: "chore(data): refresh upstream data snapshots and manifest"
+          branch: "automated/data-refresh"
+          title: "chore(data): scheduled upstream data snapshot and manifest refresh"
+          body: |
+            Automated weekly refresh and verification of upstream Census LODES8, TIGER/Line, ACS, WPRDC, and HUD ArcGIS datasets.
+            Review updated snapshots and `data/data_manifest.json` before merging.
+          delete-branch: true

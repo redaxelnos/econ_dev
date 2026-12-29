@@ -33,67 +33,43 @@ def _sample_feature(geoid: str = "42003010300") -> dict:
     }
 
 
-def test_permit_loader_raises_typed_error_and_does_not_cache_failure():
+def test_permit_loader_surfaces_degraded_status_on_snapshot_failure(tmp_path):
     app.load_permit_data.clear()
-    success_resp = MagicMock()
-    success_resp.raise_for_status.return_value = None
-    success_resp.json.return_value = {
-        "result": {
-            "records": [
-                {"estimated_cost": 500000, "latitude": 40.4406, "longitude": -79.9959},
-            ]
-        }
-    }
+    missing_manifest = tmp_path / "missing_manifest.json"
+    res_fail = app.load_permit_data(manifest_path=str(missing_manifest))
+    assert res_fail["status"] == "degraded"
+    assert res_fail["data"].empty
+    assert "https://" not in res_fail["error"]
+    assert "Traceback" not in res_fail["error"]
 
-    with patch(
-        "app.requests.get", side_effect=[requests.Timeout("timed out"), success_resp]
-    ) as mock_get:
-        res_fail = app.fetch_permit_data_with_status(
-            "https://data.wprdc.org/api/3/action/datastore_search", "res-1"
-        )
-        assert res_fail["status"] == "unavailable"
-        assert res_fail["data"].empty
-        assert "https://" not in res_fail["message"]
-        assert "Traceback" not in res_fail["message"]
-
-        # Because the failed call raised PermitDataError, Streamlit did not cache an empty GeoDataFrame.
+    # Valid default snapshot returns ok without calling live HTTP
+    app.load_permit_data.clear()
+    with patch("app.requests.get", side_effect=AssertionError("Live HTTP must not be called")):
         res_ok = app.fetch_permit_data_with_status(
             "https://data.wprdc.org/api/3/action/datastore_search", "res-1"
         )
-        assert res_ok["status"] == "ok"
-        assert len(res_ok["data"]) == 1
-        assert mock_get.call_count == 2
+    assert res_ok["status"] == "ok"
+    assert len(res_ok["data"]) > 0
 
 
-def test_federal_boundaries_partial_pagination_raises_and_does_not_cache():
+def test_federal_boundaries_surfaces_degraded_status_on_snapshot_failure(tmp_path):
     app.load_federal_boundaries.clear()
-    page1 = MagicMock()
-    page1.raise_for_status.return_value = None
-    page1.json.return_value = {"features": [_sample_feature()] * 1000}
+    missing_manifest = tmp_path / "missing_manifest.json"
+    res_missing = app.load_federal_boundaries("QCT", manifest_path=str(missing_manifest))
+    assert res_missing["status"] == "degraded"
+    assert res_missing["data"].empty
+    assert "https://" not in res_missing["error"]
 
-    page2_fail = MagicMock()
-    page2_fail.raise_for_status.side_effect = requests.HTTPError("500 Server Error")
-
-    recovery_page = MagicMock()
-    recovery_page.raise_for_status.return_value = None
-    recovery_page.json.return_value = {"features": [_sample_feature()]}
-
+    # Valid default snapshot returns ok without calling live HTTP
+    app.load_federal_boundaries.clear()
     url = "https://services6.arcgis.com/example/FeatureServer/0/query"
-    with patch("app.requests.get", side_effect=[page1, page2_fail, recovery_page]) as mock_get:
-        res_partial = app.fetch_federal_boundaries_with_status("QCT", url)
-        assert res_partial["status"] == "degraded"
-        assert res_partial["data"].empty
-        assert "incomplete" in res_partial["message"].lower()
-        assert "https://" not in res_partial["message"]
-
-        # Subsequent retry must hit the API again rather than returning a cached empty/partial table.
+    with patch("app.requests.get", side_effect=AssertionError("Live HTTP must not be called")):
         res_ok = app.fetch_federal_boundaries_with_status("QCT", url)
-        assert res_ok["status"] == "ok"
-        assert len(res_ok["data"]) == 1
-        assert mock_get.call_count == 3
+    assert res_ok["status"] == "ok"
+    assert len(res_ok["data"]) > 0
 
 
-def test_osm_loaders_distinguish_outage_from_empty_and_do_not_cache_failures():
+def test_osm_loaders_distinguish_outage_from_empty_with_structured_status():
     app.load_osm_regional.clear()
     app.load_osm_tract.clear()
 
@@ -118,9 +94,10 @@ def test_osm_loaders_distinguish_outage_from_empty_and_do_not_cache_failures():
 
     with patch("app.ox", fake_ox):
         res_fail = app.fetch_osm_regional_with_status("Allegheny County, Pennsylvania, USA")
-        assert res_fail["status"] == "unavailable"
+        assert res_fail["status"] == "degraded"
         assert res_fail["data"].empty
 
+        app.load_osm_regional.clear()
         res_ok = app.fetch_osm_regional_with_status("Allegheny County, Pennsylvania, USA")
         assert res_ok["status"] == "ok"
         assert len(res_ok["data"]) == 1
@@ -130,8 +107,9 @@ def test_osm_loaders_distinguish_outage_from_empty_and_do_not_cache_failures():
             "POLYGON ((-80.02 40.42, -79.97 40.42, -79.97 40.46, -80.02 40.46, -80.02 40.42))"
         )
         tract_fail = app.fetch_osm_tract_with_status(poly_wkt)
-        assert tract_fail["status"] == "unavailable"
+        assert tract_fail["status"] == "degraded"
 
+        app.load_osm_tract.clear()
         tract_empty = app.fetch_osm_tract_with_status(poly_wkt)
         assert tract_empty["status"] == "ok"
         assert tract_empty["data"].empty

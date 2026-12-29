@@ -258,103 +258,72 @@ def test_census_data_downloads_concurrently_and_preserves_schema():
     assert row3["high_wage_growth"] == 0
 
 
-def test_federal_boundaries_reuses_pooled_session_and_closes_responses():
+def test_federal_boundaries_loads_validated_parquet_snapshot_without_http():
     config = app.build_data_config()
-    page1_features = [
-        {
-            "type": "Feature",
-            "properties": {"GEOID": f"42003{i:06d}", "TRACT": f"{i:06d}", "NAME": f"Tract {i}"},
-            "geometry": {
-                "type": "Polygon",
-                "coordinates": [
-                    [
-                        [-80.0, 40.44],
-                        [-79.99, 40.44],
-                        [-79.99, 40.45],
-                        [-80.0, 40.45],
-                        [-80.0, 40.44],
-                    ]
-                ],
-            },
-        }
-        for i in range(1000)
-    ]
-    page2_features = [
-        {
-            "type": "Feature",
-            "properties": {"GEOID": "42003999999", "TRACT": "999999", "NAME": "Tract Last"},
-            "geometry": {
-                "type": "Polygon",
-                "coordinates": [
-                    [
-                        [-80.0, 40.44],
-                        [-79.99, 40.44],
-                        [-79.99, 40.45],
-                        [-80.0, 40.45],
-                        [-80.0, 40.44],
-                    ]
-                ],
-            },
-        }
-    ]
-
-    resp1 = _FakeResponse(json_data={"features": page1_features})
-    resp2 = _FakeResponse(json_data={"features": page2_features})
-    fake_session = mock.Mock()
-    fake_session.get.side_effect = [resp1, resp2]
-
     app.load_federal_boundaries.clear()
-    with mock.patch.object(app, "get_http_session", return_value=fake_session):
-        gdf_qct, loaded_at = app.load_federal_boundaries("QCT", config["qct_service_url"])
+    with mock.patch.object(
+        app, "get_http_session", side_effect=AssertionError("Snapshot loader must not call HTTP")
+    ):
+        res_qct = app.load_federal_boundaries("QCT", config["qct_service_url"])
 
-    assert len(gdf_qct) == 1001
-    assert (gdf_qct["Designation"] == "HUD Distressed Area (QCT)").all()
-    assert isinstance(loaded_at, str) and "UTC" in loaded_at
-    assert fake_session.get.call_count == 2
-    assert fake_session.get.call_args_list[0].kwargs["timeout"] == 15
-    assert fake_session.get.call_args_list[0].kwargs["params"]["resultOffset"] == 0
-    assert fake_session.get.call_args_list[1].kwargs["params"]["resultOffset"] == 1000
-    assert resp1.closed and resp2.closed
+    assert isinstance(res_qct, dict)
+    assert res_qct["status"] == "ok"
+    assert res_qct["error"] is None
+    gdf_qct = res_qct["data"]
+    assert not gdf_qct.empty
+    assert (gdf_qct["GEOID"].astype(str).str.startswith("42")).all()
+    assert "Parquet Snapshot" in res_qct["source"]
+    assert isinstance(res_qct["loaded_at"], str) and res_qct["loaded_at"]
 
 
-def test_permit_data_reuses_pooled_session_and_handles_timeout():
+def test_permit_data_loads_validated_parquet_snapshot_and_handles_missing_manifest(tmp_path):
     config = app.build_data_config()
+    app.load_permit_data.clear()
+    with mock.patch.object(
+        app, "get_http_session", side_effect=AssertionError("Snapshot loader must not call HTTP")
+    ):
+        res_permits = app.load_permit_data(config["wprdc_url"], config["wprdc_resource_id"])
+
+    assert isinstance(res_permits, dict)
+    assert res_permits["status"] == "ok"
+    assert res_permits["error"] is None
+    gdf_permits = res_permits["data"]
+    assert not gdf_permits.empty
+    assert (gdf_permits["cost"] > 0).all()
+    assert "Parquet Snapshot" in res_permits["source"]
+
+    # Missing manifest surfaces explicit degraded status with empty GeoDataFrame
+    app.load_permit_data.clear()
+    missing_manifest = tmp_path / "missing_manifest.json"
+    res_missing = app.load_permit_data(
+        config["wprdc_url"], config["wprdc_resource_id"], manifest_path=str(missing_manifest)
+    )
+    assert res_missing["status"] == "degraded"
+    assert res_missing["data"].empty
+    assert res_missing["error"]
+
+
+def test_acs_home_values_reuses_pooled_session_and_closes_response():
+    app.load_acs_home_values.clear()
     resp = _FakeResponse(
-        json_data={
-            "result": {
-                "records": [
-                    {"estimated_cost": "250000", "latitude": 40.4406, "longitude": -79.9959},
-                    {"estimated_cost": "0", "latitude": 40.4410, "longitude": -79.9950},
-                ]
-            }
-        }
+        json_data=[
+            ["NAME", "B25077_001E", "state", "county", "tract"],
+            ["Census Tract 103, Allegheny County, PA", "285000", "42", "003", "010300"],
+        ]
     )
     fake_session = mock.Mock()
     fake_session.get.return_value = resp
 
-    app.load_permit_data.clear()
     with mock.patch.object(app, "get_http_session", return_value=fake_session):
-        gdf_permits, loaded_at = app.load_permit_data(
-            config["wprdc_url"], config["wprdc_resource_id"]
+        res = app.load_acs_home_values(
+            "https://api.census.gov/data/2023/acs/acs5", "2023", timeout_seconds=15
         )
 
-    assert len(gdf_permits) == 1
-    assert gdf_permits.iloc[0]["cost"] == 250000
-    assert isinstance(loaded_at, str) and "UTC" in loaded_at
-    assert fake_session.get.call_args.kwargs["timeout"] == 10
+    assert res["status"] == "live"
+    assert len(res["data"]) == 1
+    assert fake_session.get.call_count == 1
+    assert fake_session.get.call_args.kwargs["timeout"] == 15
     assert resp.closed
-
-    # Timeout raises PermitDataError (so failures are not cached) and status wrapper returns empty GeoDataFrame
-    app.load_permit_data.clear()
-    fake_session.get.side_effect = requests.Timeout("wprdc timeout")
-    with mock.patch.object(app, "get_http_session", return_value=fake_session):
-        with pytest.raises(app.PermitDataError):
-            app.load_permit_data(config["wprdc_url"], config["wprdc_resource_id"])
-        status_timeout = app.fetch_permit_data_with_status(
-            config["wprdc_url"], config["wprdc_resource_id"]
-        )
-    assert status_timeout["status"] == "unavailable"
-    assert status_timeout["data"].empty
 
 
 def test_http_session_is_singleton_and_closable():
@@ -372,38 +341,17 @@ def test_per_loader_caching_across_region_changes():
     app.load_federal_boundaries.clear()
     app.load_permit_data.clear()
 
-    qct_resp = _FakeResponse(
-        json_data={
-            "features": [
-                {
-                    "type": "Feature",
-                    "properties": {"GEOID": "42003010300", "TRACT": "010300", "NAME": "Tract"},
-                    "geometry": {
-                        "type": "Polygon",
-                        "coordinates": [
-                            [
-                                [-80.0, 40.44],
-                                [-79.99, 40.44],
-                                [-79.99, 40.45],
-                                [-80.0, 40.45],
-                                [-80.0, 40.44],
-                            ]
-                        ],
-                    },
-                }
-            ]
-        }
-    )
-    fake_session = mock.Mock()
-    fake_session.get.return_value = qct_resp
+    with mock.patch.object(
+        app.gpd, "read_parquet", wraps=app.gpd.read_parquet
+    ) as mock_read_parquet:
+        first = app.load_federal_boundaries("QCT", config["qct_service_url"])
+        second = app.load_federal_boundaries("QCT", config["qct_service_url"])
 
-    with mock.patch.object(app, "get_http_session", return_value=fake_session):
-        first, _ = app.load_federal_boundaries("QCT", config["qct_service_url"])
-        second, _ = app.load_federal_boundaries("QCT", config["qct_service_url"])
-
-    assert len(first) == 1
-    assert len(second) == 1
-    assert fake_session.get.call_count == 1
+    assert first["status"] == "ok"
+    assert second["status"] == "ok"
+    assert len(first["data"]) == len(second["data"])
+    assert len(first["data"]) > 0
+    assert mock_read_parquet.call_count == 1
 
 
 def test_end_to_end_app_renders_on_provider_timeouts_and_region_switch():
@@ -418,6 +366,8 @@ def test_end_to_end_app_renders_on_provider_timeouts_and_region_switch():
             if url.endswith(suffix):
                 census_hits.append(suffix)
                 return _FakeResponse(content=data)
+        if "api.census.gov" in url:
+            raise requests.Timeout("simulated acs timeout")
         if "arcgis.com" in url:
             raise requests.Timeout("simulated arcgis timeout")
         if "wprdc.org" in url:

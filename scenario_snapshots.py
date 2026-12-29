@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import html
+import itertools
 import json
 import re
 from datetime import datetime, timezone
@@ -23,6 +24,11 @@ from simulation_utils import (
 )
 
 SCENARIO_SCHEMA_VERSION = "1.0"
+MAX_IMPORT_BYTES = 1_048_576
+MAX_SCENARIOS = 25
+MAX_TRACTS_PER_SCENARIO = 100
+MAX_ANCHORS_PER_TRACT = 20
+MAX_SCENARIO_NAME_LEN = 120
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 # Ordered core I-O metrics for side-by-side comparison and delta computation.
@@ -65,7 +71,7 @@ def normalize_tract_modifications(
         ]
         if cleaned:
             normalized[str(geoid)] = list(cleaned)
-    return copy.deepcopy(normalized)
+    return normalized
 
 
 def build_intervention_marker_labels(
@@ -93,19 +99,34 @@ def save_scenario_snapshot(
     name: str,
     tract_modifications: Optional[Dict[str, Iterable[str]]],
     created_at: Optional[str] = None,
+    *,
+    existing_lower: Optional[Dict[str, str]] = None,
 ) -> Tuple[bool, str]:
     """Save a deep-copied named scenario snapshot into ``snapshots`` without overwriting.
 
-    Returns ``(ok, message)``. Rejects empty/whitespace-only or duplicate names
-    (case-insensitive after trimming).
+    Returns ``(ok, message)``. Rejects empty/whitespace-only, overly long, or duplicate names
+    (case-insensitive after trimming), and enforces ``MAX_SCENARIOS``.
     """
     cleaned_name = (name or "").strip()
     if not cleaned_name:
         return False, "Please enter a non-empty scenario name before saving."
+    if len(cleaned_name) > MAX_SCENARIO_NAME_LEN:
+        return (
+            False,
+            f"Scenario name must be at most {MAX_SCENARIO_NAME_LEN} characters.",
+        )
+    if len(snapshots) >= MAX_SCENARIOS:
+        return (
+            False,
+            f"Maximum of {MAX_SCENARIOS} saved scenarios reached. Delete an existing snapshot before saving another.",
+        )
 
-    existing_lower = {k.strip().lower(): k for k in snapshots.keys()}
-    if cleaned_name.lower() in existing_lower:
-        existing_name = existing_lower[cleaned_name.lower()]
+    lower_lookup = (
+        existing_lower if existing_lower is not None else {k.strip().lower(): k for k in snapshots}
+    )
+    cleaned_lower = cleaned_name.lower()
+    if cleaned_lower in lower_lookup:
+        existing_name = lower_lookup[cleaned_lower]
         return (
             False,
             f"A scenario named '{existing_name}' already exists. Choose a unique name or delete the existing snapshot first.",
@@ -116,6 +137,8 @@ def save_scenario_snapshot(
         "created_at": created_at or _utc_now_iso(),
         "tract_modifications": normalize_tract_modifications(tract_modifications),
     }
+    if existing_lower is not None:
+        existing_lower[cleaned_lower] = cleaned_name
     return True, f"Saved scenario snapshot '{cleaned_name}'."
 
 
@@ -439,8 +462,21 @@ def import_scenarios_json(
 
     Does not mutate ``existing_snapshots`` in place; returns
     ``(updated_snapshots, imported_names, warnings)``.
-    Raises ``ValueError`` if the JSON is malformed or missing required structure.
+    Raises ``ValueError`` if the payload exceeds size/count bounds, is malformed JSON,
+    or is missing required structure.
     """
+    if isinstance(raw_json_text, str):
+        raw_byte_len = len(raw_json_text.encode("utf-8"))
+    elif isinstance(raw_json_text, (bytes, bytearray)):
+        raw_byte_len = len(raw_json_text)
+    else:
+        raise ValueError("Invalid JSON file: expected a JSON string.")
+
+    if raw_byte_len > MAX_IMPORT_BYTES:
+        raise ValueError(
+            f"Scenario JSON bundle exceeds the maximum allowed size of {MAX_IMPORT_BYTES:,} bytes."
+        )
+
     try:
         payload = json.loads(raw_json_text)
     except (json.JSONDecodeError, TypeError) as exc:
@@ -453,11 +489,23 @@ def import_scenarios_json(
     if not isinstance(raw_scenarios, list):
         raise ValueError("Invalid scenario bundle: 'scenarios' must be a list.")
 
+    if len(raw_scenarios) > MAX_SCENARIOS:
+        raise ValueError(
+            f"Scenario bundle contains {len(raw_scenarios)} scenarios, exceeding the maximum allowed ({MAX_SCENARIOS})."
+        )
+
     updated = copy.deepcopy(existing_snapshots)
+    existing_lower = {k.strip().lower(): k for k in updated}
     imported_names: List[str] = []
     warnings: List[str] = []
 
     for idx, item in enumerate(raw_scenarios):
+        if len(updated) >= MAX_SCENARIOS:
+            warnings.append(
+                f"Reached maximum of {MAX_SCENARIOS} saved scenarios; skipped remaining scenario(s) in bundle."
+            )
+            break
+
         if not isinstance(item, dict):
             warnings.append(f"Skipped entry #{idx + 1}: expected a scenario object.")
             continue
@@ -465,6 +513,11 @@ def import_scenarios_json(
         name = str(item.get("name", "")).strip()
         if not name:
             warnings.append(f"Skipped entry #{idx + 1}: missing scenario name.")
+            continue
+        if len(name) > MAX_SCENARIO_NAME_LEN:
+            warnings.append(
+                f"Skipped entry #{idx + 1}: scenario name exceeds {MAX_SCENARIO_NAME_LEN} characters."
+            )
             continue
 
         raw_mods = item.get("tract_modifications")
@@ -474,24 +527,51 @@ def import_scenarios_json(
             warnings.append(f"Skipped '{name}': 'tract_modifications' must be an object.")
             continue
 
+        if len(raw_mods) > MAX_TRACTS_PER_SCENARIO:
+            warnings.append(
+                f"Scenario '{name}' exceeded the maximum of {MAX_TRACTS_PER_SCENARIO} modified tracts; "
+                f"only the first {MAX_TRACTS_PER_SCENARIO} tract entries were processed."
+            )
+
         cleaned_mods: Dict[str, List[str]] = {}
         unknown_anchors: List[str] = []
-        for geoid, anchors in raw_mods.items():
+        duplicate_anchor_count = 0
+        capped_anchor_tracts = 0
+        for geoid, anchors in itertools.islice(raw_mods.items(), MAX_TRACTS_PER_SCENARIO):
             if not isinstance(anchors, list):
                 continue
-            valid_list = []
+            seen_anchors: set[str] = set()
+            valid_list: List[str] = []
+            tract_capped = False
             for anchor in anchors:
                 anchor_str = str(anchor)
                 if anchor_str not in IO_MATRIX:
                     unknown_anchors.append(anchor_str)
                     continue
+                if anchor_str in seen_anchors:
+                    duplicate_anchor_count += 1
+                    continue
+                if len(valid_list) >= MAX_ANCHORS_PER_TRACT:
+                    tract_capped = True
+                    break
+                seen_anchors.add(anchor_str)
                 valid_list.append(anchor_str)
+            if tract_capped:
+                capped_anchor_tracts += 1
             if valid_list:
                 cleaned_mods[str(geoid)] = valid_list
 
         if unknown_anchors:
             warnings.append(
                 f"Scenario '{name}' skipped unrecognized anchor(s): {', '.join(sorted(set(unknown_anchors)))}."
+            )
+        if duplicate_anchor_count:
+            warnings.append(
+                f"Scenario '{name}' removed {duplicate_anchor_count} duplicate anchor(s)."
+            )
+        if capped_anchor_tracts:
+            warnings.append(
+                f"Scenario '{name}' capped {capped_anchor_tracts} tract(s) at {MAX_ANCHORS_PER_TRACT} anchors."
             )
 
         created_at = item.get("created_at")
@@ -503,6 +583,7 @@ def import_scenarios_json(
             name=name,
             tract_modifications=cleaned_mods,
             created_at=created_at_str,
+            existing_lower=existing_lower,
         )
         if ok:
             imported_names.append(name)

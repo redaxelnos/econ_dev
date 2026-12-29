@@ -146,3 +146,4 @@ websockets==17.4
     # via streamlit
 xyzservices==2026.9.1
     # via folium
+ev-grid-shared @ git+https://github.com/redaxelnos/ev-grid-simulator.git@ac0020da8639f879468050d865a99d45285ea65c#subdirectory=packages/ev-grid-shared

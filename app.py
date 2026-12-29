@@ -2,12 +2,14 @@ import atexit
 import contextlib
 import hashlib
 import http.cookiejar
+import json
 import logging
 import os
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import altair as alt
@@ -42,6 +44,7 @@ from a11y_helpers import (
 )
 from lodes_aggregation import aggregate_wac_chunks, build_xwalk_map
 from scenario_snapshots import (
+    MAX_IMPORT_BYTES,
     build_intervention_marker_labels,
     build_scenario_comparison,
     delete_scenario_snapshot,
@@ -55,6 +58,7 @@ from simulation_utils import (
     FEATURE_OPTIONS,
     IO_MATRIX,
     OSM_TAGS,
+    apply_recommended_anchor,
     build_halo_breakdown_df,
     build_io_breakdown_df,
     build_phase_timeline_df,
@@ -65,6 +69,7 @@ from simulation_utils import (
     compute_tract_io_projection,
     filter_counterfactual_tracts,
     get_memoized_scenario_exports,
+    recommend_tract_anchors,
     resolve_region_geoid,
 )
 
@@ -72,6 +77,11 @@ logger = logging.getLogger(__name__)
 
 # Prevent OpenStreetMap from hanging the cloud server
 ox.settings.timeout = 20
+
+# Prebuilt snapshot manifest paths & ACS suppression label
+DATA_DIR = Path(__file__).resolve().parent / "data"
+MANIFEST_PATH = DATA_DIR / "data_manifest.json"
+ACS_UNAVAILABLE_LABEL = "Unavailable (ACS Suppressed)"
 
 # Cache TTL (24 hours) for all live dataset loaders
 CACHE_TTL_SECONDS = 86400
@@ -342,8 +352,116 @@ def _parse_positive_int(raw_val: str, default: int) -> int:
         return default
 
 
+def _load_manifest_safe(manifest_path: Optional[Path] = None) -> dict:
+    """Load data/data_manifest.json safely, returning an empty dict if missing or malformed."""
+    path = Path(manifest_path) if manifest_path is not None else MANIFEST_PATH
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_manifest() -> dict:
+    """Load snapshot metadata from data/data_manifest.json."""
+    if not MANIFEST_PATH.exists():
+        raise FileNotFoundError(
+            f"Snapshot manifest not found at {MANIFEST_PATH}. "
+            "Run `python scripts/refresh_data.py` to generate Parquet snapshots."
+        )
+    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+
+
+def format_home_value(value: Any) -> str:
+    """Format ACS B25077_001E median home value or return an explicit unavailable label."""
+    if value is None or pd.isna(value) or float(value) <= 0:
+        return ACS_UNAVAILABLE_LABEL
+    return f"${round(float(value)):,}"
+
+
+def make_layer_status(
+    layer_name: str,
+    data: Optional[gpd.GeoDataFrame] = None,
+    *,
+    status: str = "ok",
+    error: Optional[str] = None,
+    loaded_at: Optional[str] = None,
+    source: str = "",
+    vintage: str = "",
+) -> dict:
+    """Build a structured layer status dictionary for map overlays and data loaders."""
+    gdf = data if isinstance(data, gpd.GeoDataFrame) else gpd.GeoDataFrame()
+    return {
+        "layer_name": layer_name,
+        "data": gdf,
+        "status": status,
+        "error": error,
+        "loaded_at": loaded_at or _utc_now_str(),
+        "source": source,
+        "vintage": vintage,
+        "record_count": len(gdf),
+    }
+
+
+def _unwrap_loader_result(
+    result: Any, default_layer_name: str
+) -> Tuple[gpd.GeoDataFrame, str, dict]:
+    """Unwrap a structured layer status dict or legacy (GeoDataFrame, timestamp) tuple."""
+    if isinstance(result, dict) and "data" in result:
+        gdf = result["data"] if isinstance(result["data"], gpd.GeoDataFrame) else gpd.GeoDataFrame()
+        loaded_at = str(result.get("loaded_at") or _utc_now_str())
+        return gdf, loaded_at, result
+    if isinstance(result, tuple) and len(result) == 2:
+        gdf, loaded_at = result
+        gdf_clean = gdf if isinstance(gdf, gpd.GeoDataFrame) else gpd.GeoDataFrame()
+        ts = str(loaded_at or _utc_now_str())
+        status = make_layer_status(
+            default_layer_name,
+            gdf_clean,
+            status="ok" if not gdf_clean.empty else "degraded",
+            error=None if not gdf_clean.empty else "No features returned.",
+            loaded_at=ts,
+        )
+        return gdf_clean, ts, status
+    gdf_clean = result if isinstance(result, gpd.GeoDataFrame) else gpd.GeoDataFrame()
+    ts = _utc_now_str()
+    return (
+        gdf_clean,
+        ts,
+        make_layer_status(default_layer_name, gdf_clean, status="ok", loaded_at=ts),
+    )
+
+
+def format_layer_health_warning(layer_statuses: List[dict]) -> Optional[str]:
+    """Format a non-blocking warning banner listing all degraded or unavailable map layers."""
+    degraded = [
+        item
+        for item in layer_statuses
+        if isinstance(item, dict) and item.get("status") in ("degraded", "unavailable")
+    ]
+    if not degraded:
+        return None
+    lines = ["**Map overlay notice — one or more data layers are currently degraded:**"]
+    for item in degraded:
+        name = item.get("layer_name") or "Map Layer"
+        reason = (item.get("error") or "Layer unavailable.").strip()
+        lines.append(f"- **{name}:** {reason}")
+    lines.append(
+        "The map remains interactive. See **Data Sources and Assumptions** below for per-layer health details."
+    )
+    return "\n".join(lines)
+
+
 def build_data_config() -> dict:
-    """Centralized dataset vintages and endpoint URLs with env var / st.secrets overrides."""
+    """Centralized dataset vintages and endpoint URLs with manifest & env/secrets overrides."""
+    manifest = _load_manifest_safe()
+    manifest_datasets = manifest.get("datasets", {}) if isinstance(manifest, dict) else {}
+    qct_meta = manifest_datasets.get("hud_qct", {})
+    oz_meta = manifest_datasets.get("opportunity_zones", {})
+    permits_meta = manifest_datasets.get("wprdc_permits", {})
+
     lodes_base_url = get_config_value(
         "LODES_BASE_URL", "https://lehd.ces.census.gov/data/lodes/LODES8/pa"
     ).rstrip("/")
@@ -351,7 +469,7 @@ def build_data_config() -> dict:
     lodes_end_year = get_config_value("LODES_END_YEAR", "2023")
     tiger_year = get_config_value("TIGER_YEAR", "2024")
     acs_year = get_config_value("ACS_YEAR", "2023")
-    qct_vintage = get_config_value("QCT_VINTAGE", "2025")
+    qct_vintage = get_config_value("QCT_VINTAGE", str(qct_meta.get("vintage") or "2025"))
 
     return {
         "lodes_base_url": lodes_base_url,
@@ -380,21 +498,26 @@ def build_data_config() -> dict:
             get_config_value("ACS_TIMEOUT_SECONDS", "15"), 15
         ),
         "census_api_key": get_config_value("CENSUS_API_KEY", ""),
+        "manifest_path": str(MANIFEST_PATH),
         "qct_vintage": qct_vintage,
         "qct_service_url": get_config_value(
             "QCT_SERVICE_URL",
-            f"https://services6.arcgis.com/zDzo4EZXf1AjkPjO/ArcGIS/rest/services/Qualified_Census_Tracts_{qct_vintage}/FeatureServer/0/query",
+            f"data/data_manifest.json#Qualified_Census_Tracts_{qct_vintage}",
         ),
+        "oz_vintage": str(oz_meta.get("vintage") or "2018 Designation (2010 Census Tracts)"),
         "oz_service_url": get_config_value(
             "OZ_SERVICE_URL",
-            "https://services.arcgis.com/VTyQ9soqVukalItT/arcgis/rest/services/Opportunity_Zones/FeatureServer/0/query",
+            str(oz_meta.get("file") or "data/data_manifest.json#opportunity_zones"),
         ),
         "wprdc_url": get_config_value(
-            "WPRDC_URL", "https://data.wprdc.org/api/3/action/datastore_search"
+            "WPRDC_URL",
+            str(permits_meta.get("file") or "data/data_manifest.json#wprdc_permits"),
         ),
         "wprdc_resource_id": get_config_value(
-            "WPRDC_RESOURCE_ID", "20162fb2-7a09-43c1-b0b3-34e87754d9a8"
+            "WPRDC_RESOURCE_ID",
+            str(permits_meta.get("resource_id") or "manifest"),
         ),
+        "wprdc_vintage": str(permits_meta.get("vintage") or "Validated Parquet Snapshot"),
         "cache_ttl_seconds": CACHE_TTL_SECONDS,
     }
 
@@ -625,7 +748,7 @@ def get_tab1_home_value_label(is_verified: bool, acs_year: str) -> str:
 
 
 # 1. Federal Data (Pre-indexed Crosswalk & Concurrent Downloads)
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=86400, show_spinner=False)
 def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger_tract_url: str):
     try:
         if pd.read_csv is not _ORIG_PD_READ_CSV:
@@ -734,7 +857,7 @@ def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger
 
 
 # 1b. Live Census ACS 5-Year Median Home Value Loader (B25077_001E)
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=86400, show_spinner=False)
 def load_acs_home_values(
     acs_api_url: str,
     acs_year: str,
@@ -753,15 +876,35 @@ def load_acs_home_values(
         params["key"] = _api_key
 
     empty_df = pd.DataFrame(columns=["GEOID", "acs_home_value"])
+    session = get_http_session()
 
     try:
-        response = requests.get(
+        with session.get(
             acs_api_url,
             params=params,
             headers={"User-Agent": "PA-Economic-Gap-App/1.0"},
             timeout=timeout_seconds,
-        )
-        response.raise_for_status()
+        ) as response:
+            response.raise_for_status()
+            try:
+                payload = response.json()
+            except ValueError:
+                body_lower = (response.text or "").lower()
+                if "missing key" in body_lower or "invalid key" in body_lower:
+                    msg = (
+                        "Census ACS API requires an API key or keyless quota was exceeded "
+                        "(configure CENSUS_API_KEY)."
+                    )
+                else:
+                    msg = "Census ACS API returned a non-JSON response."
+                return {
+                    "data": empty_df,
+                    "status": "fallback",
+                    "error": msg,
+                    "loaded_at": loaded_at,
+                    "acs_year": acs_year,
+                    "source_url": acs_api_url,
+                }
     except requests.Timeout:
         return {
             "data": empty_df,
@@ -776,23 +919,6 @@ def load_acs_home_values(
             "data": empty_df,
             "status": "fallback",
             "error": f"HTTP/network error while querying Census ACS API ({exc.__class__.__name__}).",
-            "loaded_at": loaded_at,
-            "acs_year": acs_year,
-            "source_url": acs_api_url,
-        }
-
-    try:
-        payload = response.json()
-    except ValueError:
-        body_lower = (response.text or "").lower()
-        if "missing key" in body_lower or "invalid key" in body_lower:
-            msg = "Census ACS API requires an API key or keyless quota was exceeded (configure CENSUS_API_KEY)."
-        else:
-            msg = "Census ACS API returned a non-JSON response."
-        return {
-            "data": empty_df,
-            "status": "fallback",
-            "error": msg,
             "loaded_at": loaded_at,
             "acs_year": acs_year,
             "source_url": acs_api_url,
@@ -851,144 +977,463 @@ def load_acs_home_values(
     }
 
 
-# 2. Commercial Permit Data (Pittsburgh / Allegheny County)
-@st.cache_data(ttl=86400)
-def load_permit_data(wprdc_url: str, resource_id: str):
+# 2. Commercial Permit Data (Validated Parquet Snapshot from data/data_manifest.json)
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_permit_data(
+    wprdc_url: Optional[str] = None,
+    resource_id: Optional[str] = None,
+    manifest_path: Optional[str] = None,
+) -> dict:
+    """Load validated Pittsburgh commercial building permits from data/data_manifest.json."""
+    layer_name = "Pittsburgh Commercial Building Permits (WPRDC)"
     loaded_at = _utc_now_str()
-    params = {"resource_id": resource_id, "q": "COMMERCIAL", "limit": 1000}
-    try:
-        with _http_get_context(wprdc_url, params=params, timeout=10) as response:
-            response.raise_for_status()
-            payload = response.json()
-    except (requests.RequestException, ValueError, TypeError) as exc:
-        raise PermitDataError(
-            "WPRDC Commercial Permits",
-            "Pittsburgh commercial permit data is temporarily unavailable.",
-        ) from exc
+    resolved_manifest = Path(manifest_path) if manifest_path else MANIFEST_PATH
 
-    records = payload.get("result", {}).get("records", []) if isinstance(payload, dict) else []
-    df_permits = pd.DataFrame(records)
-    if df_permits.empty:
-        return gpd.GeoDataFrame(), loaded_at
-    df_permits["cost"] = pd.to_numeric(df_permits.get("estimated_cost", 0), errors="coerce").fillna(
-        0
+    if not resolved_manifest.exists():
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error="Snapshot manifest data/data_manifest.json is missing.",
+            loaded_at=loaded_at,
+            source=str(resolved_manifest),
+        )
+
+    try:
+        manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+        meta = manifest.get("datasets", {}).get("wprdc_permits")
+    except (OSError, ValueError, AttributeError) as exc:
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error=f"Unable to parse data/data_manifest.json ({exc.__class__.__name__}).",
+            loaded_at=loaded_at,
+            source=str(resolved_manifest),
+        )
+
+    if not isinstance(meta, dict) or not meta.get("file"):
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error="Commercial permit snapshot entry 'wprdc_permits' is missing from data/data_manifest.json.",
+            loaded_at=loaded_at,
+            source="data/data_manifest.json",
+        )
+
+    snapshot_file = str(meta["file"])
+    snapshot_path = resolved_manifest.parent / snapshot_file
+    vintage = str(meta.get("vintage") or f"Resource {meta.get('resource_id', 'unknown')}")
+    snapshot_ts = str(meta.get("refreshed_at_utc") or loaded_at)
+    source_label = f"Parquet Snapshot ({snapshot_file})"
+
+    if not snapshot_path.exists():
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error=f"Permit Parquet snapshot '{snapshot_file}' is missing from {resolved_manifest.parent.name}/.",
+            loaded_at=snapshot_ts,
+            source=source_label,
+            vintage=vintage,
+        )
+
+    try:
+        gdf = gpd.read_parquet(snapshot_path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error=f"Failed to read permit Parquet snapshot '{snapshot_file}' ({exc.__class__.__name__}).",
+            loaded_at=snapshot_ts,
+            source=source_label,
+            vintage=vintage,
+        )
+
+    if gdf.empty or "cost" not in gdf.columns or gdf.geometry.isna().any():
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error=f"Permit Parquet snapshot '{snapshot_file}' is empty or missing valid cost/geometry fields.",
+            loaded_at=snapshot_ts,
+            source=source_label,
+            vintage=vintage,
+        )
+
+    gdf = gdf.copy()
+    gdf["cost"] = pd.to_numeric(gdf["cost"], errors="coerce")
+    gdf = gdf.loc[gdf["cost"].notna() & (gdf["cost"] > 0)].copy()
+    if gdf.empty:
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error=f"Permit Parquet snapshot '{snapshot_file}' contains no positive-cost commercial permits.",
+            loaded_at=snapshot_ts,
+            source=source_label,
+            vintage=vintage,
+        )
+
+    if gdf.crs is None:
+        gdf = gdf.set_crs("EPSG:4326")
+    elif str(gdf.crs) != "EPSG:4326":
+        gdf = gdf.to_crs("EPSG:4326")
+
+    return make_layer_status(
+        layer_name,
+        gdf,
+        status="ok",
+        error=None,
+        loaded_at=snapshot_ts,
+        source=source_label,
+        vintage=vintage,
     )
-    lat_col = "latitude" if "latitude" in df_permits.columns else "y"
-    lon_col = "longitude" if "longitude" in df_permits.columns else "x"
-    if lat_col not in df_permits.columns or lon_col not in df_permits.columns:
-        return gpd.GeoDataFrame(), loaded_at
-    df_permits = df_permits.dropna(subset=[lat_col, lon_col])
-    gdf = gpd.GeoDataFrame(
-        df_permits,
-        geometry=gpd.points_from_xy(df_permits[lon_col], df_permits[lat_col]),
-        crs="EPSG:4326",
-    )[lambda x: x["cost"] > 0]
-    return gdf, loaded_at
 
 
-# 3. True Polygon OSM Loaders
-@st.cache_data(ttl=86400)
-def load_osm_regional(query_str: Optional[str]):
-    if not query_str:
-        return gpd.GeoDataFrame()
-    try:
-        gdf = ox.features_from_place(query_str, tags=OSM_TAGS)
-        if not gdf.empty:
-            return gdf.to_crs(epsg=4326)
-        return gpd.GeoDataFrame()
-    except Exception as exc:
-        if _is_osm_empty_response(exc, ox):
-            return gpd.GeoDataFrame()
-        raise OSMDataError(
-            "OpenStreetMap (Regional)",
-            "OpenStreetMap regional infrastructure service is temporarily unavailable.",
-        ) from exc
-
-
-@st.cache_data(ttl=86400)
-def load_osm_tract(wkt_polygon: str):
-    try:
-        gdf = ox.features_from_polygon(wkt.loads(wkt_polygon), tags=OSM_TAGS)
-        if not gdf.empty:
-            return gdf.to_crs(epsg=4326)
-        return gpd.GeoDataFrame()
-    except Exception as exc:
-        if _is_osm_empty_response(exc, ox):
-            return gpd.GeoDataFrame()
-        raise OSMDataError(
-            "OpenStreetMap (Tract)",
-            "OpenStreetMap tract infrastructure service is temporarily unavailable.",
-        ) from exc
-
-
-# 4. Federal Boundaries
-@st.cache_data(ttl=86400)
-def load_federal_boundaries(layer_type: str, service_url: str):
+# 3. True Polygon OSM Loaders (Live, Region & Tract-Scoped)
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_osm_regional(query_str: Optional[str]) -> dict:
+    """Fetch regional OpenStreetMap amenities and return structured layer status metadata."""
+    layer_name = "OpenStreetMap Amenities (Regional)"
     loaded_at = _utc_now_str()
     source = (
-        "HUD Qualified Census Tracts (QCT)" if layer_type == "QCT" else "Federal Opportunity Zones"
+        f"Live OpenStreetMap ({query_str})" if query_str else "Live OpenStreetMap (Region-scoped)"
     )
-    out_fields = "GEOID,TRACT,NAME" if layer_type == "QCT" else "TRACT,STATE_NAME"
-    where_clause = "GEOID LIKE '42%'" if layer_type == "QCT" else "TRACT LIKE '42%'"
-    all_features = []
-    offset = 0
-    while offset < 4000:
-        params = {
-            "where": where_clause,
-            "outFields": out_fields,
-            "resultRecordCount": 1000,
-            "resultOffset": offset,
-            "f": "geojson",
-        }
-        try:
-            with _http_get_context(service_url, params=params, timeout=15) as response:
-                response.raise_for_status()
-                payload = response.json()
-        except (requests.RequestException, ValueError, TypeError) as exc:
-            if all_features:
-                raise FederalBoundaryError(
-                    source,
-                    f"{source} returned an incomplete dataset and was skipped.",
-                    status="degraded",
-                ) from exc
-            raise FederalBoundaryError(
-                source,
-                f"{source} service is temporarily unavailable.",
-                status="unavailable",
-            ) from exc
-
-        if isinstance(payload, dict) and "error" in payload:
-            if all_features:
-                raise FederalBoundaryError(
-                    source,
-                    f"{source} returned an incomplete dataset and was skipped.",
-                    status="degraded",
-                )
-            raise FederalBoundaryError(
-                source,
-                f"{source} service returned an error response.",
-                status="unavailable",
-            )
-
-        features = payload.get("features", []) if isinstance(payload, dict) else []
-        if not features:
-            break
-        all_features.extend(features)
-        if len(features) < 1000:
-            break
-        offset += 1000
-
-    if all_features:
-        gdf = gpd.GeoDataFrame.from_features(
-            {"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326"
+    if not query_str:
+        return make_layer_status(
+            layer_name,
+            status="skipped",
+            error=None,
+            loaded_at=loaded_at,
+            source=source,
+            vintage="Live (Statewide view — tract-scoped on demand)",
         )
-        if not gdf.empty:
-            gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
-            gdf["Designation"] = (
-                "HUD Distressed Area (QCT)" if layer_type == "QCT" else "Federal Opportunity Zone"
+    try:
+        gdf = ox.features_from_place(query_str, tags=OSM_TAGS)
+        if gdf is not None and not gdf.empty:
+            gdf = gdf.to_crs(epsg=4326)
+        else:
+            gdf = gpd.GeoDataFrame()
+        return make_layer_status(
+            layer_name,
+            gdf,
+            status="ok",
+            error=None,
+            loaded_at=loaded_at,
+            source=source,
+            vintage="Live Overpass API",
+        )
+    except Exception as exc:  # noqa: BLE001
+        if _is_osm_empty_response(exc, ox):
+            return make_layer_status(
+                layer_name,
+                gpd.GeoDataFrame(),
+                status="ok",
+                error=None,
+                loaded_at=loaded_at,
+                source=source,
+                vintage="Live Overpass API",
             )
-            return gdf, loaded_at
-    return gpd.GeoDataFrame(), loaded_at
+        logger.warning("Regional OpenStreetMap query failed for %s: %s", query_str, exc)
+        return make_layer_status(
+            layer_name,
+            gpd.GeoDataFrame(),
+            status="degraded",
+            error=f"Live OpenStreetMap regional query timed out or failed ({exc.__class__.__name__}).",
+            loaded_at=loaded_at,
+            source=source,
+            vintage="Live Overpass API",
+        )
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_osm_tract(wkt_polygon: str) -> dict:
+    """Fetch tract-scoped OpenStreetMap amenities and return structured layer status metadata."""
+    layer_name = "OpenStreetMap Amenities (Tract)"
+    loaded_at = _utc_now_str()
+    source = "Live OpenStreetMap (500m tract buffer)"
+    try:
+        gdf = ox.features_from_polygon(wkt.loads(wkt_polygon), tags=OSM_TAGS)
+        if gdf is not None and not gdf.empty:
+            gdf = gdf.to_crs(epsg=4326)
+        else:
+            gdf = gpd.GeoDataFrame()
+        return make_layer_status(
+            layer_name,
+            gdf,
+            status="ok",
+            error=None,
+            loaded_at=loaded_at,
+            source=source,
+            vintage="Live Overpass API",
+        )
+    except Exception as exc:  # noqa: BLE001
+        if _is_osm_empty_response(exc, ox):
+            return make_layer_status(
+                layer_name,
+                gpd.GeoDataFrame(),
+                status="ok",
+                error=None,
+                loaded_at=loaded_at,
+                source=source,
+                vintage="Live Overpass API",
+            )
+        logger.warning("Tract OpenStreetMap query failed: %s", exc)
+        return make_layer_status(
+            layer_name,
+            gpd.GeoDataFrame(),
+            status="degraded",
+            error=f"Live OpenStreetMap tract query timed out or failed ({exc.__class__.__name__}).",
+            loaded_at=loaded_at,
+            source=source,
+            vintage="Live Overpass API",
+        )
+
+
+# 4. Federal Boundaries (Validated GeoParquet Snapshots from data/data_manifest.json)
+@st.cache_data(ttl=86400, show_spinner=False)
+def load_federal_boundaries(
+    layer_type: str,
+    service_url: Optional[str] = None,
+    manifest_path: Optional[str] = None,
+) -> dict:
+    """Load validated HUD QCT or Opportunity Zone GeoParquet snapshots from data/data_manifest.json."""
+    loaded_at = _utc_now_str()
+    layer_specs = {
+        "QCT": {
+            "manifest_key": "hud_qct",
+            "layer_name": "HUD Low-Income Qualified Census Tracts (QCT)",
+            "designation": "Low-Income Qualified Census Tract (HUD)",
+            "required_cols": ("GEOID", "geometry"),
+        },
+        "OZ": {
+            "manifest_key": "opportunity_zones",
+            "layer_name": "Federal Opportunity Zones",
+            "designation": "Federal Opportunity Zone",
+            "required_cols": ("GEOID", "TRACT", "geometry"),
+        },
+    }
+    if layer_type not in layer_specs:
+        return make_layer_status(
+            f"Federal Boundaries ({layer_type})",
+            status="degraded",
+            error=f"Unsupported federal boundary layer type '{layer_type}'.",
+            loaded_at=loaded_at,
+            source="data/data_manifest.json",
+        )
+
+    spec = layer_specs[layer_type]
+    layer_name = spec["layer_name"]
+    manifest_key = spec["manifest_key"]
+    resolved_manifest = Path(manifest_path) if manifest_path else MANIFEST_PATH
+
+    if not resolved_manifest.exists():
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error="Snapshot manifest data/data_manifest.json is missing.",
+            loaded_at=loaded_at,
+            source=str(resolved_manifest),
+        )
+
+    try:
+        manifest = json.loads(resolved_manifest.read_text(encoding="utf-8"))
+        meta = manifest.get("datasets", {}).get(manifest_key)
+    except (OSError, ValueError, AttributeError) as exc:
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error=f"Unable to parse data/data_manifest.json ({exc.__class__.__name__}).",
+            loaded_at=loaded_at,
+            source=str(resolved_manifest),
+        )
+
+    if not isinstance(meta, dict) or not meta.get("file"):
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error=f"Snapshot entry '{manifest_key}' is missing from data/data_manifest.json.",
+            loaded_at=loaded_at,
+            source="data/data_manifest.json",
+        )
+
+    snapshot_file = str(meta["file"])
+    snapshot_path = resolved_manifest.parent / snapshot_file
+    vintage = str(meta.get("vintage") or "")
+    snapshot_ts = str(meta.get("refreshed_at_utc") or loaded_at)
+    source_label = f"Parquet Snapshot ({snapshot_file})"
+
+    if not snapshot_path.exists():
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error=f"GeoParquet snapshot '{snapshot_file}' is missing from {resolved_manifest.parent.name}/.",
+            loaded_at=snapshot_ts,
+            source=source_label,
+            vintage=vintage,
+        )
+
+    try:
+        gdf = gpd.read_parquet(snapshot_path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error=f"Failed to read GeoParquet snapshot '{snapshot_file}' ({exc.__class__.__name__}).",
+            loaded_at=snapshot_ts,
+            source=source_label,
+            vintage=vintage,
+        )
+
+    missing_cols = [col for col in spec["required_cols"] if col not in gdf.columns]
+    if gdf.empty or missing_cols or gdf.geometry.isna().any():
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error=f"Snapshot '{snapshot_file}' is empty or missing required columns {missing_cols}.",
+            loaded_at=snapshot_ts,
+            source=source_label,
+            vintage=vintage,
+        )
+
+    geoids = gdf["GEOID"].astype(str).str.strip()
+    if not geoids.str.startswith("42").all():
+        return make_layer_status(
+            layer_name,
+            status="degraded",
+            error=f"Snapshot '{snapshot_file}' failed Pennsylvania state FIPS ('42') GEOID validation.",
+            loaded_at=snapshot_ts,
+            source=source_label,
+            vintage=vintage,
+        )
+
+    gdf = gdf.copy()
+    gdf["GEOID"] = geoids
+    if "TRACT" in gdf.columns:
+        gdf["TRACT"] = gdf["TRACT"].astype(str).str.strip()
+    if "Designation" not in gdf.columns:
+        gdf["Designation"] = spec["designation"]
+    if gdf.crs is None:
+        gdf = gdf.set_crs("EPSG:4326")
+    elif str(gdf.crs) != "EPSG:4326":
+        gdf = gdf.to_crs("EPSG:4326")
+
+    return make_layer_status(
+        layer_name,
+        gdf,
+        status="ok",
+        error=None,
+        loaded_at=snapshot_ts,
+        source=source_label,
+        vintage=vintage,
+    )
+
+
+def _fallback_acs_result(data_config: dict, exc: Exception) -> dict:
+    return {
+        "data": pd.DataFrame(columns=["GEOID", "acs_home_value"]),
+        "status": "fallback",
+        "error": f"Failed to load Census ACS API ({exc.__class__.__name__}).",
+        "loaded_at": _utc_now_str(),
+        "acs_year": data_config["acs_year"],
+        "source_url": data_config["acs_api_url"],
+    }
+
+
+def load_startup_data(
+    selected_region: str,
+    region_query: Optional[str],
+    data_config: dict,
+    max_workers: int = STARTUP_MAX_WORKERS,
+):
+    """Run independent startup dataset loaders concurrently using a bounded thread pool."""
+    worker_count = max(1, min(max_workers, STARTUP_MAX_WORKERS))
+    load_timestamps: Dict[str, str] = {}
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = {
+            "census": executor.submit(
+                load_census_data,
+                data_config["lodes_xwalk_url"],
+                data_config["lodes_start_wac_url"],
+                data_config["lodes_end_wac_url"],
+                data_config["tiger_tract_url"],
+            ),
+            "acs": executor.submit(
+                load_acs_home_values,
+                data_config["acs_api_url"],
+                data_config["acs_year"],
+                timeout_seconds=data_config["acs_timeout_seconds"],
+                has_api_key=bool(data_config["census_api_key"]),
+                _api_key=data_config["census_api_key"],
+            ),
+            "qct": executor.submit(load_federal_boundaries, "QCT", data_config["qct_service_url"]),
+            "oz": executor.submit(load_federal_boundaries, "OZ", data_config["oz_service_url"]),
+            "infra": executor.submit(load_osm_regional, region_query),
+        }
+        if selected_region == "Pittsburgh":
+            futures["permits"] = executor.submit(
+                load_permit_data,
+                data_config["wprdc_url"],
+                data_config["wprdc_resource_id"],
+            )
+
+        gdf_base, load_timestamps["census"] = futures["census"].result()
+
+        try:
+            acs_result = futures["acs"].result()
+            if not isinstance(acs_result, dict):
+                raise TypeError("Unexpected ACS response format")
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("ACS startup loader failed; falling back: %s", exc)
+            acs_result = _fallback_acs_result(data_config, exc)
+
+        def _safe_gdf_with_timestamp(key: str, default_layer_name: str):
+            if key not in futures:
+                return gpd.GeoDataFrame(), None
+            try:
+                result = futures[key].result()
+                gdf, ts, _ = _unwrap_loader_result(result, default_layer_name)
+                return gdf, ts
+            except (
+                requests.RequestException,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                KeyError,
+                OSError,
+            ) as exc:
+                logger.warning("Non-core startup loader '%s' failed: %s", key, exc)
+            return gpd.GeoDataFrame(), _utc_now_str()
+
+        gdf_qct, load_timestamps["qct"] = _safe_gdf_with_timestamp(
+            "qct", "HUD Low-Income Qualified Census Tracts (QCT)"
+        )
+        gdf_oz, load_timestamps["oz"] = _safe_gdf_with_timestamp("oz", "Federal Opportunity Zones")
+        gdf_permits, permits_ts = _safe_gdf_with_timestamp(
+            "permits", "Pittsburgh Commercial Building Permits (WPRDC)"
+        )
+        if permits_ts is not None:
+            load_timestamps["permits"] = permits_ts
+
+        try:
+            infra_res = futures["infra"].result()
+            gdf_infra, _, _ = _unwrap_loader_result(infra_res, "OpenStreetMap Amenities (Regional)")
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("Regional OSM startup loader failed: %s", exc)
+            gdf_infra = gpd.GeoDataFrame()
+
+    return gdf_base, acs_result, gdf_qct, gdf_oz, gdf_permits, gdf_infra, load_timestamps
 
 
 def make_fetch_status(
@@ -1038,8 +1483,16 @@ def fetch_federal_boundaries_with_status(layer_type: str, service_url: str) -> D
         "HUD Qualified Census Tracts (QCT)" if layer_type == "QCT" else "Federal Opportunity Zones"
     )
     try:
-        gdf, loaded_at = load_federal_boundaries(layer_type, service_url)
-        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=loaded_at)
+        gdf, loaded_at, status_dict = _unwrap_loader_result(
+            load_federal_boundaries(layer_type, service_url), source
+        )
+        return make_fetch_status(
+            source=source,
+            data=gdf,
+            status=status_dict.get("status", "ok"),
+            message=status_dict.get("error") or "",
+            loaded_at=loaded_at,
+        )
     except ExternalDataError as exc:
         return make_fetch_status(
             source=exc.source,
@@ -1059,8 +1512,16 @@ def fetch_federal_boundaries_with_status(layer_type: str, service_url: str) -> D
 def fetch_permit_data_with_status(wprdc_url: str, resource_id: str) -> Dict[str, Any]:
     source = "WPRDC Commercial Permits"
     try:
-        gdf, loaded_at = load_permit_data(wprdc_url, resource_id)
-        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=loaded_at)
+        gdf, loaded_at, status_dict = _unwrap_loader_result(
+            load_permit_data(wprdc_url, resource_id), source
+        )
+        return make_fetch_status(
+            source=source,
+            data=gdf,
+            status=status_dict.get("status", "ok"),
+            message=status_dict.get("error") or "",
+            loaded_at=loaded_at,
+        )
     except ExternalDataError as exc:
         return make_fetch_status(
             source=exc.source,
@@ -1082,8 +1543,14 @@ def fetch_osm_regional_with_status(query_str: Optional[str]) -> Dict[str, Any]:
     if not query_str:
         return make_fetch_status(source=source, data=gpd.GeoDataFrame(), status="ok", skipped=True)
     try:
-        gdf = load_osm_regional(query_str)
-        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=_utc_now_str())
+        gdf, loaded_at, status_dict = _unwrap_loader_result(load_osm_regional(query_str), source)
+        return make_fetch_status(
+            source=source,
+            data=gdf,
+            status=status_dict.get("status", "ok"),
+            message=status_dict.get("error") or "",
+            loaded_at=loaded_at,
+        )
     except ExternalDataError as exc:
         return make_fetch_status(
             source=exc.source,
@@ -1103,8 +1570,14 @@ def fetch_osm_regional_with_status(query_str: Optional[str]) -> Dict[str, Any]:
 def fetch_osm_tract_with_status(wkt_polygon: str) -> Dict[str, Any]:
     source = "OpenStreetMap (Tract)"
     try:
-        gdf = load_osm_tract(wkt_polygon)
-        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=_utc_now_str())
+        gdf, loaded_at, status_dict = _unwrap_loader_result(load_osm_tract(wkt_polygon), source)
+        return make_fetch_status(
+            source=source,
+            data=gdf,
+            status=status_dict.get("status", "ok"),
+            message=status_dict.get("error") or "",
+            loaded_at=loaded_at,
+        )
     except ExternalDataError as exc:
         return make_fetch_status(
             source=exc.source,
@@ -1137,98 +1610,6 @@ def format_data_health_banner(statuses: List[Dict[str, Any]]) -> Optional[str]:
         detail = item.get("message") or "Service temporarily unreachable."
         lines.append(f"- **{item.get('source', 'External Source')} ({badge}):** {detail}")
     return "\n".join(lines)
-
-
-def load_startup_data(
-    selected_region: str,
-    region_query: Optional[str],
-    data_config: dict,
-    max_workers: int = STARTUP_MAX_WORKERS,
-):
-    """Concurrently load startup datasets while isolating non-core provider failures."""
-    worker_count = max(1, min(max_workers, STARTUP_MAX_WORKERS))
-    load_timestamps: Dict[str, str] = {}
-
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        futures = {
-            "census": executor.submit(
-                load_census_data,
-                data_config["lodes_xwalk_url"],
-                data_config["lodes_start_wac_url"],
-                data_config["lodes_end_wac_url"],
-                data_config["tiger_tract_url"],
-            ),
-            "acs": executor.submit(
-                load_acs_home_values,
-                data_config["acs_api_url"],
-                data_config["acs_year"],
-                timeout_seconds=data_config["acs_timeout_seconds"],
-                has_api_key=bool(data_config["census_api_key"]),
-                _api_key=data_config["census_api_key"],
-            ),
-            "qct": executor.submit(load_federal_boundaries, "QCT", data_config["qct_service_url"]),
-            "oz": executor.submit(load_federal_boundaries, "OZ", data_config["oz_service_url"]),
-            "infra": executor.submit(load_osm_regional, region_query),
-        }
-        if selected_region == "Pittsburgh":
-            futures["permits"] = executor.submit(
-                load_permit_data,
-                data_config["wprdc_url"],
-                data_config["wprdc_resource_id"],
-            )
-
-        gdf_base, load_timestamps["census"] = futures["census"].result()
-
-        try:
-            acs_result = futures["acs"].result()
-            if not isinstance(acs_result, dict):
-                raise TypeError("Unexpected ACS response format")
-        except (
-            ExternalDataError,
-            requests.RequestException,
-            RuntimeError,
-            OSError,
-            ValueError,
-            TypeError,
-            KeyError,
-        ) as exc:
-            acs_result = {
-                "data": pd.DataFrame(columns=["GEOID", "acs_home_value"]),
-                "status": "fallback",
-                "error": f"Failed to load Census ACS API ({exc.__class__.__name__}).",
-                "loaded_at": _utc_now_str(),
-                "acs_year": data_config["acs_year"],
-                "source_url": data_config["acs_api_url"],
-            }
-
-        def _safe_gdf_with_timestamp(key: str):
-            if key not in futures:
-                return gpd.GeoDataFrame(), None
-            try:
-                result = futures[key].result()
-                if isinstance(result, tuple) and len(result) == 2:
-                    gdf, ts = result
-                    return (gdf if isinstance(gdf, gpd.GeoDataFrame) else gpd.GeoDataFrame()), ts
-                if isinstance(result, gpd.GeoDataFrame):
-                    return result, _utc_now_str()
-            except Exception:
-                logger.warning("Optional startup dataset '%s' failed to load", key, exc_info=True)
-            return gpd.GeoDataFrame(), _utc_now_str()
-
-        gdf_qct, load_timestamps["qct"] = _safe_gdf_with_timestamp("qct")
-        gdf_oz, load_timestamps["oz"] = _safe_gdf_with_timestamp("oz")
-        gdf_permits, permits_ts = _safe_gdf_with_timestamp("permits")
-        if permits_ts is not None:
-            load_timestamps["permits"] = permits_ts
-
-        try:
-            infra_res = futures["infra"].result()
-            gdf_infra = infra_res if isinstance(infra_res, gpd.GeoDataFrame) else gpd.GeoDataFrame()
-        except Exception:
-            logger.warning("Regional OpenStreetMap startup query failed", exc_info=True)
-            gdf_infra = gpd.GeoDataFrame()
-
-    return gdf_base, acs_result, gdf_qct, gdf_oz, gdf_permits, gdf_infra, load_timestamps
 
 
 def format_signed_int(value: Any) -> str:
@@ -1392,7 +1773,7 @@ def score_investment_risk(
     return scored, gdf_high_opp, gdf_high_risk
 
 
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=86400, show_spinner=False)
 def load_scored_core_data(
     xwalk_url: str,
     start_wac_url: str,
@@ -1406,22 +1787,79 @@ def load_scored_core_data(
     oz_service_url: str,
     _api_key: str = "",
 ):
-    gdf_base, census_loaded_at = load_census_data(
-        xwalk_url,
-        start_wac_url,
-        end_wac_url,
-        tiger_tract_url,
-    )
-    acs_result = load_acs_home_values(
-        acs_api_url,
-        acs_year,
-        timeout_seconds=acs_timeout_seconds,
-        has_api_key=has_api_key,
-        _api_key=_api_key,
-    )
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        fut_census = executor.submit(
+            load_census_data,
+            xwalk_url,
+            start_wac_url,
+            end_wac_url,
+            tiger_tract_url,
+        )
+        fut_acs = executor.submit(
+            load_acs_home_values,
+            acs_api_url,
+            acs_year,
+            timeout_seconds=acs_timeout_seconds,
+            has_api_key=has_api_key,
+            _api_key=_api_key,
+        )
+        fut_qct = executor.submit(load_federal_boundaries, "QCT", qct_service_url)
+        fut_oz = executor.submit(load_federal_boundaries, "OZ", oz_service_url)
+
+        gdf_base, census_loaded_at = fut_census.result()
+        try:
+            acs_result = fut_acs.result()
+            if not isinstance(acs_result, dict):
+                raise TypeError("Unexpected ACS response format")
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("ACS core loader failed; falling back: %s", exc)
+            acs_result = {
+                "data": pd.DataFrame(columns=["GEOID", "acs_home_value"]),
+                "status": "fallback",
+                "error": f"Failed to load Census ACS API ({exc.__class__.__name__}).",
+                "loaded_at": _utc_now_str(),
+                "acs_year": acs_year,
+                "source_url": acs_api_url,
+            }
+        try:
+            gdf_qct, qct_loaded_at, _ = _unwrap_loader_result(
+                fut_qct.result(),
+                "HUD Low-Income Qualified Census Tracts (QCT)",
+            )
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("QCT core loader failed: %s", exc)
+            gdf_qct, qct_loaded_at = gpd.GeoDataFrame(), _utc_now_str()
+        try:
+            gdf_oz, oz_loaded_at, _ = _unwrap_loader_result(
+                fut_oz.result(),
+                "Federal Opportunity Zones",
+            )
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("OZ core loader failed: %s", exc)
+            gdf_oz, oz_loaded_at = gpd.GeoDataFrame(), _utc_now_str()
+
     gdf_merged = merge_acs_home_values(gdf_base, acs_result, acs_year)
-    gdf_qct, qct_loaded_at = load_federal_boundaries("QCT", qct_service_url)
-    gdf_oz, oz_loaded_at = load_federal_boundaries("OZ", oz_service_url)
     gdf_scored, gdf_high_opp, gdf_high_risk = score_investment_risk(gdf_merged, gdf_qct, gdf_oz)
     timestamps = {
         "census": census_loaded_at,
@@ -1431,7 +1869,7 @@ def load_scored_core_data(
     return gdf_scored, gdf_qct, gdf_oz, gdf_high_opp, gdf_high_risk, acs_result, timestamps
 
 
-def fetch_tract_osm_features(tract_geom) -> gpd.GeoDataFrame:
+def fetch_tract_osm_features(tract_geom) -> dict:
     """Buffer a tract polygon by 500 meters and fetch tract-level OpenStreetMap amenities."""
     buffered_wkt = (
         gpd.GeoSeries([tract_geom], crs="EPSG:4326")
@@ -1933,6 +2371,102 @@ def serialize_base_tracts_geojson(
     return projected.to_json(drop_id=True)
 
 
+def _format_health_badge(layer_status: Optional[dict], default_label: str = "Healthy") -> str:
+    """Format a concise per-layer health status cell for the Data Sources table."""
+    if not isinstance(layer_status, dict):
+        return f"✅ {default_label}"
+    status = layer_status.get("status", "ok")
+    count = int(layer_status.get("record_count") or 0)
+    if status == "ok":
+        return f"✅ Healthy ({count:,} features)"
+    if status == "skipped":
+        return "⏭️ Not applicable for selected view"
+    reason = (layer_status.get("error") or "Layer unavailable").rstrip(".")
+    return f"⚠️ Degraded: {reason}"
+
+
+def build_data_sources_table(
+    config: dict,
+    load_timestamps: dict,
+    acs_result: dict,
+    layer_statuses: Optional[dict] = None,
+) -> pd.DataFrame:
+    """Build the Data Sources table including snapshot vintages, timestamps, and per-layer health."""
+    statuses = layer_statuses or {}
+    qct_status = statuses.get("qct")
+    oz_status = statuses.get("oz")
+    permits_status = statuses.get("permits")
+    osm_status = statuses.get("osm")
+
+    acs_live = acs_result.get("status") == "live"
+    acs_health = (
+        "✅ Healthy (Live ACS API)"
+        if acs_live
+        else f"⚠️ Degraded: {(acs_result.get('error') or 'Proxy fallback active').rstrip('.')}"
+    )
+
+    return pd.DataFrame(
+        [
+            {
+                "Dataset": "U.S. Census LODES8 Workplace Area Characteristics (Jobs & High-Wage)",
+                "Health Status": "✅ Healthy",
+                "Active Vintage": f"{config['lodes_start_year']}-{config['lodes_end_year']}",
+                "Loaded At": load_timestamps.get("census", "Not loaded"),
+                "Endpoint / Source": config["lodes_end_wac_url"],
+            },
+            {
+                "Dataset": "U.S. Census TIGER/Line Census Tracts (Pennsylvania)",
+                "Health Status": "✅ Healthy",
+                "Active Vintage": config["tiger_year"],
+                "Loaded At": load_timestamps.get("census", "Not loaded"),
+                "Endpoint / Source": config["tiger_tract_url"],
+            },
+            {
+                "Dataset": "U.S. Census ACS 5-Year (B25077_001E Median Home Value)",
+                "Health Status": acs_health,
+                "Active Vintage": config["acs_year"],
+                "Loaded At": acs_result.get("loaded_at", "Not loaded"),
+                "Endpoint / Source": config["acs_api_url"],
+            },
+            {
+                "Dataset": "HUD Low-Income Qualified Census Tracts",
+                "Health Status": _format_health_badge(qct_status),
+                "Active Vintage": (qct_status or {}).get("vintage") or config["qct_vintage"],
+                "Loaded At": (qct_status or {}).get("loaded_at")
+                or load_timestamps.get("qct", "Not loaded"),
+                "Endpoint / Source": (qct_status or {}).get("source") or config["qct_service_url"],
+            },
+            {
+                "Dataset": "Federal Opportunity Zones",
+                "Health Status": _format_health_badge(oz_status),
+                "Active Vintage": (oz_status or {}).get("vintage")
+                or config.get("oz_vintage", "2018 Designation"),
+                "Loaded At": (oz_status or {}).get("loaded_at")
+                or load_timestamps.get("oz", "Not loaded"),
+                "Endpoint / Source": (oz_status or {}).get("source") or config["oz_service_url"],
+            },
+            {
+                "Dataset": "Western PA Regional Data Center Commercial Building Permits (Pittsburgh)",
+                "Health Status": _format_health_badge(permits_status),
+                "Active Vintage": (permits_status or {}).get("vintage")
+                or config.get("wprdc_vintage", f"Resource {config['wprdc_resource_id']}"),
+                "Loaded At": (permits_status or {}).get("loaded_at")
+                or load_timestamps.get("permits", "Pittsburgh (Allegheny County) only"),
+                "Endpoint / Source": (permits_status or {}).get("source") or config["wprdc_url"],
+            },
+            {
+                "Dataset": "OpenStreetMap Infrastructure & Amenities (Overpass API)",
+                "Health Status": _format_health_badge(osm_status),
+                "Active Vintage": (osm_status or {}).get("vintage") or "Live Overpass API",
+                "Loaded At": (osm_status or {}).get("loaded_at")
+                or load_timestamps.get("osm", "On demand"),
+                "Endpoint / Source": (osm_status or {}).get("source")
+                or "Live OpenStreetMap (Region / Tract-scoped)",
+            },
+        ]
+    )
+
+
 def build_phase_timeline_chart(timeline_df: pd.DataFrame) -> alt.LayerChart:
     """Build a multi-series Altair chart using color, strokeDash, point shapes, and text labels (WCAG 1.4.1)."""
     series_order = [
@@ -2030,59 +2564,27 @@ def render_methodology_expander(
     acs_result: dict,
     verified_tracts_count: int,
     total_tracts_count: int,
+    layer_statuses: Optional[dict] = None,
 ) -> None:
     """Render the collapsible Data Sources and Assumptions expander with proxy and I-O disclosures."""
     with st.expander("Data Sources and Assumptions (Methodology)", expanded=False):
         render_heading(
-            "1. Active Dataset Vintages, Endpoints & Cache Freshness", level=3, visual_level=4
+            "1. Active Dataset Vintages, Snapshot Provenance & Layer Health",
+            level=3,
+            visual_level=4,
         )
         st.markdown(
-            f"All remote data loaders use `@st.cache_data(ttl={config['cache_ttl_seconds']})` "
-            "(24-hour automatic refresh) so switching cities never re-downloads Census job or tract files. "
-            "Endpoints can be overridden via environment variables or Streamlit secrets."
+            f"HUD QCT, Federal Opportunity Zones, and Pittsburgh Commercial Building Permits are served from "
+            f"validated Parquet snapshots tracked in `data/data_manifest.json` so map startup never depends on "
+            f"fragile third-party APIs. Remote loaders use `@st.cache_data(ttl={config['cache_ttl_seconds']})` "
+            "(24-hour automatic refresh)."
         )
 
-        sources_df = pd.DataFrame(
-            [
-                {
-                    "Dataset": "U.S. Census LODES8 Workplace Area Characteristics (Jobs & High-Wage)",
-                    "Active Vintage": f"{config['lodes_start_year']}\u2013{config['lodes_end_year']}",
-                    "Endpoint / Source": config["lodes_end_wac_url"],
-                    "Loaded At": load_timestamps.get("census", "Not loaded"),
-                },
-                {
-                    "Dataset": "U.S. Census TIGER/Line Census Tracts (Pennsylvania)",
-                    "Active Vintage": config["tiger_year"],
-                    "Endpoint / Source": config["tiger_tract_url"],
-                    "Loaded At": load_timestamps.get("census", "Not loaded"),
-                },
-                {
-                    "Dataset": "U.S. Census ACS 5-Year (B25077_001E Median Home Value)",
-                    "Active Vintage": config["acs_year"],
-                    "Endpoint / Source": config["acs_api_url"],
-                    "Loaded At": acs_result.get("loaded_at", "Not loaded"),
-                },
-                {
-                    "Dataset": "HUD Low-Income Qualified Census Tracts",
-                    "Active Vintage": config["qct_vintage"],
-                    "Endpoint / Source": config["qct_service_url"],
-                    "Loaded At": load_timestamps.get("qct", "Not loaded"),
-                },
-                {
-                    "Dataset": "Federal Opportunity Zones",
-                    "Active Vintage": "Active ArcGIS FeatureServer",
-                    "Endpoint / Source": config["oz_service_url"],
-                    "Loaded At": load_timestamps.get("oz", "Not loaded"),
-                },
-                {
-                    "Dataset": "Western PA Regional Data Center Commercial Building Permits (Pittsburgh)",
-                    "Active Vintage": f"Resource {config['wprdc_resource_id']}",
-                    "Endpoint / Source": config["wprdc_url"],
-                    "Loaded At": load_timestamps.get(
-                        "permits", "Pittsburgh (Allegheny County) only"
-                    ),
-                },
-            ]
+        sources_df = build_data_sources_table(
+            config=config,
+            load_timestamps=load_timestamps,
+            acs_result=acs_result,
+            layer_statuses=layer_statuses,
         )
         st.dataframe(sources_df, width="stretch", hide_index=True)
         render_accessible_table(
@@ -2317,32 +2819,131 @@ def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
     )
     if uploaded_file is not None:
         raw_bytes = uploaded_file.getvalue()
-        file_digest = hashlib.sha256(raw_bytes).hexdigest()
-        if st.session_state.get("last_imported_scenario_digest") != file_digest:
-            st.session_state["last_imported_scenario_digest"] = file_digest
-            try:
-                raw_text = raw_bytes.decode("utf-8")
-                updated_snaps, imported_names, import_warnings = import_scenarios_json(
-                    raw_text, st.session_state.scenario_snapshots
-                )
-                st.session_state.scenario_snapshots = updated_snaps
-                if imported_names:
-                    st.session_state["scenario_import_feedback"] = (
-                        "success",
-                        f"Restored {len(imported_names)} scenario snapshot(s): {', '.join(imported_names)}.",
+        if len(raw_bytes) > MAX_IMPORT_BYTES:
+            st.error(
+                f"Could not import scenario bundle: file size ({len(raw_bytes):,} bytes) "
+                f"exceeds the maximum allowed size of {MAX_IMPORT_BYTES:,} bytes."
+            )
+        else:
+            file_digest = hashlib.sha256(raw_bytes).hexdigest()
+            if st.session_state.get("last_imported_scenario_digest") != file_digest:
+                st.session_state["last_imported_scenario_digest"] = file_digest
+                try:
+                    raw_text = raw_bytes.decode("utf-8")
+                    updated_snaps, imported_names, import_warnings = import_scenarios_json(
+                        raw_text, st.session_state.scenario_snapshots
                     )
-                elif import_warnings:
-                    st.session_state["scenario_import_feedback"] = (
-                        "warning",
-                        " ".join(import_warnings),
-                    )
-                if imported_names and import_warnings:
-                    st.session_state["scenario_import_warnings"] = import_warnings
-                else:
-                    st.session_state["scenario_import_warnings"] = []
-                st.rerun()
-            except (UnicodeDecodeError, ValueError) as exc:
-                st.error(f"Could not import scenario bundle: {exc}")
+                    st.session_state.scenario_snapshots = updated_snaps
+                    if imported_names:
+                        st.session_state["scenario_import_feedback"] = (
+                            "success",
+                            f"Restored {len(imported_names)} scenario snapshot(s): {', '.join(imported_names)}.",
+                        )
+                    elif import_warnings:
+                        st.session_state["scenario_import_feedback"] = (
+                            "warning",
+                            " ".join(import_warnings),
+                        )
+                    if imported_names and import_warnings:
+                        st.session_state["scenario_import_warnings"] = import_warnings
+                    else:
+                        st.session_state["scenario_import_warnings"] = []
+                    st.rerun()
+                except (UnicodeDecodeError, ValueError) as exc:
+                    st.error(f"Could not import scenario bundle: {exc}")
+
+
+@st.cache_data(ttl=86400)
+def load_census_snapshot(snapshot_id: str, file_name: str) -> Tuple[gpd.GeoDataFrame, str]:
+    """Load prebuilt versioned GeoParquet snapshot for PA Census tracts, LODES8, and ACS B25077."""
+    source = "Census LODES & TIGER/Line"
+    snapshot_path = DATA_DIR / file_name
+    try:
+        gdf_mapped = gpd.read_parquet(snapshot_path)
+        gdf_mapped["GEOID"] = gdf_mapped["GEOID"].astype(str)
+        for col in ["job_growth", "high_wage_growth", "baseline_jobs"]:
+            gdf_mapped[col] = gdf_mapped[col].fillna(0)
+        if "median_home_value" not in gdf_mapped.columns:
+            gdf_mapped["median_home_value"] = np.nan
+        gdf_mapped["home_value_is_verified"] = gdf_mapped["median_home_value"].notna() & (
+            gdf_mapped["median_home_value"] > 0
+        )
+        gdf_mapped["home_value_display"] = gdf_mapped["median_home_value"].apply(format_home_value)
+        if gdf_mapped.empty:
+            raise CensusDataError(
+                source, "Core Pennsylvania Census tract snapshot returned an empty dataset."
+            )
+        return gdf_mapped, snapshot_id
+    except CensusDataError:
+        raise
+    except Exception as exc:
+        raise CensusDataError(
+            source,
+            "Unable to load core Pennsylvania Census tract and employment snapshot right now. Please retry.",
+        ) from exc
+
+
+@st.cache_data(ttl=86400)
+def load_federal_boundaries_snapshot(
+    layer_type: str, snapshot_id: str, file_name: str
+) -> Tuple[gpd.GeoDataFrame, str]:
+    """Load prebuilt versioned GeoParquet snapshot for HUD QCT or Federal OZ boundaries."""
+    source = (
+        "HUD Qualified Census Tracts (QCT)" if layer_type == "QCT" else "Federal Opportunity Zones"
+    )
+    snapshot_path = DATA_DIR / file_name
+    try:
+        if not snapshot_path.exists():
+            raise FederalBoundaryError(source, f"{source} snapshot file is unavailable.")
+        gdf = gpd.read_parquet(snapshot_path)
+        return gdf, snapshot_id
+    except FederalBoundaryError:
+        raise
+    except Exception as exc:
+        raise FederalBoundaryError(source, f"{source} snapshot could not be read.") from exc
+
+
+def fetch_census_snapshot_with_status(snapshot_id: str, file_name: str) -> Dict[str, Any]:
+    source = "Census LODES & TIGER/Line"
+    try:
+        gdf, loaded_at = load_census_snapshot(snapshot_id, file_name)
+        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=loaded_at)
+    except ExternalDataError as exc:
+        return make_fetch_status(
+            source=exc.source, data=None, status=exc.status, message=exc.user_message
+        )
+    except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
+        return make_fetch_status(
+            source=source,
+            data=None,
+            status="unavailable",
+            message="Core Pennsylvania Census tract and employment snapshot could not be loaded right now.",
+        )
+
+
+def fetch_federal_boundaries_snapshot_with_status(
+    layer_type: str, snapshot_id: str, file_name: str
+) -> Dict[str, Any]:
+    source = (
+        "HUD Qualified Census Tracts (QCT)" if layer_type == "QCT" else "Federal Opportunity Zones"
+    )
+    try:
+        gdf, loaded_at = load_federal_boundaries_snapshot(layer_type, snapshot_id, file_name)
+        return make_fetch_status(source=source, data=gdf, status="ok", loaded_at=loaded_at)
+    except ExternalDataError as exc:
+        return make_fetch_status(
+            source=exc.source,
+            data=gpd.GeoDataFrame(),
+            status=exc.status,
+            message=exc.user_message,
+        )
+    except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
+        return make_fetch_status(
+            source=source,
+            data=gpd.GeoDataFrame(),
+            status="unavailable",
+            message=f"{source} snapshot could not be loaded right now.",
+        )
 
 
 def main() -> None:
@@ -2414,6 +3015,35 @@ def main() -> None:
                     st.session_state["econ_tract_selector"] = resolved_geoid
                 st.session_state.last_region = selected_region
 
+            _, _, qct_status = _unwrap_loader_result(
+                load_federal_boundaries("QCT", data_config["qct_service_url"]),
+                "HUD Low-Income Qualified Census Tracts (QCT)",
+            )
+            _, _, oz_status = _unwrap_loader_result(
+                load_federal_boundaries("OZ", data_config["oz_service_url"]),
+                "Federal Opportunity Zones",
+            )
+
+            if selected_region == "Pittsburgh":
+                gdf_permits, load_timestamps["permits"], permit_status = _unwrap_loader_result(
+                    load_permit_data(data_config["wprdc_url"], data_config["wprdc_resource_id"]),
+                    "Pittsburgh Commercial Building Permits (WPRDC)",
+                )
+            else:
+                gdf_permits = gpd.GeoDataFrame()
+                permit_status = make_layer_status(
+                    "Pittsburgh Commercial Building Permits (WPRDC)",
+                    gdf_permits,
+                    status="skipped",
+                    loaded_at="Pittsburgh (Allegheny County) only",
+                    source=data_config["wprdc_url"],
+                    vintage=data_config.get("wprdc_vintage", "Pittsburgh only"),
+                )
+
+            gdf_infra, load_timestamps["osm"], osm_status = _unwrap_loader_result(
+                load_osm_regional(region_query),
+                "OpenStreetMap Amenities (Regional)",
+            )
             if not gdf_mapped.empty and (
                 gdf_infra.empty
                 or not tract_matches_region(str(st.session_state.selected_geoid), region_cfg)
@@ -2422,7 +3052,24 @@ def main() -> None:
                     gdf_mapped["GEOID"].astype(str) == str(st.session_state.selected_geoid)
                 ]
                 if not active_row.empty:
-                    gdf_infra = fetch_tract_osm_features(active_row.geometry.iloc[0])
+                    tract_osm_gdf, tract_osm_ts, tract_osm_status = _unwrap_loader_result(
+                        fetch_tract_osm_features(active_row.geometry.iloc[0]),
+                        "OpenStreetMap Amenities (Tract)",
+                    )
+                    gdf_infra = tract_osm_gdf
+                    load_timestamps["osm"] = tract_osm_ts
+                    if (
+                        osm_status.get("status") != "degraded"
+                        or tract_osm_status.get("status") == "ok"
+                    ):
+                        osm_status = tract_osm_status
+
+            layer_statuses = {
+                "qct": qct_status,
+                "oz": oz_status,
+                "permits": permit_status,
+                "osm": osm_status,
+            }
         except Exception:
             logger.exception("Failed to load core Pennsylvania economic datasets")
             render_data_load_error_banner(
@@ -2456,6 +3103,10 @@ def main() -> None:
             "the Tract Inspector, and the Local Host Impact tab. "
             "See **Data Sources and Assumptions** below for the proxy formula."
         )
+
+    layer_health_warning = format_layer_health_warning(list(layer_statuses.values()))
+    if layer_health_warning:
+        st.warning(layer_health_warning)
 
     # --- SEARCHABLE SIDEBAR TRACT SELECTOR (SYNCED WITH selected_geoid) ---
     sidebar_tract_options = (
@@ -3088,7 +3739,18 @@ def main() -> None:
         # Verify loaded OSM regional cache matches the selected tract's county before intersecting
         active_geom = selected_row.geometry.iloc[0]
         if gdf_infra.empty or not tract_matches_region(primary_geoid, region_cfg):
-            tract_infra = fetch_tract_osm_features(active_geom)
+            tract_infra, tract_osm_ts, tract_osm_status = _unwrap_loader_result(
+                fetch_tract_osm_features(active_geom),
+                "OpenStreetMap Amenities (Tract)",
+            )
+            load_timestamps["osm"] = tract_osm_ts
+            layer_statuses["osm"] = tract_osm_status
+            if tract_osm_status.get("status") in ("degraded", "unavailable"):
+                st.warning(
+                    f"**OpenStreetMap tract overlay degraded:** "
+                    f"{tract_osm_status.get('error') or 'Unable to fetch nearby amenities.'} "
+                    "The map remains interactive; see **Data Sources and Assumptions** below."
+                )
         else:
             tract_infra = gdf_infra
 
@@ -3113,56 +3775,17 @@ def main() -> None:
         else:
             trend_word, trend_color = "Rapid Economic Expansion", "green"
 
-        has_med = any(
-            x in detected_features for x in ["Hospital", "Clinic", "Dentist", "Doctors", "Pharmacy"]
-        )
-        has_food = any(x in detected_features for x in ["Supermarket", "Convenience", "Mall"])
-        has_edu = any(x in detected_features for x in ["University", "College"])
-        has_fin = any(x in detected_features for x in ["Bank"])
-
-        if base_j > 3000:
-            if has_med and not has_edu:
-                likely_anchor, dream_anchor = (
-                    "Medium / Regional-Scale College / University",
-                    "Large / Enterprise Mega-Scale Tech Campus",
-                )
-            elif has_edu and not has_med:
-                likely_anchor, dream_anchor = (
-                    "Medium / Regional Hospital",
-                    "Large / Enterprise Mega-Scale Advanced Manufacturing",
-                )
-            else:
-                likely_anchor, dream_anchor = (
-                    "Medium / Regional Bus Rapid Transit (BRT)",
-                    "Large / Enterprise Smart Freight Corridor",
-                )
-        elif base_j > 800:
-            if has_food and has_fin:
-                likely_anchor, dream_anchor = (
-                    "Small / Community-Scale Childcare Facility",
-                    "Medium / Regional Hospital",
-                )
-            elif has_food and not has_fin:
-                likely_anchor, dream_anchor = (
-                    "Small / Community-Scale Bank",
-                    "Medium / Regional-Scale Tech / R&D Campus",
-                )
-            else:
-                likely_anchor, dream_anchor = (
-                    "Small / Community-Scale Grocery Store",
-                    "Large / Enterprise Mega-Scale Hospital",
-                )
-        else:
-            if has_food:
-                likely_anchor, dream_anchor = (
-                    "Small / Community EV Charging Hub",
-                    "Medium / Regional-Scale Advanced Manufacturing",
-                )
-            else:
-                likely_anchor, dream_anchor = (
-                    "Small / Community-Scale Childcare",
-                    "Small / Community-Scale Bank",
-                )
+        likely_anchor, dream_anchor = recommend_tract_anchors(base_j, detected_features)
+        current_mods = list(st.session_state.tract_modifications.get(primary_geoid, []))
+        multiselect_key = f"sim_anchors_{primary_geoid}"
+        synced_mods_key = f"_sim_anchors_synced_{primary_geoid}"
+        valid_current_mods = [anchor for anchor in current_mods if anchor in FEATURE_OPTIONS]
+        if (
+            multiselect_key not in st.session_state
+            or st.session_state.get(synced_mods_key) != valid_current_mods
+        ):
+            st.session_state[multiselect_key] = list(valid_current_mods)
+            st.session_state[synced_mods_key] = list(valid_current_mods)
 
         col_info, col_controls = st.columns([1, 1.2])
 
@@ -3198,35 +3821,110 @@ def main() -> None:
                         "*No major commercial anchors detected via OpenStreetMap in this census tract.*"
                     ]
                 )
-            st.success(f"**Suggested Next Anchor (Based on Local Amenity Gaps):** {likely_anchor}")
-            st.info(f"**Long-Term Catalyst Scenario:** {dream_anchor}")
+
+            likely_applied = likely_anchor in current_mods
+            dream_applied = dream_anchor in current_mods
+
+            likely_callout_col, likely_btn_col = st.columns([1.5, 1], vertical_alignment="center")
+            with likely_callout_col:
+                st.success(
+                    f"**Suggested Next Anchor (Based on Local Amenity Gaps):** {likely_anchor}"
+                )
+            with likely_btn_col:
+                apply_likely_clicked = st.button(
+                    "Already Applied" if likely_applied else "Apply Next Anchor",
+                    key=f"apply_next_anchor_{primary_geoid}",
+                    type="primary" if not likely_applied else "secondary",
+                    disabled=likely_applied,
+                    width="stretch",
+                    help=(
+                        f"'{likely_anchor}' is already deployed in {selected_display_name}."
+                        if likely_applied
+                        else f"Add '{likely_anchor}' to {selected_display_name} (GEOID {primary_geoid})."
+                    ),
+                )
+
+            dream_callout_col, dream_btn_col = st.columns([1.5, 1], vertical_alignment="center")
+            with dream_callout_col:
+                st.info(f"**Long-Term Catalyst Scenario:** {dream_anchor}")
+            with dream_btn_col:
+                apply_dream_clicked = st.button(
+                    "Already Applied" if dream_applied else "Apply Catalyst Scenario",
+                    key=f"apply_catalyst_scenario_{primary_geoid}",
+                    disabled=dream_applied,
+                    width="stretch",
+                    help=(
+                        f"'{dream_anchor}' is already deployed in {selected_display_name}."
+                        if dream_applied
+                        else f"Add '{dream_anchor}' to {selected_display_name} (GEOID {primary_geoid})."
+                    ),
+                )
+
+            if apply_likely_clicked:
+                updated, _ = apply_recommended_anchor(
+                    st.session_state.tract_modifications,
+                    primary_geoid,
+                    likely_anchor,
+                )
+                st.session_state.pop(synced_mods_key, None)
+                status_msg = (
+                    f"Applied '{likely_anchor}' to {selected_display_name} (GEOID {primary_geoid}) "
+                    f"with {len(updated)} deployed anchor(s)."
+                )
+                st.session_state.sim_status_message = status_msg
+                queue_live_announcement("econ_pending_sim_status", status_msg)
+                st.rerun()
+
+            if apply_dream_clicked:
+                updated, _ = apply_recommended_anchor(
+                    st.session_state.tract_modifications,
+                    primary_geoid,
+                    dream_anchor,
+                )
+                st.session_state.pop(synced_mods_key, None)
+                status_msg = (
+                    f"Applied '{dream_anchor}' to {selected_display_name} (GEOID {primary_geoid}) "
+                    f"with {len(updated)} deployed anchor(s)."
+                )
+                st.session_state.sim_status_message = status_msg
+                queue_live_announcement("econ_pending_sim_status", status_msg)
+                st.rerun()
 
         with col_controls:
-            current_mods = st.session_state.tract_modifications.get(primary_geoid, [])
             with st.form(key=f"sim_form_{primary_geoid}"):
                 selected_adds = st.multiselect(
                     "Select Anchors to Deploy:",
                     options=FEATURE_OPTIONS,
-                    default=current_mods,
+                    key=multiselect_key,
                     help="Pick one or more civic, commercial, or transit investments to simulate in this tract.",
                 )
                 c1, c2 = st.columns([1, 1])
-                run_sim = c1.form_submit_button("Load Simulation")
-                clear_sim = c2.form_submit_button("Clear Tract")
+                run_sim = c1.form_submit_button("Load Simulation", width="stretch")
+                clear_sim = c2.form_submit_button("Clear Tract", width="stretch")
 
             if run_sim:
-                st.session_state.tract_modifications[primary_geoid] = list(selected_adds)
-                st.session_state.sim_status_message = (
+                updated_adds = list(selected_adds)
+                st.session_state.tract_modifications[primary_geoid] = updated_adds
+                st.session_state[synced_mods_key] = list(updated_adds)
+                status_msg = (
                     f"Simulation loaded for {selected_display_name} (GEOID {primary_geoid}) "
-                    f"with {len(selected_adds)} deployed anchor(s)."
+                    f"with {len(updated_adds)} deployed anchor(s)."
                 )
+                st.session_state.sim_status_message = status_msg
+                queue_live_announcement("econ_pending_sim_status", status_msg)
                 st.rerun()
             if clear_sim:
                 st.session_state.tract_modifications[primary_geoid] = []
-                st.session_state.sim_status_message = (
+                st.session_state.pop(synced_mods_key, None)
+                status_msg = (
                     f"Simulation cleared for {selected_display_name} (GEOID {primary_geoid})."
                 )
+                st.session_state.sim_status_message = status_msg
+                queue_live_announcement("econ_pending_sim_status", status_msg)
                 st.rerun()
+
+            if st.session_state.sim_status_message:
+                st.caption(st.session_state.sim_status_message)
 
             # --- IN-SESSION SCENARIO SNAPSHOT CONTROLS ---
             render_heading("Scenario Snapshots", level=3, emoji="💾")
@@ -3597,6 +4295,7 @@ def main() -> None:
         acs_result=acs_result,
         verified_tracts_count=verified_tracts_count,
         total_tracts_count=total_tracts_count,
+        layer_statuses=layer_statuses,
     )
 
 
