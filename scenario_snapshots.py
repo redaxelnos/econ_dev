@@ -5,7 +5,9 @@ side-by-side comparison deltas, and CSV/JSON serialization for PA Economic Gap A
 from __future__ import annotations
 
 import copy
+import html
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -17,9 +19,11 @@ from simulation_utils import (
     build_spillover_spatial_lookup,
     compute_spillover_halo,
     compute_tract_io_projection,
+    sanitize_dataframe_for_csv,
 )
 
 SCENARIO_SCHEMA_VERSION = "1.0"
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 # Ordered core I-O metrics for side-by-side comparison and delta computation.
 COMPARISON_METRIC_SPECS: List[Tuple[str, str]] = [
@@ -47,17 +51,41 @@ def _utc_now_iso() -> str:
 def normalize_tract_modifications(
     tract_modifications: Optional[Dict[str, Iterable[str]]],
 ) -> Dict[str, List[str]]:
-    """Return a deep-copied dict of {geoid_str: [anchor, ...]} omitting empty lists."""
+    """Return a deep-copied dict of {geoid_str: [anchor, ...]} containing only IO_MATRIX anchors."""
     if not isinstance(tract_modifications, dict):
         return {}
     normalized: Dict[str, List[str]] = {}
     for geoid, anchors in tract_modifications.items():
         if not anchors:
             continue
-        cleaned = [str(a) for a in anchors if str(a).strip()]
+        cleaned = [
+            anchor_str
+            for a in anchors
+            if (anchor_str := str(a)) and anchor_str.strip() and anchor_str in IO_MATRIX
+        ]
         if cleaned:
             normalized[str(geoid)] = list(cleaned)
     return copy.deepcopy(normalized)
+
+
+def build_intervention_marker_labels(
+    tract_label: str,
+    mods: Iterable[str],
+) -> Tuple[str, str, str]:
+    """Return ``(popup_html, tooltip_html, alt_text)`` for a Folium intervention marker.
+
+    ``popup_html`` and ``tooltip_html`` escape ``tract_label`` and every anchor name
+    with ``html.escape(..., quote=True)`` so Folium never renders untrusted HTML.
+    ``alt_text`` remains plain text for Leaflet's JSON-encoded ``alt`` option.
+    """
+    raw_label = str(tract_label)
+    raw_mods = [str(mod) for mod in mods]
+    safe_label = html.escape(raw_label, quote=True)
+    safe_mods = ", ".join(html.escape(mod, quote=True) for mod in raw_mods)
+    popup_html = f"{safe_label}: {safe_mods}"
+    tooltip_html = f"Simulated intervention marker for {safe_label}: {safe_mods}"
+    alt_text = f"Simulated intervention marker for {raw_label}: {', '.join(raw_mods)}"
+    return popup_html, tooltip_html, alt_text
 
 
 def save_scenario_snapshot(
@@ -178,8 +206,6 @@ def compute_scenario_portfolio(
             gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
         )
         proj = compute_tract_io_projection(geoid, row_data, anchors, halo_info)
-        row_data = row_df.iloc[0]
-        proj = compute_tract_io_projection(geoid, row_data, anchors)
 
         tract_total_stabilized = round(
             float(proj["primary_jobs_created"]) + float(proj["halo_total_jobs"]), 2
@@ -360,7 +386,7 @@ def export_comparison_csv(comparison_records: List[Dict[str, Any]]) -> str:
     """Serialize scenario comparison records (totals + deltas) to a UTF-8 CSV string."""
     if not comparison_records:
         return ""
-    df = pd.DataFrame(comparison_records)
+    df = sanitize_dataframe_for_csv(pd.DataFrame(comparison_records))
     return df.to_csv(index=False)
 
 
@@ -460,17 +486,19 @@ def import_scenarios_json(
                 anchor_str = str(anchor)
                 if anchor_str not in IO_MATRIX:
                     unknown_anchors.append(anchor_str)
+                    continue
                 valid_list.append(anchor_str)
             if valid_list:
                 cleaned_mods[str(geoid)] = valid_list
 
         if unknown_anchors:
             warnings.append(
-                f"Scenario '{name}' contains unrecognized anchor(s): {', '.join(sorted(set(unknown_anchors)))}."
+                f"Scenario '{name}' skipped unrecognized anchor(s): {', '.join(sorted(set(unknown_anchors)))}."
             )
 
         created_at = item.get("created_at")
-        created_at_str = str(created_at) if created_at else _utc_now_iso()
+        cleaned_created_at = _CONTROL_CHAR_RE.sub("", str(created_at)).strip() if created_at else ""
+        created_at_str = cleaned_created_at or _utc_now_iso()
 
         ok, msg = save_scenario_snapshot(
             updated,

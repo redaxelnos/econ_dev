@@ -1,27 +1,8 @@
-import json
-import os
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
-
-import branca.colormap as cm
-import folium
-import logging
-from pathlib import Path
-
-import streamlit as st
-import pandas as pd
-import geopandas as gpd
-import osmnx as ox
-import folium
-import requests
-import atexit
-import http.cookiejar
 import hashlib
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import branca.colormap as cm
 import folium
@@ -42,11 +23,6 @@ from a11y_controls import (
     render_synced_selectbox,
 )
 from a11y_helpers import (
-    decorative_icon,
-    mount_live_region,
-    render_accessible_table,
-    render_heading,
-    render_viz_summary,
     inject_a11y_styles,
     mount_live_region,
     render_accessible_table,
@@ -56,6 +32,7 @@ from a11y_helpers import (
 )
 from lodes_aggregation import aggregate_wac_chunks, build_xwalk_map
 from scenario_snapshots import (
+    build_intervention_marker_labels,
     build_scenario_comparison,
     delete_scenario_snapshot,
     export_comparison_csv,
@@ -71,38 +48,21 @@ from simulation_utils import (
     build_halo_breakdown_df,
     build_io_breakdown_df,
     build_phase_timeline_df,
-    build_scenario_export_records,
     clamp_value,
     compute_multi_tract_spillover,
     compute_percentile_bounds,
     compute_spillover_halo,
     compute_tract_io_projection,
-    export_scenario_csv,
-    export_scenario_json,
     filter_counterfactual_tracts,
     get_memoized_scenario_exports,
     resolve_region_geoid,
 )
-from simulation_utils import IO_MATRIX
 
 logger = logging.getLogger(__name__)
-
-DATA_DIR = Path(__file__).resolve().parent / "data"
-MANIFEST_PATH = DATA_DIR / "data_manifest.json"
-ACS_UNAVAILABLE_LABEL = "Unavailable (ACS Suppressed)"
 
 # Prevent OpenStreetMap from hanging the cloud server
 ox.settings.timeout = 20
 
-# Prebuilt snapshot manifest paths & ACS suppression label
-DATA_DIR = Path(__file__).resolve().parent / "data"
-MANIFEST_PATH = DATA_DIR / "data_manifest.json"
-ACS_UNAVAILABLE_LABEL = "Unavailable (ACS Suppressed)"
-
-# Cache TTL (24 hours) for all live dataset loaders
-CACHE_TTL_SECONDS = 86400
-
-# Fixed Input-Output (I-O) simulation model factors (disclosed in Data Sources & I-O Methodology Disclosures)
 # Cache TTL (24 hours) for all live dataset loaders
 CACHE_TTL_SECONDS = 86400
 
@@ -251,244 +211,9 @@ REGIONS = {
     },
 }
 
-
-# ---------------------------------------------------------
-# Typed External Data Exceptions (Prevent Caching Failures)
-# ---------------------------------------------------------
-class ExternalDataError(RuntimeError):
-    """Base exception raised by cached data loaders so failures are never cached."""
-
-    def __init__(self, source: str, message: str, status: str = "unavailable") -> None:
-        super().__init__(message)
-        self.source = source
-        self.user_message = message
-        self.status = status
-
-
-class CensusDataError(ExternalDataError):
-    """Raised when core Pennsylvania Census LODES or TIGER data fails to load."""
-
-
-class PermitDataError(ExternalDataError):
-    """Raised when WPRDC commercial permit data fails to load."""
-
-
-class OSMDataError(ExternalDataError):
-    """Raised when OpenStreetMap Overpass/OSMnx queries fail."""
-
-
-class FederalBoundaryError(ExternalDataError):
-    """Raised when ArcGIS QCT or OZ boundary queries fail or paginate partially."""
-
-
 def _utc_now_str() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-
-def _is_osm_empty_response(exc: Exception, ox_module: Any) -> bool:
-    """Return True if an OSMnx exception represents a valid empty query response."""
-    ox_errors = getattr(ox_module, "_errors", None)
-    insufficient_cls = getattr(ox_errors, "InsufficientResponseError", None)
-    if insufficient_cls is not None and isinstance(exc, insufficient_cls):
-        return True
-    return exc.__class__.__name__ == "InsufficientResponseError"
-
-
-def format_home_value(value: Any) -> str:
-    """Format ACS B25077_001E median home value or return an explicit unavailable label."""
-    if value is None or pd.isna(value) or float(value) <= 0:
-        return ACS_UNAVAILABLE_LABEL
-    return f"${int(round(float(value))):,}"
-
-
-def load_manifest() -> dict:
-    """Load snapshot metadata from data/data_manifest.json."""
-    if not MANIFEST_PATH.exists():
-        raise FileNotFoundError(
-            f"Snapshot manifest not found at {MANIFEST_PATH}. "
-            "Run `python scripts/refresh_data.py` to generate Parquet snapshots."
-        )
-    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-
-
-def get_config_value(key: str, default: str = "") -> str:
-    """Resolve a configuration value from environment variables, then Streamlit secrets, then default."""
-    env_val = os.environ.get(key)
-    if env_val is not None and str(env_val).strip() != "":
-        return str(env_val).strip()
-
-    try:
-        if key in st.secrets:
-            secret_val = st.secrets[key]
-            if secret_val is not None and str(secret_val).strip() != "":
-                return str(secret_val).strip()
-    except Exception:
-        pass
-
-    return default
-
-
-def _parse_positive_int(raw_val: str, default: int) -> int:
-    try:
-        parsed = int(raw_val)
-        return parsed if parsed > 0 else default
-    except (TypeError, ValueError):
-        return default
-osm_tags = {
-    "amenity": ["bank", "hospital", "childcare", "university", "college", "clinic", "dentist", "pharmacy"],
-    "shop": ["supermarket", "mall", "wholesale"],
-    "healthcare": ["hospital", "clinic", "center"],
-}
-
-
-def _utc_now_str() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-def format_home_value(value) -> str:
-    """Format ACS B25077_001E median home value or return an explicit unavailable label."""
-    if pd.isna(value) or value <= 0:
-        return ACS_UNAVAILABLE_LABEL
-    return f"${int(round(float(value))):,}"
-
-
-def load_manifest() -> dict:
-    """Load snapshot metadata from data/data_manifest.json."""
-    if not MANIFEST_PATH.exists():
-        raise FileNotFoundError(
-            f"Snapshot manifest not found at {MANIFEST_PATH}. "
-            "Run `python scripts/refresh_data.py` to generate Parquet snapshots."
-        )
-    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-
-
-# --- PURE TRACT SEARCH, FLY-TO & I-O OVERRIDE HELPERS ---
-def build_tract_lookup(gdf_mapped):
-    """Build a sorted list of GEOID strings and display labels using NAMELSAD, NAME, or GEOID."""
-    if gdf_mapped is None or len(gdf_mapped) == 0 or "GEOID" not in gdf_mapped.columns:
-        return [], {}
-
-    has_namelsad = "NAMELSAD" in gdf_mapped.columns
-    has_name = "NAME" in gdf_mapped.columns
-
-    labels = {}
-    for _, row in gdf_mapped.iterrows():
-        geoid = str(row["GEOID"]).strip()
-        if not geoid:
-            continue
-        namelsad = row["NAMELSAD"] if has_namelsad else None
-        name = row["NAME"] if has_name else None
-
-        if namelsad is not None and pd.notna(namelsad) and str(namelsad).strip():
-            labels[geoid] = f"{geoid} — {str(namelsad).strip()}"
-        elif name is not None and pd.notna(name) and str(name).strip():
-            labels[geoid] = f"{geoid} — Tract {str(name).strip()}"
-        else:
-            labels[geoid] = geoid
-
-    sorted_geoids = sorted(labels.keys())
-    return sorted_geoids, labels
-
-
-def resolve_tract_fly_to(gdf_mapped, geoid, zoom=14):
-    """Resolve [lat, lon] centroid and zoom level for a target census tract GEOID."""
-    if gdf_mapped is None or len(gdf_mapped) == 0 or "GEOID" not in gdf_mapped.columns or not geoid:
-        return None, None
-
-    matched = gdf_mapped[gdf_mapped["GEOID"].astype(str) == str(geoid)]
-    if matched.empty:
-        return None, None
-
-    geom = matched.geometry.iloc[0]
-    if geom is None or geom.is_empty:
-        return None, None
-
-    centroid = geom.centroid
-    return [float(centroid.y), float(centroid.x)], int(zoom)
-
-
-def compute_baseline_io_totals(selected_anchors, io_matrix):
-    """Sum baseline CapEx ($M) and direct jobs from io_matrix for selected anchors."""
-    base_capex = 0.0
-    base_direct = 0
-    if not selected_anchors or not io_matrix:
-        return {"capex": 0.0, "direct": 0}
-
-    for anchor_name in selected_anchors:
-        entry = io_matrix.get(anchor_name)
-        if entry:
-            base_capex += float(entry.get("capex", 0.0))
-            base_direct += int(entry.get("direct", 0))
-    return {"capex": round(base_capex, 2), "direct": int(base_direct)}
-
-
-def reset_tract_overrides(overrides_store, geoid):
-    """Remove any saved I-O override entry for the given tract GEOID."""
-    if overrides_store is None or geoid is None:
-        return overrides_store
-    overrides_store.pop(str(geoid), None)
-    return overrides_store
-
-
-def compute_io_impact(
-    selected_anchors,
-    io_matrix,
-    overrides=None,
-    base_jobs=0.0,
-    base_home_value=0.0,
-):
-    """Compute Input-Output (I-O) projections with optional CapEx, direct job, and multiplier overrides."""
-    base_j = float(base_jobs)
-    base_val_is_na = pd.isna(base_home_value)
-    base_val = np.nan if base_val_is_na else float(base_home_value)
-
-    base_capex = 0.0
-    base_const = 0.0
-    base_direct = 0.0
-    base_indirect = 0.0
-    base_induced = 0.0
-    base_tax = 0.0
-    base_retail = 0.0
-    base_housing_pct = 0.0
-
-    has_commercial = False
-    has_transit = False
-    max_build_years = 1
-    job_categories = set()
-    dream_flags = []
-    stretch_flags = []
-    plausible_flags = []
-
-    if not selected_anchors:
-        return {
-            "plausible_flags": [],
-            "stretch_flags": [],
-            "dream_flags": [],
-            "synergy_active": False,
-            "synergy_multiplier": 1.0,
-            "multiplier_scale": 1.0,
-            "max_build_years": 1,
-            "job_categories": [],
-            "tot_capex": 0.0,
-            "tot_const": 0,
-            "tot_direct": 0,
-            "tot_indirect": 0,
-            "tot_induced": 0,
-            "tot_retail": 0,
-            "tot_tax": 0,
-            "tot_housing_pct": 0.0,
-            "primary_indirect": 0.0,
-            "primary_induced": 0.0,
-            "primary_retail": 0.0,
-            "primary_jobs_created": 0.0,
-            "primary_proj_jobs": base_j,
-            "primary_proj_val": np.nan if base_val_is_na else base_val,
-            "halo_indirect": 0.0,
-            "halo_induced": 0.0,
-            "halo_retail": 0.0,
-            "halo_total_jobs": 0.0,
-            "halo_tax": 0.0,
-            "halo_housing_pct": 0.0,
-        }
 
     for anchor_name in selected_anchors:
         if ("Mega-Scale" in anchor_name or "High-Speed Rail" in anchor_name) and base_j < 1500:
@@ -1909,7 +1634,7 @@ def main() -> None:
                 filtered_tracts,
                 name="Job Growth Heatmap",
                 style_function=style_job_base,
-                tooltip=folium.features.GeoJsonTooltip(
+                popup=folium.features.GeoJsonPopup(
                     fields=[
                         "tract_tooltip_label",
                         "job_growth",
@@ -1924,7 +1649,7 @@ def main() -> None:
                         home_val_alias,
                         "Rating:",
                     ],
-                    style="background-color: white; color: #333333; font-family: arial; font-size: 12px; padding: 10px;",
+                    style="background-color: white; color: #333333; font-family: arial; font-size: 0.75rem; line-height: 1.4; padding: 0.625rem;",
                 ),
             ).add_to(m)
 
@@ -1935,11 +1660,13 @@ def main() -> None:
                 if not tract_geom.empty:
                     centroid = tract_geom.geometry.centroid.iloc[0]
                     t_label = str(tract_geom.iloc[0].get("tract_tooltip_label", f"Tract {geoid}"))
-                    marker_desc = f"Simulated intervention marker for {t_label}: {', '.join(mods)}"
+                    popup_html, tooltip_html, marker_desc = build_intervention_marker_labels(
+                        t_label, mods
+                    )
                     folium.Marker(
                         location=[centroid.y, centroid.x],
-                        popup=f"{t_label}: {', '.join(mods)}",
-                        tooltip=marker_desc,
+                        popup=popup_html,
+                        tooltip=tooltip_html,
                         alt=marker_desc,
                         icon=folium.Icon(color="green", icon="industry", prefix="fa"),
                     ).add_to(sim_group)
@@ -2012,7 +1739,7 @@ def main() -> None:
                     <div style="width: 100%; max-width: 100%; box-sizing: border-box;">
                         <div style="font-size: 0.875rem; font-weight: 600; margin-bottom: 6px;">{colormap.caption}</div>
                         <div role="img" aria-label="{colormap.caption}: {int(round(colormap.vmin)):,} to {int(round(colormap.vmax)):,}"
-                             style="width: 100%; max-width: 100%; height: 14px; border-radius: 4px; border: 1px solid rgba(0, 0, 0, 0.2); background: linear-gradient(to right, #B2182B, #F7F7F7, #2166AC);"></div>
+                             style="width: 100%; max-width: 100%; height: 14px; border-radius: 4px; border: 1px solid #595959; background: linear-gradient(to right, #B2182B, #767676, #2166AC);"></div>
                         <div style="display: flex; justify-content: space-between; font-size: 0.75rem; margin-top: 4px; width: 100%; max-width: 100%;">
                             <span>{int(round(colormap.vmin)):,}</span>
                             <span>{int(round(vmid)):,}</span>
