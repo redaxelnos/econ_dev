@@ -494,6 +494,7 @@ def render_coordinate_boundary_form(
 
         btn_apply, btn_clear = st.columns([1, 1])
         if btn_apply.button("Apply Boundary", key=f"{state_key}_apply_btn", width="stretch"):
+        if btn_apply.button("✅ Apply Boundary", key=f"{state_key}_apply_btn", width="stretch"):
             if geojson_text and geojson_text.strip():
                 poly, err = parse_geojson_polygon(geojson_text)
             else:
@@ -512,6 +513,7 @@ def render_coordinate_boundary_form(
                 st.rerun()
 
         if btn_clear.button("Clear Boundary", key=f"{state_key}_clear_btn", width="stretch"):
+        if btn_clear.button("🗑️ Clear Boundary", key=f"{state_key}_clear_btn", width="stretch"):
             st.session_state[state_key] = None
             st.session_state[source_key] = None
             st.session_state[geojson_key] = ""

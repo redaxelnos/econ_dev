@@ -1,0 +1,14 @@
+{
+  "description": "Interactive Streamlit and GeoPandas spatial analytics and counterfactual Input-Output simulator for Pennsylvania census-tract job growth, housing, and infrastructure gaps.",
+  "topics": [
+    "python",
+    "streamlit",
+    "geopandas",
+    "economic-development",
+    "spatial-analytics",
+    "pennsylvania"
+  ],
+  "homepage_url": "",
+  "entrypoint": "app.py",
+  "live_demo_status": "pending_deployment"
+}

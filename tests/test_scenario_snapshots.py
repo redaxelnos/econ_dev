@@ -3,6 +3,7 @@ import io
 import json
 from unittest.mock import patch
 
+import folium
 import geopandas as gpd
 import pytest
 from shapely.geometry import Polygon
@@ -10,6 +11,7 @@ from shapely.geometry import Polygon
 from scenario_snapshots import (
     COMPARISON_METRIC_SPECS,
     SCENARIO_SCHEMA_VERSION,
+    build_intervention_marker_labels,
     build_scenario_comparison,
     compute_scenario_portfolio,
     delete_scenario_snapshot,
@@ -17,6 +19,7 @@ from scenario_snapshots import (
     export_scenarios_json,
     import_scenarios_json,
     load_scenario_snapshot,
+    normalize_tract_modifications,
     save_scenario_snapshot,
 )
 from simulation_utils import compute_spillover_halo, compute_tract_io_projection
@@ -381,3 +384,189 @@ class TestPerformanceRegressions:
             )
             assert wrapped_portfolio.call_count == 1
             assert partial_json["scenarios"] == baseline_json["scenarios"]
+
+
+class TestAnchorAllowlistAndMarkerEscaping:
+    def test_import_drops_unrecognized_and_html_anchors_with_warning(self):
+        marker = '<span data-test="xss-marker">INERT</span>'
+        valid_anchor = "Medium / Regional-Scale Tech / R&D Campus"
+        raw = json.dumps(
+            {
+                "schema_version": SCENARIO_SCHEMA_VERSION,
+                "scenarios": [
+                    {
+                        "name": "Only Unrecognized",
+                        "tract_modifications": {"42003020100": [marker, "Unknown Anchor"]},
+                    },
+                    {
+                        "name": "Mixed Anchors",
+                        "tract_modifications": {"42003020100": [valid_anchor, marker]},
+                    },
+                ],
+            }
+        )
+
+        snaps, imported_names, warnings = import_scenarios_json(raw, {})
+        assert imported_names == ["Only Unrecognized", "Mixed Anchors"]
+        assert len(warnings) == 2
+        assert all("skipped unrecognized anchor" in w.lower() for w in warnings)
+
+        loaded_only_unknown = load_scenario_snapshot(snaps, "Only Unrecognized")
+        assert loaded_only_unknown == {}
+        assert marker not in (loaded_only_unknown or {}).get("42003020100", [])
+
+        loaded_mixed = load_scenario_snapshot(snaps, "Mixed Anchors")
+        assert loaded_mixed == {"42003020100": [valid_anchor]}
+
+    def test_normalize_and_load_filter_out_non_io_matrix_anchors(self):
+        marker = '<img src=x onerror="alert(1)">'
+        valid_anchor = "Medium / Regional-Scale Hospital / Medical Center"
+        normalized = normalize_tract_modifications(
+            {
+                "42003010301": [valid_anchor, marker, "Not In Matrix"],
+                "42003010400": [marker],
+            }
+        )
+        assert normalized == {"42003010301": [valid_anchor]}
+
+        # Even if a snapshot dict is mutated directly, load_scenario_snapshot filters it.
+        raw_snapshots = {
+            "Tampered": {
+                "name": "Tampered",
+                "created_at": "2026-01-15T12:00:00+00:00",
+                "tract_modifications": {"42003010301": [marker, valid_anchor]},
+            }
+        }
+        assert load_scenario_snapshot(raw_snapshots, "Tampered") == {
+            "42003010301": [valid_anchor]
+        }
+
+    def test_folium_marker_labels_escape_html_without_double_escaping(self):
+        xss_marker = '<span data-test="xss-marker">INERT</span>'
+        valid_anchor = "Medium / Regional-Scale Tech / R&D Campus"
+        tract_label = 'Census Tract 42003020100 <script>alert("x")</script>'
+
+        popup_html, tooltip_html, alt_text = build_intervention_marker_labels(
+            tract_label, [xss_marker, valid_anchor]
+        )
+
+        assert "<span" not in popup_html
+        assert "<script>" not in popup_html
+        assert "&lt;span data-test=&quot;xss-marker&quot;&gt;INERT&lt;/span&gt;" in popup_html
+        assert "Tech / R&amp;D Campus" in popup_html
+        assert "R&amp;amp;D" not in popup_html
+
+        assert "<span" not in tooltip_html
+        assert "<script>" not in tooltip_html
+        assert "&lt;span data-test=&quot;xss-marker&quot;&gt;INERT&lt;/span&gt;" in tooltip_html
+        assert "Tech / R&amp;D Campus" in tooltip_html
+        assert "R&amp;amp;D" not in tooltip_html
+
+        assert valid_anchor in alt_text
+
+        m = folium.Map(location=[40.44, -79.99], zoom_start=12)
+        folium.Marker(
+            location=[40.44, -79.99],
+            popup=popup_html,
+            tooltip=tooltip_html,
+            alt=alt_text,
+            icon=folium.Icon(color="green", icon="industry", prefix="fa"),
+        ).add_to(m)
+
+        rendered = m.get_root().render()
+        assert xss_marker not in rendered
+        assert '<script>alert("x")</script>' not in rendered
+        assert "&lt;span data-test=&quot;xss-marker&quot;&gt;INERT&lt;/span&gt;" in rendered
+        assert "Tech / R&amp;D Campus" in rendered
+        assert "R&amp;amp;D" not in rendered
+
+
+class TestCsvFormulaInjectionProtection:
+    def test_import_and_comparison_csv_neutralizes_formula_prefixes_and_preserves_deltas(self):
+        formula_prefixes = ("=", "+", "-", "@", "\t", "\r")
+        valid_anchor = "Small / Community-Scale Bank / Financial Institution"
+        bundle = json.dumps(
+            {
+                "schema_version": SCENARIO_SCHEMA_VERSION,
+                "scenarios": [
+                    {
+                        "name": "=1+1",
+                        "created_at": "@SUM(1,1)",
+                        "tract_modifications": {"+42003000000": [valid_anchor]},
+                    },
+                    {
+                        "name": "-1+1",
+                        "created_at": "\t=1+1",
+                        "tract_modifications": {"42003010301": [valid_anchor]},
+                    },
+                ],
+            }
+        )
+        snapshots, imported_names, _ = import_scenarios_json(bundle, {})
+        assert imported_names == ["=1+1", "-1+1"]
+        # Control characters such as \t are stripped from created_at on import
+        assert snapshots["-1+1"]["created_at"] == "=1+1"
+        # In-memory names stay unescaped for UI/JSON fidelity
+        assert "=1+1" in snapshots
+
+        comp = build_scenario_comparison(
+            gpd.GeoDataFrame(columns=["GEOID", "geometry"]),
+            snapshots,
+            baseline_name="=1+1",
+            comparison_names=["-1+1"],
+        )
+        # Inject a negative numeric delta to confirm numeric deltas are preserved
+        comp["comparison_records"][1]["delta_capex_millions"] = -12.5
+
+        comp_csv = export_comparison_csv(comp["comparison_records"])
+        rows = list(csv.DictReader(io.StringIO(comp_csv)))
+        assert len(rows) == 2
+
+        assert rows[0]["scenario_name"] == "'=1+1"
+        assert rows[0]["baseline_scenario"] == "'=1+1"
+        assert rows[0]["created_at"] == "'@SUM(1,1)"
+        assert rows[0]["anchors"] == f"'+42003000000: {valid_anchor}"
+
+        assert rows[1]["scenario_name"] == "'-1+1"
+        assert rows[1]["baseline_scenario"] == "'=1+1"
+        assert rows[1]["created_at"] == "'=1+1"
+        assert rows[1]["delta_capex_millions"] == "-12.5"
+
+        # None of the string cells may start with a formula trigger character
+        string_cols = {"scenario_name", "role", "baseline_scenario", "created_at", "anchors"}
+        for row in rows:
+            for col in string_cols:
+                assert not row[col].startswith(formula_prefixes), (
+                    f"Unescaped formula prefix in column {col}: {row[col]!r}"
+                )
+
+        # JSON export remains unescaped
+        exported_json = json.loads(
+            export_scenarios_json(gpd.GeoDataFrame(columns=["GEOID", "geometry"]), snapshots)
+        )
+        assert exported_json["scenarios"][0]["name"] == "=1+1"
+
+    def test_import_scenarios_json_strips_control_chars_from_created_at(self):
+        bundle = json.dumps(
+            {
+                "schema_version": SCENARIO_SCHEMA_VERSION,
+                "scenarios": [
+                    {
+                        "name": "Clean Timestamp",
+                        "created_at": "\t\r\n2026-01-15T12:00:00+00:00\x00",
+                        "tract_modifications": {},
+                    },
+                    {
+                        "name": "Only Control Chars",
+                        "created_at": "\t\r\n\x00",
+                        "tract_modifications": {},
+                    },
+                ],
+            }
+        )
+        snapshots, imported, _ = import_scenarios_json(bundle, {})
+        assert imported == ["Clean Timestamp", "Only Control Chars"]
+        assert snapshots["Clean Timestamp"]["created_at"] == "2026-01-15T12:00:00+00:00"
+        assert "T" in snapshots["Only Control Chars"]["created_at"]
+        assert "\t" not in snapshots["Only Control Chars"]["created_at"]
+        assert "\r" not in snapshots["Only Control Chars"]["created_at"]
