@@ -3,12 +3,15 @@ from __future__ import annotations
 import ast
 import json
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
 import geopandas as gpd
 import pandas as pd
 import pytest
+import requests
 from shapely.geometry import Polygon
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -174,3 +177,151 @@ def test_requirements_and_workflow_configured():
     assert "workflow_dispatch:" in wf
     assert "scripts/refresh_data.py" in wf
     assert "secrets.CENSUS_API_KEY" in wf
+
+
+def test_redact_secrets_masks_raw_encoded_and_query_keys():
+    raw_key = "TEST_KEY_a&b+c/d=e f"
+    msg = (
+        "500 Server Error for url: "
+        "https://api.census.gov/data/2023/acs/acs5"
+        "?get=B25077_001E&key=TEST_KEY_a%26b%2Bc%2Fd%3De+f&other=1 "
+        f"(raw={raw_key})"
+    )
+    redacted = refresh_data.redact_secrets(msg, api_key=raw_key)
+    assert raw_key not in redacted
+    assert "TEST_KEY_a%26b%2Bc%2Fd%3De+f" not in redacted
+    assert "[REDACTED]" in redacted
+    assert "other=1" in redacted
+
+    query_only = refresh_data.redact_secrets(
+        "Failed for https://api.census.gov/data/2023/acs/acs5?get=B25077_001E&key=INERT_SECRET_999"
+    )
+    assert "INERT_SECRET_999" not in query_only
+    assert "&key=[REDACTED]" in query_only
+
+
+def test_fetch_acs_b25077_redacts_api_key_on_http_500_and_connection_error():
+    marker = "TEST_MARKER_CENSUS_KEY_001&special=1"
+
+    http_resp = requests.Response()
+    http_resp.status_code = 500
+    http_resp.url = (
+        f"{refresh_data.ACS_API_BASE_URL}/2023/acs/acs5"
+        f"?get=B25077_001E&for=tract%3A%2A&in=state%3A42&in=county%3A%2A&key={marker}"
+    )
+
+    session = mock.MagicMock(spec=requests.Session)
+    session.get.return_value = http_resp
+
+    with pytest.raises(RuntimeError) as exc_info:
+        refresh_data.fetch_acs_b25077(session, 2023, "api", api_key=marker)
+
+    assert "HTTP 500" in str(exc_info.value)
+    assert marker not in str(exc_info.value)
+    assert "key=" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
+
+    _, kwargs = session.get.call_args
+    assert "params" in kwargs
+    assert ("key", marker) in kwargs["params"]
+
+    session_conn = mock.MagicMock(spec=requests.Session)
+    session_conn.get.side_effect = requests.ConnectionError(
+        f"Connection refused for https://api.census.gov/data/2023/acs/acs5?key={marker}"
+    )
+
+    with pytest.raises(RuntimeError) as conn_exc_info:
+        refresh_data.fetch_acs_b25077(session_conn, 2023, "api", api_key=marker)
+
+    assert "ConnectionError" in str(conn_exc_info.value)
+    assert marker not in str(conn_exc_info.value)
+    assert "key=" not in str(conn_exc_info.value)
+    assert conn_exc_info.value.__cause__ is None
+    assert conn_exc_info.value.__suppress_context__ is True
+
+
+def test_discover_latest_acs_year_uses_params_and_falls_back_to_summary_file():
+    marker = "TEST_MARKER_DISCOVER_KEY"
+    session = mock.MagicMock(spec=requests.Session)
+    session.get.side_effect = requests.ConnectionError(f"Failed with key={marker}")
+    head_resp = mock.MagicMock()
+    head_resp.status_code = 200
+    session.head.return_value = head_resp
+
+    year, mode = refresh_data.discover_latest_acs_year(
+        session, api_key=marker, max_year=2023, min_year=2023
+    )
+    assert (year, mode) == (2023, "summary_file")
+    call_args, call_kwargs = session.get.call_args
+    assert marker not in call_args[0]
+    assert ("key", marker) in call_kwargs["params"]
+
+
+def test_main_redacts_census_api_key_in_stderr_on_http_500_and_connection_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    marker = "TEST_MARKER_MAIN_CENSUS_KEY_001"
+    monkeypatch.setenv("CENSUS_API_KEY", marker)
+
+    class _FailHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(b"upstream failure")
+
+        def log_message(self, _fmt, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _FailHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        monkeypatch.setattr(refresh_data, "ACS_API_BASE_URL", f"http://127.0.0.1:{port}")
+        with (
+            mock.patch.object(
+                refresh_data, "discover_latest_lodes_years", return_value=(2018, 2023)
+            ),
+            mock.patch.object(refresh_data, "discover_latest_tiger_year", return_value=2023),
+            mock.patch.object(refresh_data, "discover_latest_acs_year", return_value=(2023, "api")),
+            mock.patch.object(
+                refresh_data,
+                "fetch_lodes8",
+                return_value=(pd.DataFrame({"GEOID": ["42003010301"]}), "lodes"),
+            ),
+            mock.patch.object(
+                refresh_data,
+                "fetch_tiger_tracts",
+                return_value=(
+                    gpd.GeoDataFrame(
+                        {"GEOID": ["42003010301"], "geometry": [_sample_poly()]},
+                        crs="EPSG:4326",
+                    ),
+                    "tiger",
+                ),
+            ),
+        ):
+            exit_code = refresh_data.main(["--output-dir", str(tmp_path)])
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert "HTTP 500" in captured.err
+    assert marker not in captured.err
+    assert "key=" not in captured.err
+
+    # Also verify defense-in-depth redaction in main() for unexpected raw exceptions
+    raw_exc = requests.ConnectionError(
+        f"Failed connecting to https://api.census.gov/data/2023/acs/acs5?get=B25077_001E&key={marker}"
+    )
+    with mock.patch.object(refresh_data, "build_and_write_snapshots", side_effect=raw_exc):
+        exit_code_conn = refresh_data.main(["--output-dir", str(tmp_path)])
+
+    captured_conn = capsys.readouterr()
+    assert exit_code_conn == 1
+    assert marker not in captured_conn.err
+    assert "&key=[REDACTED]" in captured_conn.err

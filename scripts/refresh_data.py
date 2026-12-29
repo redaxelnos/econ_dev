@@ -27,6 +27,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 import geopandas as gpd
 import numpy as np
@@ -60,6 +61,31 @@ def _http_session() -> requests.Session:
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT})
     return session
+
+
+def redact_secrets(text: str, api_key: str | None = None) -> str:
+    """Redact Census API keys and URL `key` query parameters from error text."""
+    redacted = text
+    if api_key:
+        variants = sorted(
+            {
+                api_key,
+                quote(api_key, safe=""),
+                quote(api_key),
+                quote_plus(api_key),
+            },
+            key=len,
+            reverse=True,
+        )
+        for variant in variants:
+            if variant:
+                redacted = redacted.replace(variant, "[REDACTED]")
+    return re.sub(
+        r"([?&]key=)([^&\s'\"<>]+)",
+        r"\1[REDACTED]",
+        redacted,
+        flags=re.IGNORECASE,
+    )
 
 
 def _head_exists(session: requests.Session, url: str, timeout: int = 15) -> bool:
@@ -116,12 +142,16 @@ def discover_latest_acs_year(
     start_probe = max_year or dt.datetime.now(dt.timezone.utc).year
     if api_key:
         for year in range(start_probe, min_year - 1, -1):
-            url = (
-                f"{ACS_API_BASE_URL}/{year}/acs/acs5"
-                f"?get=B25077_001E&for=tract:*&in=state:{PA_STATE_FIPS}&in=county:003&key={api_key}"
-            )
+            base_url = f"{ACS_API_BASE_URL}/{year}/acs/acs5"
+            params: list[tuple[str, str]] = [
+                ("get", "B25077_001E"),
+                ("for", "tract:*"),
+                ("in", f"state:{PA_STATE_FIPS}"),
+                ("in", "county:003"),
+                ("key", api_key),
+            ]
             try:
-                resp = session.get(url, timeout=15)
+                resp = session.get(base_url, params=params, timeout=15)
                 if resp.status_code == 200 and resp.headers.get("content-type", "").startswith(
                     "application/json"
                 ):
@@ -226,13 +256,28 @@ def fetch_acs_b25077(
 ) -> tuple[pd.DataFrame, str]:
     """Fetch ACS 5-Year B25077_001E (Median Home Value) for all PA Census tracts."""
     if mode == "api":
-        endpoint = (
-            f"{ACS_API_BASE_URL}/{year}/acs/acs5"
-            f"?get=B25077_001E&for=tract:*&in=state:{PA_STATE_FIPS}&in=county:*"
-        )
-        url = f"{endpoint}&key={api_key}" if api_key else endpoint
-        resp = session.get(url, timeout=60)
-        resp.raise_for_status()
+        base_url = f"{ACS_API_BASE_URL}/{year}/acs/acs5"
+        endpoint = f"{base_url}?get=B25077_001E&for=tract:*&in=state:{PA_STATE_FIPS}&in=county:*"
+        params: list[tuple[str, str]] = [
+            ("get", "B25077_001E"),
+            ("for", "tract:*"),
+            ("in", f"state:{PA_STATE_FIPS}"),
+            ("in", "county:*"),
+        ]
+        if api_key:
+            params.append(("key", api_key))
+        try:
+            resp = session.get(base_url, params=params, timeout=60)
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            status_code = exc.response.status_code if exc.response is not None else None
+            if status_code is not None:
+                raise RuntimeError(
+                    f"ACS API request failed with HTTP {status_code} for {endpoint}."
+                ) from None
+            raise RuntimeError(
+                f"ACS API request failed ({exc.__class__.__name__}) for {endpoint}."
+            ) from None
         rows = resp.json()
         if not isinstance(rows, list) or len(rows) < 2:
             raise ValidationError(f"ACS API returned unexpected payload for {year}.")
@@ -578,8 +623,9 @@ def main(argv: list[str] | None = None) -> int:
         KeyError,
         requests.RequestException,
     ) as exc:
+        safe_details = redact_secrets(str(exc), api_key=api_key)
         print(
-            f"ERROR: Data refresh failed; existing snapshots were preserved. Details: {exc}",
+            f"ERROR: Data refresh failed; existing snapshots were preserved. Details: {safe_details}",
             file=sys.stderr,
         )
         return 1

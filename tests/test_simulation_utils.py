@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import time
 from types import SimpleNamespace
@@ -35,6 +37,8 @@ from simulation_utils import (
     get_memoized_scenario_exports,
     make_loader_status,
     resolve_region_geoid,
+    sanitize_csv_cell,
+    sanitize_dataframe_for_csv,
 )
 
 
@@ -709,3 +713,79 @@ class TestSpilloverSpatialIndexing:
                 scope="all",
             )
             assert wrapped_build.call_count == 3
+
+
+class TestCsvFormulaSanitization:
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("=1+1", "'=1+1"),
+            ("+1+1", "'+1+1"),
+            ("-1+1", "'-1+1"),
+            ("@SUM(1,1)", "'@SUM(1,1)"),
+            ("\t=1+1", "'\t=1+1"),
+            ("\r=1+1", "'\r'=1+1"),
+            ("  =1+1", "'  =1+1"),
+            (" \tfoo", "' \tfoo"),
+            ("+42003000000", "'+42003000000"),
+            ("safe\n=1+1", "safe\n'=1+1"),
+            ("safe\r\n  +1+1", "safe\r\n'  +1+1"),
+            ("-12.5", "-12.5"),
+            ("-42", "-42"),
+            ("Philadelphia", "Philadelphia"),
+            ("", ""),
+            (-12.5, -12.5),
+            (-5, -5),
+            (None, None),
+        ],
+    )
+    def test_sanitize_csv_cell_handles_formulas_and_preserves_numbers(self, raw, expected):
+        assert sanitize_csv_cell(raw) == expected
+
+    def test_sanitize_dataframe_for_csv_does_not_mutate_input_and_preserves_numeric_dtypes(self):
+        original = pd.DataFrame(
+            {
+                "label": ["=1+1", "Safe"],
+                "delta": [-12.5, 4.0],
+                "count": [-3, 10],
+            }
+        )
+        sanitized = sanitize_dataframe_for_csv(original)
+
+        assert original["label"].iloc[0] == "=1+1"
+        assert sanitized["label"].iloc[0] == "'=1+1"
+        assert sanitized["label"].iloc[1] == "Safe"
+        assert pd.api.types.is_float_dtype(sanitized["delta"])
+        assert pd.api.types.is_integer_dtype(sanitized["count"])
+        assert sanitized["delta"].iloc[0] == -12.5
+        assert sanitized["count"].iloc[0] == -3
+
+    def test_export_scenario_csv_neutralizes_formula_cells_and_keeps_negative_numbers(self):
+        records = [
+            {
+                "geoid": "+42003000000",
+                "region": "+1+1",
+                "deployed_anchors": ["=1+1", "@SUM(1,1)"],
+                "plausible_anchors": ["\t=1+1"],
+                "dream_anchors": ["-1+1"],
+                "notes": "  =HYPERLINK(1,2)",
+                "multiline": "ok\n=1+1",
+                "delta_capex_millions": -12.5,
+                "delta_jobs": -7,
+            }
+        ]
+
+        csv_text = export_scenario_csv(records)
+        rows = list(csv.DictReader(io.StringIO(csv_text)))
+        assert len(rows) == 1
+        row = rows[0]
+
+        assert row["geoid"] == "'+42003000000"
+        assert row["region"] == "'+1+1"
+        assert row["deployed_anchors"] == "'=1+1; @SUM(1,1)"
+        assert row["plausible_anchors"] == "'\t=1+1"
+        assert row["dream_anchors"] == "'-1+1"
+        assert row["notes"] == "'  =HYPERLINK(1,2)"
+        assert row["multiline"] == "ok\n'=1+1"
+        assert row["delta_capex_millions"] == "-12.5"
+        assert row["delta_jobs"] == "-7"
