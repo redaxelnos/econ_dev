@@ -1,7 +1,8 @@
 import json
 import re
-from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, MutableMapping, Optional, Tuple
+from collections.abc import Iterable, MutableMapping
+from datetime import UTC, datetime
+from typing import Any
 
 import geopandas as gpd
 import numpy as np
@@ -59,35 +60,296 @@ FEATURE_OPTIONS = [
 ]
 
 IO_MATRIX = {
-    "Small / Community-Scale Hospital / Medical Center": {"capex": 15, "const": 45, "direct": 50, "indirect": 15, "induced": 20, "tax": 450000, "retail": 12, "housing": 0.025},
-    "Medium / Regional-Scale Hospital / Medical Center": {"capex": 150, "const": 400, "direct": 300, "indirect": 120, "induced": 150, "tax": 3500000, "retail": 75, "housing": 0.080},
-    "Large / Enterprise Mega-Scale Hospital / Medical Center": {"capex": 500, "const": 1400, "direct": 700, "indirect": 350, "induced": 420, "tax": 12000000, "retail": 190, "housing": 0.160},
-    "Small / Community-Scale Grocery Store / Supermarket": {"capex": 2, "const": 10, "direct": 25, "indirect": 6, "induced": 10, "tax": 60000, "retail": 5, "housing": 0.015},
-    "Medium / Regional-Scale Grocery Store / Supermarket": {"capex": 18, "const": 50, "direct": 90, "indirect": 28, "induced": 35, "tax": 280000, "retail": 22, "housing": 0.045},
-    "Large / Enterprise Mega-Scale Grocery Store / Supermarket": {"capex": 45, "const": 120, "direct": 210, "indirect": 75, "induced": 85, "tax": 750000, "retail": 55, "housing": 0.075},
-    "Small / Community-Scale College / University": {"capex": 40, "const": 110, "direct": 120, "indirect": 45, "induced": 70, "tax": 150000, "retail": 40, "housing": 0.050},
-    "Medium / Regional-Scale College / University": {"capex": 180, "const": 500, "direct": 350, "indirect": 160, "induced": 240, "tax": 600000, "retail": 120, "housing": 0.100},
-    "Large / Enterprise Mega-Scale College / University": {"capex": 600, "const": 1800, "direct": 800, "indirect": 420, "induced": 650, "tax": 2200000, "retail": 320, "housing": 0.180},
-    "Small / Community-Scale Fulfillment / Logistics Hub": {"capex": 25, "const": 70, "direct": 75, "indirect": 30, "induced": 25, "tax": 400000, "retail": 14, "housing": 0.020},
-    "Medium / Regional-Scale Fulfillment / Logistics Hub": {"capex": 120, "const": 350, "direct": 250, "indirect": 115, "induced": 90, "tax": 1800000, "retail": 50, "housing": 0.060},
-    "Large / Enterprise Mega-Scale Fulfillment / Logistics Hub": {"capex": 350, "const": 1000, "direct": 500, "indirect": 260, "induced": 190, "tax": 4500000, "retail": 110, "housing": 0.110},
-    "Small / Community-Scale Bank / Financial Institution": {"capex": 2, "const": 8, "direct": 6, "indirect": 2, "induced": 3, "tax": 25000, "retail": 1, "housing": 0.005},
-    "Medium / Regional-Scale Bank / Financial Institution": {"capex": 10, "const": 30, "direct": 22, "indirect": 8, "induced": 10, "tax": 150000, "retail": 4, "housing": 0.020},
-    "Large / Enterprise Mega-Scale Bank / Financial Institution": {"capex": 75, "const": 250, "direct": 180, "indirect": 75, "induced": 90, "tax": 1200000, "retail": 25, "housing": 0.055},
-    "Small / Community-Scale Childcare Facility": {"capex": 0.3, "const": 3, "direct": 8, "indirect": 2, "induced": 3, "tax": 8000, "retail": 2, "housing": 0.010},
-    "Medium / Regional-Scale Childcare Facility": {"capex": 2, "const": 15, "direct": 28, "indirect": 8, "induced": 12, "tax": 45000, "retail": 6, "housing": 0.025},
-    "Large / Enterprise Mega-Scale Childcare Facility": {"capex": 8, "const": 40, "direct": 85, "indirect": 25, "induced": 35, "tax": 180000, "retail": 18, "housing": 0.050},
-    "Small / Community-Scale Advanced Manufacturing": {"capex": 20, "const": 60, "direct": 40, "indirect": 35, "induced": 20, "tax": 200000, "retail": 8, "housing": 0.030},
-    "Medium / Regional-Scale Advanced Manufacturing": {"capex": 85, "const": 250, "direct": 180, "indirect": 160, "induced": 85, "tax": 900000, "retail": 35, "housing": 0.075},
-    "Large / Enterprise Mega-Scale Advanced Manufacturing": {"capex": 400, "const": 1100, "direct": 600, "indirect": 550, "induced": 320, "tax": 3800000, "retail": 140, "housing": 0.140},
-    "Small / Community-Scale Tech / R&D Campus": {"capex": 12, "const": 35, "direct": 60, "indirect": 15, "induced": 45, "tax": 350000, "retail": 18, "housing": 0.040},
-    "Medium / Regional-Scale Tech / R&D Campus": {"capex": 80, "const": 220, "direct": 300, "indirect": 80, "induced": 240, "tax": 1600000, "retail": 90, "housing": 0.110},
-    "Large / Enterprise Mega-Scale Tech / R&D Campus": {"capex": 300, "const": 850, "direct": 950, "indirect": 260, "induced": 750, "tax": 5500000, "retail": 280, "housing": 0.210},
-    "Small / Community EV Charging & Micro-Grid Hub": {"capex": 5, "const": 15, "direct": 5, "indirect": 5, "induced": 5, "tax": 40000, "retail": 10, "housing": 0.015},
-    "Medium / Regional Complete Streets & Pedestrianization": {"capex": 45, "const": 150, "direct": 20, "indirect": 15, "induced": 50, "tax": 800000, "retail": 350, "housing": 0.060},
-    "Medium / Regional Bus Rapid Transit (BRT) Corridor": {"capex": 120, "const": 400, "direct": 150, "indirect": 60, "induced": 90, "tax": 1500000, "retail": 200, "housing": 0.080},
-    "Large / Enterprise Smart Freight Corridor": {"capex": 600, "const": 1800, "direct": 150, "indirect": 800, "induced": 200, "tax": 5000000, "retail": 100, "housing": 0.050},
-    "Large / Enterprise High-Speed Rail & Transit Hub": {"capex": 800, "const": 2500, "direct": 400, "indirect": 200, "induced": 300, "tax": 8000000, "retail": 500, "housing": 0.250},
+    "Small / Community-Scale Hospital / Medical Center": {
+        "capex": 15,
+        "const": 45,
+        "direct": 50,
+        "indirect": 15,
+        "induced": 20,
+        "tax": 450000,
+        "retail": 12,
+        "housing": 0.025,
+    },
+    "Medium / Regional-Scale Hospital / Medical Center": {
+        "capex": 150,
+        "const": 400,
+        "direct": 300,
+        "indirect": 120,
+        "induced": 150,
+        "tax": 3500000,
+        "retail": 75,
+        "housing": 0.080,
+    },
+    "Large / Enterprise Mega-Scale Hospital / Medical Center": {
+        "capex": 500,
+        "const": 1400,
+        "direct": 700,
+        "indirect": 350,
+        "induced": 420,
+        "tax": 12000000,
+        "retail": 190,
+        "housing": 0.160,
+    },
+    "Small / Community-Scale Grocery Store / Supermarket": {
+        "capex": 2,
+        "const": 10,
+        "direct": 25,
+        "indirect": 6,
+        "induced": 10,
+        "tax": 60000,
+        "retail": 5,
+        "housing": 0.015,
+    },
+    "Medium / Regional-Scale Grocery Store / Supermarket": {
+        "capex": 18,
+        "const": 50,
+        "direct": 90,
+        "indirect": 28,
+        "induced": 35,
+        "tax": 280000,
+        "retail": 22,
+        "housing": 0.045,
+    },
+    "Large / Enterprise Mega-Scale Grocery Store / Supermarket": {
+        "capex": 45,
+        "const": 120,
+        "direct": 210,
+        "indirect": 75,
+        "induced": 85,
+        "tax": 750000,
+        "retail": 55,
+        "housing": 0.075,
+    },
+    "Small / Community-Scale College / University": {
+        "capex": 40,
+        "const": 110,
+        "direct": 120,
+        "indirect": 45,
+        "induced": 70,
+        "tax": 150000,
+        "retail": 40,
+        "housing": 0.050,
+    },
+    "Medium / Regional-Scale College / University": {
+        "capex": 180,
+        "const": 500,
+        "direct": 350,
+        "indirect": 160,
+        "induced": 240,
+        "tax": 600000,
+        "retail": 120,
+        "housing": 0.100,
+    },
+    "Large / Enterprise Mega-Scale College / University": {
+        "capex": 600,
+        "const": 1800,
+        "direct": 800,
+        "indirect": 420,
+        "induced": 650,
+        "tax": 2200000,
+        "retail": 320,
+        "housing": 0.180,
+    },
+    "Small / Community-Scale Fulfillment / Logistics Hub": {
+        "capex": 25,
+        "const": 70,
+        "direct": 75,
+        "indirect": 30,
+        "induced": 25,
+        "tax": 400000,
+        "retail": 14,
+        "housing": 0.020,
+    },
+    "Medium / Regional-Scale Fulfillment / Logistics Hub": {
+        "capex": 120,
+        "const": 350,
+        "direct": 250,
+        "indirect": 115,
+        "induced": 90,
+        "tax": 1800000,
+        "retail": 50,
+        "housing": 0.060,
+    },
+    "Large / Enterprise Mega-Scale Fulfillment / Logistics Hub": {
+        "capex": 350,
+        "const": 1000,
+        "direct": 500,
+        "indirect": 260,
+        "induced": 190,
+        "tax": 4500000,
+        "retail": 110,
+        "housing": 0.110,
+    },
+    "Small / Community-Scale Bank / Financial Institution": {
+        "capex": 2,
+        "const": 8,
+        "direct": 6,
+        "indirect": 2,
+        "induced": 3,
+        "tax": 25000,
+        "retail": 1,
+        "housing": 0.005,
+    },
+    "Medium / Regional-Scale Bank / Financial Institution": {
+        "capex": 10,
+        "const": 30,
+        "direct": 22,
+        "indirect": 8,
+        "induced": 10,
+        "tax": 150000,
+        "retail": 4,
+        "housing": 0.020,
+    },
+    "Large / Enterprise Mega-Scale Bank / Financial Institution": {
+        "capex": 75,
+        "const": 250,
+        "direct": 180,
+        "indirect": 75,
+        "induced": 90,
+        "tax": 1200000,
+        "retail": 25,
+        "housing": 0.055,
+    },
+    "Small / Community-Scale Childcare Facility": {
+        "capex": 0.3,
+        "const": 3,
+        "direct": 8,
+        "indirect": 2,
+        "induced": 3,
+        "tax": 8000,
+        "retail": 2,
+        "housing": 0.010,
+    },
+    "Medium / Regional-Scale Childcare Facility": {
+        "capex": 2,
+        "const": 15,
+        "direct": 28,
+        "indirect": 8,
+        "induced": 12,
+        "tax": 45000,
+        "retail": 6,
+        "housing": 0.025,
+    },
+    "Large / Enterprise Mega-Scale Childcare Facility": {
+        "capex": 8,
+        "const": 40,
+        "direct": 85,
+        "indirect": 25,
+        "induced": 35,
+        "tax": 180000,
+        "retail": 18,
+        "housing": 0.050,
+    },
+    "Small / Community-Scale Advanced Manufacturing": {
+        "capex": 20,
+        "const": 60,
+        "direct": 40,
+        "indirect": 35,
+        "induced": 20,
+        "tax": 200000,
+        "retail": 8,
+        "housing": 0.030,
+    },
+    "Medium / Regional-Scale Advanced Manufacturing": {
+        "capex": 85,
+        "const": 250,
+        "direct": 180,
+        "indirect": 160,
+        "induced": 85,
+        "tax": 900000,
+        "retail": 35,
+        "housing": 0.075,
+    },
+    "Large / Enterprise Mega-Scale Advanced Manufacturing": {
+        "capex": 400,
+        "const": 1100,
+        "direct": 600,
+        "indirect": 550,
+        "induced": 320,
+        "tax": 3800000,
+        "retail": 140,
+        "housing": 0.140,
+    },
+    "Small / Community-Scale Tech / R&D Campus": {
+        "capex": 12,
+        "const": 35,
+        "direct": 60,
+        "indirect": 15,
+        "induced": 45,
+        "tax": 350000,
+        "retail": 18,
+        "housing": 0.040,
+    },
+    "Medium / Regional-Scale Tech / R&D Campus": {
+        "capex": 80,
+        "const": 220,
+        "direct": 300,
+        "indirect": 80,
+        "induced": 240,
+        "tax": 1600000,
+        "retail": 90,
+        "housing": 0.110,
+    },
+    "Large / Enterprise Mega-Scale Tech / R&D Campus": {
+        "capex": 300,
+        "const": 850,
+        "direct": 950,
+        "indirect": 260,
+        "induced": 750,
+        "tax": 5500000,
+        "retail": 280,
+        "housing": 0.210,
+    },
+    "Small / Community EV Charging & Micro-Grid Hub": {
+        "capex": 5,
+        "const": 15,
+        "direct": 5,
+        "indirect": 5,
+        "induced": 5,
+        "tax": 40000,
+        "retail": 10,
+        "housing": 0.015,
+    },
+    "Medium / Regional Complete Streets & Pedestrianization": {
+        "capex": 45,
+        "const": 150,
+        "direct": 20,
+        "indirect": 15,
+        "induced": 50,
+        "tax": 800000,
+        "retail": 350,
+        "housing": 0.060,
+    },
+    "Medium / Regional Bus Rapid Transit (BRT) Corridor": {
+        "capex": 120,
+        "const": 400,
+        "direct": 150,
+        "indirect": 60,
+        "induced": 90,
+        "tax": 1500000,
+        "retail": 200,
+        "housing": 0.080,
+    },
+    "Large / Enterprise Smart Freight Corridor": {
+        "capex": 600,
+        "const": 1800,
+        "direct": 150,
+        "indirect": 800,
+        "induced": 200,
+        "tax": 5000000,
+        "retail": 100,
+        "housing": 0.050,
+    },
+    "Large / Enterprise High-Speed Rail & Transit Hub": {
+        "capex": 800,
+        "const": 2500,
+        "direct": 400,
+        "indirect": 200,
+        "induced": 300,
+        "tax": 8000000,
+        "retail": 500,
+        "housing": 0.250,
+    },
 }
 
 
@@ -95,10 +357,10 @@ def make_loader_status(
     source: str,
     ok: bool,
     partial: bool = False,
-    error: Optional[str] = None,
+    error: str | None = None,
     record_count: int = 0,
     skipped: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Return a plain, @st.cache_data-serializable status dictionary."""
     return {
         "source": source,
@@ -110,7 +372,7 @@ def make_loader_status(
     }
 
 
-def _clean_error_message(error: Optional[str], max_len: int = 180) -> str:
+def _clean_error_message(error: str | None, max_len: int = 180) -> str:
     """Strip HTML tags, collapse whitespace, and truncate overly verbose API error bodies."""
     if not error:
         return "Unknown error"
@@ -123,7 +385,7 @@ def _clean_error_message(error: Optional[str], max_len: int = 180) -> str:
     return cleaned or "Unknown error"
 
 
-def format_status_warning(status: Dict[str, Any]) -> Optional[str]:
+def format_status_warning(status: dict[str, Any]) -> str | None:
     """Return a human-readable warning banner message if a loader failed or partially loaded."""
     if not status or status.get("skipped"):
         return None
@@ -144,7 +406,7 @@ def format_status_warning(status: Dict[str, Any]) -> Optional[str]:
     )
 
 
-def fetch_permit_data() -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_permit_data() -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
     """Fetch Pittsburgh commercial permit data from WPRDC with explicit error reporting."""
     source = "WPRDC Commercial Permits"
     wprdc_url = "https://data.wprdc.org/api/3/action/datastore_search"
@@ -199,7 +461,9 @@ def _is_osm_empty_response(exc: Exception, ox_module: Any) -> bool:
     return exc.__class__.__name__ == "InsufficientResponseError"
 
 
-def fetch_osm_regional(query_str: Optional[str], ox_module: Any) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_osm_regional(
+    query_str: str | None, ox_module: Any
+) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
     """Fetch regional OpenStreetMap amenities with explicit error vs empty handling."""
     source = "OpenStreetMap (Regional)"
     if not query_str:
@@ -229,7 +493,7 @@ def fetch_osm_regional(query_str: Optional[str], ox_module: Any) -> Tuple[gpd.Ge
         raise
 
 
-def fetch_osm_tract(wkt_polygon: str, ox_module: Any) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_osm_tract(wkt_polygon: str, ox_module: Any) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
     """Fetch tract-level OpenStreetMap amenities with explicit error vs empty handling."""
     source = "OpenStreetMap (Tract)"
     try:
@@ -258,7 +522,7 @@ def fetch_osm_tract(wkt_polygon: str, ox_module: Any) -> Tuple[gpd.GeoDataFrame,
         raise
 
 
-def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[str, Any]]:
+def fetch_federal_boundaries(layer_type: str) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
     """Fetch paginated ArcGIS QCT or OZ boundaries and report full, partial, or failed status."""
     source = "ArcGIS HUD QCT" if layer_type == "QCT" else "ArcGIS Opportunity Zones"
     url = (
@@ -269,9 +533,9 @@ def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[st
     out_fields = "GEOID,TRACT,NAME" if layer_type == "QCT" else "TRACT,STATE_NAME"
     where_clause = "GEOID LIKE '42%'" if layer_type == "QCT" else "TRACT LIKE '42%'"
 
-    all_features: List[Dict[str, Any]] = []
+    all_features: list[dict[str, Any]] = []
     offset = 0
-    error_msg: Optional[str] = None
+    error_msg: str | None = None
 
     while offset < 4000:
         params = {
@@ -328,9 +592,7 @@ def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[st
             crs="EPSG:4326",
         )
         if not gdf.empty:
-            gdf["geometry"] = gdf["geometry"].simplify(
-                tolerance=0.001, preserve_topology=True
-            )
+            gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
             is_partial = error_msg is not None
             return gdf, make_loader_status(
                 source,
@@ -349,7 +611,7 @@ def fetch_federal_boundaries(layer_type: str) -> Tuple[gpd.GeoDataFrame, Dict[st
     )
 
 
-def compute_percentile_bounds(series: pd.Series) -> Tuple[float, float]:
+def compute_percentile_bounds(series: pd.Series) -> tuple[float, float]:
     """Compute clipped 5th and 95th percentile bounds for choropleth coloring."""
     clean = pd.to_numeric(series, errors="coerce").dropna()
     if clean.empty:
@@ -361,7 +623,7 @@ def compute_percentile_bounds(series: pd.Series) -> Tuple[float, float]:
     return vmin, vmax
 
 
-def clamp_value(value: Any, vmin: float, vmax: float) -> Optional[float]:
+def clamp_value(value: Any, vmin: float, vmax: float) -> float | None:
     """Clamp numeric value into [vmin, vmax], returning None for missing/NaN inputs."""
     if value is None:
         return None
@@ -374,7 +636,7 @@ def clamp_value(value: Any, vmin: float, vmax: float) -> Optional[float]:
     return max(vmin, min(vmax, numeric))
 
 
-def resolve_region_geoid(gdf_mapped: gpd.GeoDataFrame, coords: List[float]) -> Optional[str]:
+def resolve_region_geoid(gdf_mapped: gpd.GeoDataFrame, coords: list[float]) -> str | None:
     """Resolve the tract GEOID containing [lat, lon], falling back to the nearest centroid."""
     if gdf_mapped is None or gdf_mapped.empty or "GEOID" not in gdf_mapped.columns:
         return None
@@ -397,7 +659,7 @@ def resolve_region_geoid(gdf_mapped: gpd.GeoDataFrame, coords: List[float]) -> O
     return str(gdf_mapped.loc[nearest_idx, "GEOID"])
 
 
-def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> Tuple[List[str], Dict[str, str]]:
+def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> tuple[list[str], dict[str, str]]:
     """Build sorted GEOID list and searchable human-readable labels."""
     if gdf_mapped is None or gdf_mapped.empty or "GEOID" not in gdf_mapped.columns:
         return [], {}
@@ -405,7 +667,7 @@ def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> Tuple[List[str], Dict[st
     has_namelsad = "NAMELSAD" in gdf_mapped.columns
     has_name = "NAME" in gdf_mapped.columns
 
-    labels: Dict[str, str] = {}
+    labels: dict[str, str] = {}
     for _, row in gdf_mapped.iterrows():
         geoid = str(row["GEOID"])
         if has_namelsad and pd.notna(row["NAMELSAD"]):
@@ -419,7 +681,7 @@ def build_tract_labels(gdf_mapped: gpd.GeoDataFrame) -> Tuple[List[str], Dict[st
     return sorted_geoids, labels
 
 
-def build_spillover_spatial_lookup(gdf_mapped: Optional[gpd.GeoDataFrame]) -> Dict[str, Any]:
+def build_spillover_spatial_lookup(gdf_mapped: gpd.GeoDataFrame | None) -> dict[str, Any]:
     """Build an O(1) string-GEOID position map and STRtree spatial index for spillover queries."""
     if gdf_mapped is None or gdf_mapped.empty:
         return {
@@ -429,7 +691,7 @@ def build_spillover_spatial_lookup(gdf_mapped: Optional[gpd.GeoDataFrame]) -> Di
         }
 
     geoid_values = [str(val) for val in gdf_mapped["GEOID"].tolist()]
-    geoid_to_pos: Dict[str, int] = {}
+    geoid_to_pos: dict[str, int] = {}
     for pos, geoid in enumerate(geoid_values):
         geoid_to_pos.setdefault(geoid, pos)
 
@@ -443,9 +705,9 @@ def build_spillover_spatial_lookup(gdf_mapped: Optional[gpd.GeoDataFrame]) -> Di
 def compute_spillover_halo(
     gdf_mapped: gpd.GeoDataFrame,
     primary_geoid: str,
-    anchors: List[str],
-    spatial_lookup: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    anchors: list[str],
+    spatial_lookup: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Compute topology zone type, halo radius, and intersecting spillover tract GEOIDs."""
     result = {
         "base_radius_m": 0,
@@ -471,12 +733,10 @@ def compute_spillover_halo(
         return result
 
     lookup = (
-        spatial_lookup
-        if spatial_lookup is not None
-        else build_spillover_spatial_lookup(gdf_mapped)
+        spatial_lookup if spatial_lookup is not None else build_spillover_spatial_lookup(gdf_mapped)
     )
-    geoid_to_pos: Dict[str, int] = lookup["geoid_to_pos"]
-    geoid_values: List[str] = lookup["geoid_values"]
+    geoid_to_pos: dict[str, int] = lookup["geoid_to_pos"]
+    geoid_values: list[str] = lookup["geoid_values"]
     sindex = lookup["sindex"]
 
     primary_geoid_str = str(primary_geoid)
@@ -507,7 +767,7 @@ def compute_spillover_halo(
             .iloc[0]
         )
         if sindex is None:
-            spillover_geoids: List[str] = []
+            spillover_geoids: list[str] = []
         else:
             matched_positions = sindex.query(buffer_4326, predicate="intersects")
             spillover_geoids = [
@@ -537,8 +797,8 @@ def compute_spillover_halo(
 
 def compute_multi_tract_spillover(
     gdf_mapped: gpd.GeoDataFrame,
-    tract_modifications: Dict[str, List[str]],
-) -> Tuple[List[str], List[str]]:
+    tract_modifications: dict[str, list[str]],
+) -> tuple[list[str], list[str]]:
     """Return (simulated_geoids, spillover_geoids) across all tracts with deployed anchors."""
     simulated_geoids = [str(g) for g, mods in tract_modifications.items() if mods]
     simulated_set = set(simulated_geoids)
@@ -563,10 +823,10 @@ def compute_multi_tract_spillover(
 
 def filter_counterfactual_tracts(
     gdf_mapped: gpd.GeoDataFrame,
-    simulated_geoids: List[str],
-    spillover_geoids: List[str],
+    simulated_geoids: list[str],
+    spillover_geoids: list[str],
     focus_mode: str,
-) -> Tuple[gpd.GeoDataFrame, bool]:
+) -> tuple[gpd.GeoDataFrame, bool]:
     """Filter tracts for Counterfactual Simulation mode.
 
     Returns (filtered_gdf, used_fallback_all) where used_fallback_all is True when
@@ -588,9 +848,9 @@ def filter_counterfactual_tracts(
 def compute_tract_io_projection(
     geoid: str,
     row_data: Any,
-    anchors: List[str],
-    halo_info: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    anchors: list[str],
+    halo_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Compute Input-Output (I-O) projections preserving exact multiplier math."""
     base_j = float(
         row_data["baseline_jobs"]
@@ -618,9 +878,9 @@ def compute_tract_io_projection(
     has_transit = False
     max_build_years = 1
     job_categories = set()
-    dream_flags: List[str] = []
-    stretch_flags: List[str] = []
-    plausible_flags: List[str] = []
+    dream_flags: list[str] = []
+    stretch_flags: list[str] = []
+    plausible_flags: list[str] = []
 
     if anchors:
         for anchor_name in anchors:
@@ -662,15 +922,13 @@ def compute_tract_io_projection(
                     or "Freight" in anchor_name
                 ):
                     has_transit = True
-                elif (
-                    "Campus" in anchor_name
-                    or "Hospital" in anchor_name
-                    or "Hub" in anchor_name
-                ):
+                elif "Campus" in anchor_name or "Hospital" in anchor_name or "Hub" in anchor_name:
                     has_commercial = True
 
                 if "Hospital" in anchor_name:
-                    job_categories.update(["Clinical Healthcare", "Medical Admin", "Facilities Ops"])
+                    job_categories.update(
+                        ["Clinical Healthcare", "Medical Admin", "Facilities Ops"]
+                    )
                 elif "Grocery" in anchor_name:
                     job_categories.update(["Retail Sales", "Inventory Mgt", "Customer Service"])
                 elif "College" in anchor_name:
@@ -691,7 +949,9 @@ def compute_tract_io_projection(
                     or "Rail" in anchor_name
                     or "Complete Streets" in anchor_name
                 ):
-                    job_categories.update(["Transit Operations", "Fleet Maintenance", "Civil Engineering"])
+                    job_categories.update(
+                        ["Transit Operations", "Fleet Maintenance", "Civil Engineering"]
+                    )
 
                 d = IO_MATRIX[anchor_name]
                 tot_capex += d["capex"]
@@ -773,29 +1033,47 @@ def compute_tract_io_projection(
     }
 
 
-def build_io_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
+def build_io_breakdown_df(projection: dict[str, Any]) -> pd.DataFrame:
     """Build DataFrame for the interactive I-O job breakdown chart."""
     rows = [
         {"Category": "Direct (Local)", "Projected Jobs": round(projection["tot_direct"], 1)},
-        {"Category": "Indirect (Local)", "Projected Jobs": round(projection["primary_indirect"], 1)},
+        {
+            "Category": "Indirect (Local)",
+            "Projected Jobs": round(projection["primary_indirect"], 1),
+        },
         {"Category": "Induced (Local)", "Projected Jobs": round(projection["primary_induced"], 1)},
-        {"Category": "Retail/Service (Local)", "Projected Jobs": round(projection["primary_retail"], 1)},
-        {"Category": "Spillover Halo (Regional)", "Projected Jobs": round(projection["halo_total_jobs"], 1)},
+        {
+            "Category": "Retail/Service (Local)",
+            "Projected Jobs": round(projection["primary_retail"], 1),
+        },
+        {
+            "Category": "Spillover Halo (Regional)",
+            "Projected Jobs": round(projection["halo_total_jobs"], 1),
+        },
     ]
     return pd.DataFrame(rows).set_index("Category")
 
 
-def build_halo_breakdown_df(projection: Dict[str, Any]) -> pd.DataFrame:
+def build_halo_breakdown_df(projection: dict[str, Any]) -> pd.DataFrame:
     """Build DataFrame for the regional halo spillover job breakdown chart."""
     rows = [
-        {"Spillover Channel": "Halo Indirect", "Projected Jobs": round(projection["halo_indirect"], 1)},
-        {"Spillover Channel": "Halo Induced", "Projected Jobs": round(projection["halo_induced"], 1)},
-        {"Spillover Channel": "Halo Retail / Dining", "Projected Jobs": round(projection["halo_retail"], 1)},
+        {
+            "Spillover Channel": "Halo Indirect",
+            "Projected Jobs": round(projection["halo_indirect"], 1),
+        },
+        {
+            "Spillover Channel": "Halo Induced",
+            "Projected Jobs": round(projection["halo_induced"], 1),
+        },
+        {
+            "Spillover Channel": "Halo Retail / Dining",
+            "Projected Jobs": round(projection["halo_retail"], 1),
+        },
     ]
     return pd.DataFrame(rows).set_index("Spillover Channel")
 
 
-def build_phase_timeline_df(projection: Dict[str, Any]) -> pd.DataFrame:
+def build_phase_timeline_df(projection: dict[str, Any]) -> pd.DataFrame:
     """Build multi-year phased workforce timeline DataFrame for Years 0 through Maturation."""
     max_build = int(projection["max_build_years"])
     tot_const = int(projection["tot_const"])
@@ -843,32 +1121,26 @@ def build_phase_timeline_df(projection: Dict[str, Any]) -> pd.DataFrame:
 
 def build_scenario_export_records(
     gdf_mapped: gpd.GeoDataFrame,
-    tract_modifications: Dict[str, List[str]],
+    tract_modifications: dict[str, list[str]],
     selected_geoid: str,
     selected_region: str,
     scope: str = "active",
-    precomputed_halos: Optional[Dict[str, Dict[str, Any]]] = None,
-    precomputed_projections: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> List[Dict[str, Any]]:
+    precomputed_halos: dict[str, dict[str, Any]] | None = None,
+    precomputed_projections: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Build exportable scenario records for either the active tract or all simulated tracts."""
     if scope == "all":
-        target_geoids = sorted(
-            str(g) for g, mods in tract_modifications.items() if mods
-        )
+        target_geoids = sorted(str(g) for g, mods in tract_modifications.items() if mods)
         if not target_geoids:
             target_geoids = [str(selected_geoid)]
     else:
         target_geoids = [str(selected_geoid)]
 
     spatial_lookup = None
-    geoid_to_pos: Dict[str, int] = {}
-    records: List[Dict[str, Any]] = []
+    geoid_to_pos: dict[str, int] = {}
+    records: list[dict[str, Any]] = []
     for geoid in target_geoids:
-        proj = (
-            precomputed_projections.get(geoid)
-            if precomputed_projections is not None
-            else None
-        )
+        proj = precomputed_projections.get(geoid) if precomputed_projections is not None else None
         if proj is None:
             if spatial_lookup is None:
                 spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
@@ -878,11 +1150,7 @@ def build_scenario_export_records(
                 continue
             row_data = gdf_mapped.iloc[row_pos]
             anchors = tract_modifications.get(geoid, [])
-            halo_info = (
-                precomputed_halos.get(geoid)
-                if precomputed_halos is not None
-                else None
-            )
+            halo_info = precomputed_halos.get(geoid) if precomputed_halos is not None else None
             if halo_info is None:
                 halo_info = compute_spillover_halo(
                     gdf_mapped, geoid, anchors, spatial_lookup=spatial_lookup
@@ -978,7 +1246,7 @@ def sanitize_dataframe_for_csv(df: pd.DataFrame) -> pd.DataFrame:
     return sanitized
 
 
-def export_scenario_csv(records: List[Dict[str, Any]]) -> str:
+def export_scenario_csv(records: list[dict[str, Any]]) -> str:
     """Serialize scenario export records to a flat CSV string."""
     flat_rows = []
     for rec in records:
@@ -993,13 +1261,13 @@ def export_scenario_csv(records: List[Dict[str, Any]]) -> str:
 
 
 def export_scenario_json(
-    records: List[Dict[str, Any]],
+    records: list[dict[str, Any]],
     selected_region: str,
     scope: str,
 ) -> str:
     """Serialize scenario export records with summary metadata to a JSON string."""
     payload = {
-        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "exported_at": datetime.now(UTC).isoformat(),
         "scope": scope,
         "selected_region": selected_region,
         "tract_count": len(records),
@@ -1017,12 +1285,12 @@ def export_scenario_json(
 
 
 def _normalize_modifications_key(
-    tract_modifications: Optional[Dict[str, Iterable[str]]],
-) -> Tuple[Tuple[str, Tuple[str, ...]], ...]:
+    tract_modifications: dict[str, Iterable[str]] | None,
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """Return a canonical hashable representation of tract modifications."""
     if not isinstance(tract_modifications, dict):
         return ()
-    items: List[Tuple[str, Tuple[str, ...]]] = []
+    items: list[tuple[str, tuple[str, ...]]] = []
     for geoid in sorted(tract_modifications.keys(), key=str):
         anchors = tract_modifications[geoid]
         if not anchors:
@@ -1036,14 +1304,14 @@ def _normalize_modifications_key(
 def get_memoized_scenario_exports(
     session_state: MutableMapping[str, Any],
     gdf_mapped: gpd.GeoDataFrame,
-    tract_modifications: Dict[str, List[str]],
+    tract_modifications: dict[str, list[str]],
     selected_geoid: str,
     selected_region: str,
     scope: str = "active",
-    precomputed_halos: Optional[Dict[str, Dict[str, Any]]] = None,
-    precomputed_projections: Optional[Dict[str, Dict[str, Any]]] = None,
+    precomputed_halos: dict[str, dict[str, Any]] | None = None,
+    precomputed_projections: dict[str, dict[str, Any]] | None = None,
     cache_state_key: str = "_scenario_export_payload_cache",
-) -> Tuple[List[Dict[str, Any]], str, str]:
+) -> tuple[list[dict[str, Any]], str, str]:
     """Return memoized ``(records, csv_payload, json_payload)`` keyed by export inputs."""
     cache_key = (
         str(scope),

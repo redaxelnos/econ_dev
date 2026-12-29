@@ -103,7 +103,7 @@ def discover_latest_lodes_years(
     lookback: int = 5,
 ) -> tuple[int, int]:
     """Discover the latest available PA LODES8 WAC year and its 5-year prior baseline."""
-    start_probe = max_year or dt.datetime.now(dt.timezone.utc).year
+    start_probe = max_year or dt.datetime.now(dt.UTC).year
     for year in range(start_probe, min_year - 1, -1):
         end_url = f"{LODES_BASE_URL}/wac/pa_wac_S000_JT00_{year}.csv.gz"
         if _head_exists(session, end_url):
@@ -122,7 +122,7 @@ def discover_latest_tiger_year(
     min_year: int = 2020,
 ) -> int:
     """Discover the latest available TIGER/Line Pennsylvania tract shapefile year."""
-    start_probe = max_year or dt.datetime.now(dt.timezone.utc).year
+    start_probe = max_year or dt.datetime.now(dt.UTC).year
     for year in range(start_probe, min_year - 1, -1):
         url = f"{TIGER_BASE_URL}/TIGER{year}/TRACT/tl_{year}_42_tract.zip"
         if _head_exists(session, url):
@@ -139,7 +139,7 @@ def discover_latest_acs_year(
     min_year: int = 2020,
 ) -> tuple[int, str]:
     """Discover the latest available ACS 5-Year vintage and transport mode ('api' or 'summary_file')."""
-    start_probe = max_year or dt.datetime.now(dt.timezone.utc).year
+    start_probe = max_year or dt.datetime.now(dt.UTC).year
     if api_key:
         for year in range(start_probe, min_year - 1, -1):
             base_url = f"{ACS_API_BASE_URL}/{year}/acs/acs5"
@@ -162,10 +162,7 @@ def discover_latest_acs_year(
                 continue
 
     for year in range(start_probe, min_year - 1, -1):
-        url = (
-            f"{ACS_SF_BASE_URL}/{year}/table-based-SF/data/5YRData/"
-            f"acsdt5y{year}-b25077.dat"
-        )
+        url = f"{ACS_SF_BASE_URL}/{year}/table-based-SF/data/5YRData/acsdt5y{year}-b25077.dat"
         if _head_exists(session, url):
             return year, "summary_file"
 
@@ -201,9 +198,7 @@ def fetch_lodes8(start_year: int, end_year: int) -> tuple[pd.DataFrame, str]:
             dtype={"w_geocode": str},
             chunksize=50_000,
         ):
-            merged = chunk.merge(
-                xwalk, left_on="w_geocode", right_on="tabblk2020", how="inner"
-            )
+            merged = chunk.merge(xwalk, left_on="w_geocode", right_on="tabblk2020", how="inner")
             grouped = merged.groupby("trct", as_index=False)[["C000", "CE03"]].sum()
             parts.append(grouped)
         if not parts:
@@ -249,9 +244,7 @@ def fetch_tiger_tracts(year: int) -> tuple[gpd.GeoDataFrame, str]:
     keep_cols = [c for c in ["GEOID", "NAME", "NAMELSAD", "geometry"] if c in gdf.columns]
     gdf = gdf[keep_cols].copy()
     gdf["GEOID"] = gdf["GEOID"].astype(str).str.strip()
-    gdf["geometry"] = gdf["geometry"].simplify(
-        tolerance=SIMPLIFY_TOLERANCE, preserve_topology=True
-    )
+    gdf["geometry"] = gdf["geometry"].simplify(tolerance=SIMPLIFY_TOLERANCE, preserve_topology=True)
     return gdf, tiger_url
 
 
@@ -297,10 +290,7 @@ def fetch_acs_b25077(
         df["median_home_value"] = clean_acs_home_values(df["B25077_001E"])
         return df[["GEOID", "median_home_value"]].copy(), endpoint
 
-    endpoint = (
-        f"{ACS_SF_BASE_URL}/{year}/table-based-SF/data/5YRData/"
-        f"acsdt5y{year}-b25077.dat"
-    )
+    endpoint = f"{ACS_SF_BASE_URL}/{year}/table-based-SF/data/5YRData/acsdt5y{year}-b25077.dat"
     resp = session.get(endpoint, timeout=120)
     resp.raise_for_status()
     df_raw = pd.read_csv(
@@ -309,7 +299,9 @@ def fetch_acs_b25077(
         usecols=["GEO_ID", "B25077_E001"],
         dtype=str,
     )
-    pa_tracts = df_raw[df_raw["GEO_ID"].str.startswith(f"1400000US{PA_STATE_FIPS}", na=False)].copy()
+    pa_tracts = df_raw[
+        df_raw["GEO_ID"].str.startswith(f"1400000US{PA_STATE_FIPS}", na=False)
+    ].copy()
     pa_tracts["GEOID"] = pa_tracts["GEO_ID"].str.slice(-11)
     pa_tracts["median_home_value"] = clean_acs_home_values(pa_tracts["B25077_E001"])
     return pa_tracts[["GEOID", "median_home_value"]].copy(), endpoint
@@ -386,9 +378,7 @@ def fetch_arcgis_pa_layer(
     gdf["GEOID"] = gdf["GEOID"].astype(str).str.strip()
     if "TRACT" in gdf.columns:
         gdf["TRACT"] = gdf["TRACT"].astype(str).str.strip()
-    gdf["geometry"] = gdf["geometry"].simplify(
-        tolerance=SIMPLIFY_TOLERANCE, preserve_topology=True
-    )
+    gdf["geometry"] = gdf["geometry"].simplify(tolerance=SIMPLIFY_TOLERANCE, preserve_topology=True)
     gdf["Designation"] = designation
     return gdf, query_url, vintage
 
@@ -453,7 +443,7 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
     """Fetch, validate, stage, and atomically publish all versioned snapshots and manifest."""
     output_dir.mkdir(parents=True, exist_ok=True)
     session = _http_session()
-    now_utc = dt.datetime.now(dt.timezone.utc)
+    now_utc = dt.datetime.now(dt.UTC)
     refreshed_at_utc = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     snapshot_id = now_utc.strftime("%Y%m%dT%H%M%SZ")
 
@@ -476,14 +466,10 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
     df_acs, acs_endpoint = fetch_acs_b25077(session, acs_year, acs_mode, api_key=api_key)
 
     print("Fetching HUD Qualified Census Tracts (QCT)...")
-    gdf_qct, qct_endpoint, qct_vintage = fetch_arcgis_pa_layer(
-        session, HUD_QCT_SERVICE_URL, "QCT"
-    )
+    gdf_qct, qct_endpoint, qct_vintage = fetch_arcgis_pa_layer(session, HUD_QCT_SERVICE_URL, "QCT")
 
     print("Fetching HUD Opportunity Zones (OZ)...")
-    gdf_oz, oz_endpoint, oz_vintage = fetch_arcgis_pa_layer(
-        session, HUD_OZ_SERVICE_URL, "OZ"
-    )
+    gdf_oz, oz_endpoint, oz_vintage = fetch_arcgis_pa_layer(session, HUD_OZ_SERVICE_URL, "OZ")
 
     # Merge TIGER + LODES8 + ACS on 11-digit PA GEOID
     gdf_tracts = gdf_tiger.merge(df_jobs, on="GEOID", how="left")
@@ -502,9 +488,7 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
     # Validate everything BEFORE writing or touching existing snapshots
     print("Validating datasets...")
     validate_tracts_snapshot(gdf_tracts)
-    validate_geodataframe(
-        gdf_qct, "hud_qct", ["GEOID", "TRACT", "NAME", "Designation", "geometry"]
-    )
+    validate_geodataframe(gdf_qct, "hud_qct", ["GEOID", "TRACT", "NAME", "Designation", "geometry"])
     validate_geodataframe(
         gdf_oz, "opportunity_zones", ["GEOID", "TRACT", "STATE_NAME", "Designation", "geometry"]
     )

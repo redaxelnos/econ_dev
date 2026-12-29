@@ -10,7 +10,8 @@ SC 2.5.1 (Pointer Gestures) alternatives for PyDeck and Folium map workflows:
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Dict, Iterable, Optional, Sequence, Tuple
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any
 
 import streamlit as st
 from shapely.geometry import box, shape
@@ -21,7 +22,7 @@ from a11y_helpers import (
     queue_live_announcement,
 )
 
-PRESET_CORRIDORS: Dict[str, Dict[str, Any]] = {
+PRESET_CORRIDORS: dict[str, dict[str, Any]] = {
     "Custom Coordinates": None,
     "Pittsburgh / Allegheny Metro (I-79 / I-376)": {
         "north": 40.68,
@@ -77,7 +78,7 @@ def apply_navigation_action(
     min_zoom: float = 2.0,
     max_zoom: float = 18.0,
     zoom_step: float = 1.0,
-) -> Tuple[float, float, float]:
+) -> tuple[float, float, float]:
     """Compute the updated (lat, lon, zoom) for a single-pointer navigation action."""
     step = compute_pan_step(zoom)
     new_lat = float(lat)
@@ -110,7 +111,7 @@ def init_map_view_state(
     default_lon: float,
     default_zoom: float,
     context_key: Any = None,
-) -> Tuple[float, float, float]:
+) -> tuple[float, float, float]:
     """Initialize or context-reset map viewport state in st.session_state."""
     lat_key = f"{key_prefix}_lat"
     lon_key = f"{key_prefix}_lon"
@@ -141,7 +142,7 @@ def focus_map_on(
     key_prefix: str,
     lat: float,
     lon: float,
-    min_zoom: Optional[float] = None,
+    min_zoom: float | None = None,
 ) -> None:
     """Center the tracked map viewport on (lat, lon) without triggering a loop."""
     st.session_state[f"{key_prefix}_lat"] = round(float(lat), 6)
@@ -178,8 +179,8 @@ def render_map_navigation_controls(
     zoom_step: float = 1.0,
     label: str = "Map Navigation Controls (Keyboard & Single-Pointer)",
     live_region: Any = None,
-    status_state_key: Optional[str] = None,
-) -> Tuple[float, float, float]:
+    status_state_key: str | None = None,
+) -> tuple[float, float, float]:
     """Render single-pointer / keyboard Pan, Zoom, and Reset View buttons with live-region updates."""
     lat, lon, zoom = init_map_view_state(
         key_prefix=key_prefix,
@@ -247,10 +248,10 @@ def render_map_navigation_controls(
 def sync_selection_from_map(
     state_prefix: str,
     selector_key: str,
-    map_selected_id: Optional[str],
+    map_selected_id: str | None,
     valid_ids: Iterable[str],
     allow_none: bool = True,
-) -> Optional[str]:
+) -> str | None:
     """Synchronize a map selection event into session state without rerun loops.
 
     Tracks the last observed map selection ID so stale map payloads never
@@ -290,11 +291,11 @@ def render_synced_selectbox(
     state_prefix: str,
     selector_key: str,
     placeholder: str = "Choose an option...",
-    help_text: Optional[str] = None,
-    center_lookup: Optional[Dict[Any, Tuple[float, float]]] = None,
-    map_key_prefix: Optional[str] = None,
-    focus_min_zoom: Optional[float] = None,
-    external_state_key: Optional[str] = None,
+    help_text: str | None = None,
+    center_lookup: dict[Any, tuple[float, float]] | None = None,
+    map_key_prefix: str | None = None,
+    focus_min_zoom: float | None = None,
+    external_state_key: str | None = None,
 ) -> Any:
     """Render a searchable st.selectbox synced with map state and optional auto-center."""
     selected_key = f"{state_prefix}_selected_id"
@@ -346,7 +347,7 @@ def build_bounding_box_polygon(
     south: float,
     east: float,
     west: float,
-) -> Tuple[Optional[Any], Optional[str]]:
+) -> tuple[Any | None, str | None]:
     """Validate latitude/longitude bounds and build a Shapely bounding-box polygon."""
     try:
         n = float(north)
@@ -368,7 +369,7 @@ def build_bounding_box_polygon(
     return box(w, s, e, n), None
 
 
-def parse_geojson_polygon(geojson_text: str) -> Tuple[Optional[Any], Optional[str]]:
+def parse_geojson_polygon(geojson_text: str) -> tuple[Any | None, str | None]:
     """Parse and validate a GeoJSON Polygon/MultiPolygon, Feature, or FeatureCollection."""
     if not geojson_text or not geojson_text.strip():
         return None, "GeoJSON input is empty."
@@ -412,8 +413,8 @@ def parse_geojson_polygon(geojson_text: str) -> Tuple[Optional[Any], Optional[st
 def render_coordinate_boundary_form(
     state_key: str = "custom_boundary_geojson",
     source_key: str = "custom_boundary_source",
-    map_key_prefix: Optional[str] = None,
-) -> Optional[Any]:
+    map_key_prefix: str | None = None,
+) -> Any | None:
     """Render a keyboard-operable coordinate & GeoJSON boundary form.
 
     Returns the active Shapely polygon stored in session state (or None).
@@ -494,7 +495,6 @@ def render_coordinate_boundary_form(
 
         btn_apply, btn_clear = st.columns([1, 1])
         if btn_apply.button("Apply Boundary", key=f"{state_key}_apply_btn", width="stretch"):
-        if btn_apply.button("✅ Apply Boundary", key=f"{state_key}_apply_btn", width="stretch"):
             if geojson_text and geojson_text.strip():
                 poly, err = parse_geojson_polygon(geojson_text)
             else:
@@ -513,7 +513,6 @@ def render_coordinate_boundary_form(
                 st.rerun()
 
         if btn_clear.button("Clear Boundary", key=f"{state_key}_clear_btn", width="stretch"):
-        if btn_clear.button("🗑️ Clear Boundary", key=f"{state_key}_clear_btn", width="stretch"):
             st.session_state[state_key] = None
             st.session_state[source_key] = None
             st.session_state[geojson_key] = ""
