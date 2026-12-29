@@ -356,6 +356,92 @@ IO_MATRIX = {
     },
 }
 
+_MEDICAL_AMENITIES = frozenset({"Hospital", "Clinic", "Dentist", "Doctors", "Pharmacy"})
+_FOOD_AMENITIES = frozenset({"Supermarket", "Convenience", "Mall"})
+_EDUCATION_AMENITIES = frozenset({"University", "College"})
+_FINANCIAL_AMENITIES = frozenset({"Bank"})
+
+
+def recommend_tract_anchors(
+    baseline_jobs: Optional[float],
+    detected_features: Optional[Iterable[str]],
+) -> Tuple[str, str]:
+    """Return canonical ``(likely_anchor, dream_anchor)`` keys from ``FEATURE_OPTIONS``.
+
+    Both returned strings are guaranteed to exist in ``FEATURE_OPTIONS`` and ``IO_MATRIX``.
+    """
+    jobs = float(baseline_jobs) if baseline_jobs is not None and not pd.isna(baseline_jobs) else 0.0
+    features = set(detected_features or ())
+
+    has_med = bool(features & _MEDICAL_AMENITIES)
+    has_food = bool(features & _FOOD_AMENITIES)
+    has_edu = bool(features & _EDUCATION_AMENITIES)
+    has_fin = bool(features & _FINANCIAL_AMENITIES)
+
+    if jobs > 3000:
+        if has_med and not has_edu:
+            return (
+                "Medium / Regional-Scale College / University",
+                "Large / Enterprise Mega-Scale Tech / R&D Campus",
+            )
+        if has_edu and not has_med:
+            return (
+                "Medium / Regional-Scale Hospital / Medical Center",
+                "Large / Enterprise Mega-Scale Advanced Manufacturing",
+            )
+        return (
+            "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+            "Large / Enterprise Smart Freight Corridor",
+        )
+
+    if jobs > 800:
+        if has_food and has_fin:
+            return (
+                "Small / Community-Scale Childcare Facility",
+                "Medium / Regional-Scale Hospital / Medical Center",
+            )
+        if has_food and not has_fin:
+            return (
+                "Small / Community-Scale Bank / Financial Institution",
+                "Medium / Regional-Scale Tech / R&D Campus",
+            )
+        return (
+            "Small / Community-Scale Grocery Store / Supermarket",
+            "Large / Enterprise Mega-Scale Hospital / Medical Center",
+        )
+
+    if has_food:
+        return (
+            "Small / Community EV Charging & Micro-Grid Hub",
+            "Medium / Regional-Scale Advanced Manufacturing",
+        )
+    return (
+        "Small / Community-Scale Childcare Facility",
+        "Small / Community-Scale Bank / Financial Institution",
+    )
+
+
+def apply_recommended_anchor(
+    tract_modifications: MutableMapping[str, List[str]],
+    geoid: str,
+    anchor: str,
+) -> Tuple[List[str], bool]:
+    """Idempotently deploy a canonical anchor onto a tract in ``tract_modifications``.
+
+    Returns ``(updated_anchors, was_added)``. Raises ``ValueError`` if ``anchor`` is not
+    present in ``IO_MATRIX``.
+    """
+    if anchor not in IO_MATRIX:
+        raise ValueError(f"Anchor '{anchor}' is not in the canonical IO_MATRIX catalog.")
+    geoid_key = str(geoid)
+    existing = list(tract_modifications.get(geoid_key, []))
+    if anchor in existing:
+        tract_modifications[geoid_key] = existing
+        return existing, False
+    existing.append(anchor)
+    tract_modifications[geoid_key] = existing
+    return existing, True
+
 
 def make_loader_status(
     source: str,

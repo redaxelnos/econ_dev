@@ -16,10 +16,11 @@ To automatically apply Ruff formatting fixes locally:
 ruff format .
 ```
 
-To run the test suite:
+To run the test suite (matching the `test` job in `.github/workflows/ci.yml`):
 
 ```bash
-pytest
+pip install pytest==9.2.0
+pytest -v
 ```
 
 ## Standards
@@ -67,6 +68,15 @@ import branca
 import streamlit_folium
 print('All econ_dev dependencies imported successfully')
 "
+```
+
+### 5. Unit Test Suite
+
+Install the exact-pinned `pytest` version used in CI and run the full test suite:
+
+```bash
+pip install pytest==9.2.0
+pytest -v
 ```
 
 ## Dependency Management
