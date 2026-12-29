@@ -20,7 +20,12 @@ def _legacy_aggregate_wac_chunks(chunks, xwalk: pd.DataFrame) -> pd.DataFrame:
 def test_multi_chunk_matches_legacy_merge_and_concat():
     xwalk = pd.DataFrame(
         {
-            "tabblk2020": ["420030103001000", "420030103001001", "420030201001000", "421010001001000"],
+            "tabblk2020": [
+                "420030103001000",
+                "420030103001001",
+                "420030201001000",
+                "421010001001000",
+            ],
             "trct": ["42003010300", "42003010300", "42003020100", "42101000100"],
         }
     )
@@ -131,7 +136,9 @@ def test_downstream_outer_merge_with_empty_year():
     )
     tract_16 = aggregate_wac_chunks([], xwalk_map)
 
-    df_jobs = pd.merge(tract_21, tract_16, on="trct", suffixes=("_21", "_16"), how="outer").fillna(0)
+    df_jobs = pd.merge(tract_21, tract_16, on="trct", suffixes=("_21", "_16"), how="outer").fillna(
+        0
+    )
     assert list(df_jobs["trct"]) == ["42003010300"]
     assert df_jobs["C000_21"].iloc[0] == 30
     assert df_jobs["C000_16"].iloc[0] == 0

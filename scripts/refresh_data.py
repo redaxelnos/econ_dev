@@ -673,7 +673,6 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
 
     print("Fetching HUD Opportunity Zones (OZ)...")
     gdf_oz, oz_endpoint, oz_vintage = fetch_arcgis_pa_layer(session, HUD_OZ_SERVICE_URL, "OZ")
-
     print("Fetching WPRDC Pittsburgh Commercial Building Permits...")
     gdf_permits, permits_endpoint, permits_vintage, permits_resource_id = (
         fetch_wprdc_commercial_permits(session)
@@ -838,7 +837,14 @@ def main(argv: list[str] | None = None) -> int:
     api_key = os.environ.get("CENSUS_API_KEY") or None
     try:
         build_and_write_snapshots(args.output_dir, api_key=api_key)
-    except Exception as exc:
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError,
+        requests.RequestException,
+    ) as exc:
         safe_details = redact_secrets(str(exc), api_key=api_key)
         print(
             f"ERROR: Data refresh failed; existing snapshots were preserved. Details: {safe_details}",
