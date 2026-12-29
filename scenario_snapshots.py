@@ -411,9 +411,7 @@ def export_scenarios_json(
             portfolio = portfolios[name]
         else:
             portfolio = compute_scenario_portfolio(gdf_mapped, mods)
-        portfolio_summary = {
-            k: v for k, v in portfolio.items() if k != "tract_breakdowns"
-        }
+        portfolio_summary = {k: v for k, v in portfolio.items() if k != "tract_breakdowns"}
         exported_scenarios.append(
             {
                 "name": name,

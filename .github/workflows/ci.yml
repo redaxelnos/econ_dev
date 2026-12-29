@@ -6,16 +6,6 @@ on:
   pull_request:
     branches: ["main"]
 
-jobs:
-  lint:
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-    branches: [main]
-  pull_request:
-    branches: [main]
-
 permissions:
   contents: read
 
@@ -35,16 +25,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: Install Ruff
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install ruff==0.17.6
-
-      - name: Lint and format check with Ruff
-        run: |
-          ruff check .
-          ruff format --check .
           cache: pip
           cache-dependency-path: requirements.txt
 
@@ -53,13 +33,73 @@ jobs:
           sudo apt-get update
           tr -d '\r' < packages.txt | grep -v '^\s*#' | grep -v '^\s*$' | xargs -r sudo apt-get install -y --no-install-recommends
 
-      - name: Install Python dependencies
+      - name: Install Python dependencies and CI tools
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install ruff==0.17.6 pytest
 
-      - name: Compile application entrypoint
-        run: python -m py_compile app.py
+      - name: Lint and format check with Ruff
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Compile all Python modules
+        run: python -m compileall -q .
+
+      - name: Verify app.py entrypoint structure
+        run: |
+          python - <<'EOF'
+          import ast
+          from pathlib import Path
+
+          source = Path("app.py").read_text(encoding="utf-8")
+          tree = ast.parse(source, filename="app.py")
+
+          main_defs = [
+              node for node in tree.body
+              if isinstance(node, ast.FunctionDef) and node.name == "main"
+          ]
+          assert len(main_defs) == 1, f"Expected 1 top-level def main(), found {len(main_defs)}"
+
+          main_guards = []
+          for node in tree.body:
+              if (
+                  isinstance(node, ast.If)
+                  and isinstance(node.test, ast.Compare)
+                  and isinstance(node.test.left, ast.Name)
+                  and node.test.left.id == "__name__"
+                  and len(node.test.ops) == 1
+                  and isinstance(node.test.ops[0], ast.Eq)
+                  and len(node.test.comparators) == 1
+                  and isinstance(node.test.comparators[0], ast.Constant)
+                  and node.test.comparators[0].value == "__main__"
+              ):
+                  main_guards.append(node)
+          assert len(main_guards) == 1, f"Expected 1 __main__ guard, found {len(main_guards)}"
+
+          page_config_calls = [
+              node for node in ast.walk(tree)
+              if isinstance(node, ast.Call)
+              and isinstance(node.func, ast.Attribute)
+              and node.func.attr == "set_page_config"
+          ]
+          assert len(page_config_calls) == 1, (
+              f"Expected 1 st.set_page_config() call, found {len(page_config_calls)}"
+          )
+
+          main_page_config_calls = [
+              node for node in ast.walk(main_defs[0])
+              if isinstance(node, ast.Call)
+              and isinstance(node.func, ast.Attribute)
+              and node.func.attr == "set_page_config"
+          ]
+          assert len(main_page_config_calls) == 1, (
+              "st.set_page_config() must be called inside main(), not at module top level"
+          )
+
+          print("app.py AST entrypoint check passed")
+          EOF
 
       - name: Verify dependency imports
         run: |
@@ -75,3 +115,6 @@ jobs:
           import streamlit_folium
           print('All econ_dev dependencies imported successfully')
           "
+
+      - name: Run test suite
+        run: python -m pytest

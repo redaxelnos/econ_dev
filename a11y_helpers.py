@@ -30,6 +30,8 @@ _SHARED_HEADING_SR_CSS = """
     .a11y-h4 { font-size: 1.125rem; font-weight: 600; }
     .a11y-h5 { font-size: 1.0rem; font-weight: 600; }
     .a11y-h6 { font-size: 0.9rem; font-weight: 600; }
+"""
+
 _SR_ONLY_CSS = """
     .a11y-h-compact {
         font-size: 0.95rem;
@@ -54,7 +56,6 @@ _SR_ONLY_CSS = """
 
 def decorative_icon(emoji: str) -> str:
     """Wrap a decorative emoji or color swatch so assistive technologies ignore it (WCAG 1.1.1 Situation F)."""
-    """Wrap a decorative emoji so assistive technologies ignore it (WCAG 1.1.1 Situation F)."""
     return f'<span aria-hidden="true">{html.escape(emoji)}</span>'
 
 
@@ -94,8 +95,6 @@ def build_heading_html(
 def render_heading(
     text: str,
     level: int = 2,
-    emoji: Optional[str] = None,
-    sidebar: bool = False,
     visual_level: Optional[Union[int, str]] = None,
     container: Any = None,
     extra_class: str = "",
@@ -103,17 +102,6 @@ def render_heading(
     sidebar: bool = False,
 ) -> None:
     """Render a semantic HTML heading (<h1..h6>) with independent visual styling."""
-    target = (st.sidebar if sidebar else st) if container is None else container
-    target.markdown(
-        build_heading_html(
-            text,
-            level=level,
-            visual_level=visual_level,
-            extra_class=extra_class,
-            emoji=emoji,
-        ),
-        unsafe_allow_html=True,
-    """Render a semantic HTML heading (<h1..h6>) with optional aria-hidden emoji and styling."""
     clamped_level = max(1, min(6, int(level)))
     markup = build_heading_html(
         text,
@@ -122,12 +110,7 @@ def render_heading(
         extra_class=extra_class,
         emoji=emoji,
     )
-    if container is not None:
-        target = container
-    elif sidebar:
-        target = st.sidebar
-    else:
-        target = st
+    target = (st.sidebar if sidebar else st) if container is None else container
     target.markdown(markup, unsafe_allow_html=True)
 
 
@@ -280,23 +263,9 @@ def flush_live_announcement(
 def get_a11y_css(theme: str = "dark") -> str:
     """Return CSS for semantic headings, sr-only live regions, visualization summaries, and companion tables."""
     if theme == "light":
-        return (
-            "<style>\n"
-            + _SHARED_HEADING_SR_CSS
-            + """
-            .a11y-viz-summary {
-def get_a11y_css(theme: str = "dark") -> str:
-    """Return CSS for accessible headings, live regions, summaries, and semantic companion tables."""
-    if theme == "light":
         return f"""
         <style>
-            .a11y-heading {{ margin-top: 0.4rem; margin-bottom: 0.5rem; font-weight: 700; line-height: 1.3; }}
-            .a11y-h1 {{ font-size: 2.1rem; }}
-            .a11y-h2 {{ font-size: 1.5rem; }}
-            .a11y-h3 {{ font-size: 1.25rem; }}
-            .a11y-h4 {{ font-size: 1.05rem; }}
-            .a11y-h5 {{ font-size: 1.0rem; }}
-            .a11y-h6 {{ font-size: 0.9rem; }}
+            {_SHARED_HEADING_SR_CSS}
             {_SR_ONLY_CSS}
             .a11y-viz-summary {{
                 background-color: #f8f9fa;
@@ -363,24 +332,12 @@ def get_a11y_css(theme: str = "dark") -> str:
             }}
         </style>
         """
-        )
 
-    return (
-        "<style>\n"
-        + _SHARED_HEADING_SR_CSS
-        + """
-        .a11y-heading { color: #f0f6fc; }
-        .a11y-viz-summary {
     return f"""
     <style>
-        .a11y-heading {{ margin-top: 0.4rem; margin-bottom: 0.5rem; font-weight: 700; line-height: 1.3; color: #f0f6fc; }}
-        .a11y-h1 {{ font-size: 2.1rem; }}
-        .a11y-h2 {{ font-size: 1.45rem; }}
-        .a11y-h3 {{ font-size: 1.2rem; }}
-        .a11y-h4 {{ font-size: 1.02rem; }}
-        .a11y-h5 {{ font-size: 1.0rem; }}
-        .a11y-h6 {{ font-size: 0.9rem; }}
+        {_SHARED_HEADING_SR_CSS}
         {_SR_ONLY_CSS}
+        .a11y-heading {{ color: #f0f6fc; }}
         .a11y-viz-summary {{
             background-color: #161b22;
             color: #e6edf3;
@@ -447,12 +404,10 @@ def get_a11y_css(theme: str = "dark") -> str:
         }}
     </style>
     """
-    )
 
 
 def inject_a11y_styles(theme: str = "dark") -> None:
     """Inject accessible heading, sr-only, summary, and table CSS into the Streamlit page."""
-    """Inject accessible heading, live-region, summary, and table CSS into the Streamlit page."""
     st.markdown(get_a11y_css(theme=theme), unsafe_allow_html=True)
 
 
