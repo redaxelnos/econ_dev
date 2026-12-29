@@ -30,6 +30,7 @@ _SHARED_HEADING_SR_CSS = """
     .a11y-h4 { font-size: 1.125rem; font-weight: 600; }
     .a11y-h5 { font-size: 1.0rem; font-weight: 600; }
     .a11y-h6 { font-size: 0.9rem; font-weight: 600; }
+"""
 _SR_ONLY_CSS = """
     .a11y-h-compact {
         font-size: 0.95rem;
@@ -94,25 +95,12 @@ def build_heading_html(
 def render_heading(
     text: str,
     level: int = 2,
-    emoji: Optional[str] = None,
-    sidebar: bool = False,
     visual_level: Optional[Union[int, str]] = None,
     container: Any = None,
     extra_class: str = "",
     emoji: Optional[str] = None,
     sidebar: bool = False,
 ) -> None:
-    """Render a semantic HTML heading (<h1..h6>) with independent visual styling."""
-    target = (st.sidebar if sidebar else st) if container is None else container
-    target.markdown(
-        build_heading_html(
-            text,
-            level=level,
-            visual_level=visual_level,
-            extra_class=extra_class,
-            emoji=emoji,
-        ),
-        unsafe_allow_html=True,
     """Render a semantic HTML heading (<h1..h6>) with optional aria-hidden emoji and styling."""
     clamped_level = max(1, min(6, int(level)))
     markup = build_heading_html(
@@ -278,14 +266,6 @@ def flush_live_announcement(
 
 
 def get_a11y_css(theme: str = "dark") -> str:
-    """Return CSS for semantic headings, sr-only live regions, visualization summaries, and companion tables."""
-    if theme == "light":
-        return (
-            "<style>\n"
-            + _SHARED_HEADING_SR_CSS
-            + """
-            .a11y-viz-summary {
-def get_a11y_css(theme: str = "dark") -> str:
     """Return CSS for accessible headings, live regions, summaries, and semantic companion tables."""
     if theme == "light":
         return f"""
@@ -363,14 +343,7 @@ def get_a11y_css(theme: str = "dark") -> str:
             }}
         </style>
         """
-        )
 
-    return (
-        "<style>\n"
-        + _SHARED_HEADING_SR_CSS
-        + """
-        .a11y-heading { color: #f0f6fc; }
-        .a11y-viz-summary {
     return f"""
     <style>
         .a11y-heading {{ margin-top: 0.4rem; margin-bottom: 0.5rem; font-weight: 700; line-height: 1.3; color: #f0f6fc; }}
@@ -447,7 +420,6 @@ def get_a11y_css(theme: str = "dark") -> str:
         }}
     </style>
     """
-    )
 
 
 def inject_a11y_styles(theme: str = "dark") -> None:
