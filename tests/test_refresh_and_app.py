@@ -23,7 +23,7 @@ import refresh_data  # noqa: E402
 DATA_DIR = REPO_ROOT / "data"
 MANIFEST_PATH = DATA_DIR / "data_manifest.json"
 APP_PATH = REPO_ROOT / "app.py"
-WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "refresh_data.yml"
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "data-refresh.yml"
 REQUIREMENTS_PATH = REPO_ROOT / "requirements.txt"
 
 
