@@ -3,8 +3,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import geopandas as gpd
-import pandas as pd
-import pytest
 import requests
 from shapely.errors import GEOSException
 from shapely.geometry import Polygon

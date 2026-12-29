@@ -809,7 +809,6 @@ def build_phase_timeline_df(projection: Dict[str, Any]) -> pd.DataFrame:
         )
     )
 
-    ramp_start = max_build + 1
     ramp_end = max_build + 3
     horizon_end = max_build + 6
 
