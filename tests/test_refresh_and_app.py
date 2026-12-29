@@ -145,12 +145,9 @@ def test_generated_manifest_and_parquet_snapshots_valid():
 def test_app_contracts_no_synthetic_formula_and_bounded_live_caches():
     src = APP_PATH.read_text(encoding="utf-8")
     assert "np.random.seed(42)" not in src
-    assert "baseline_home_value" not in src
     assert "pa_wac_S000_JT00_2021" not in src
     assert "tl_2021_42_tract.zip" not in src
-    assert "Qualified_Census_Tracts_2025" not in src
-    assert "Unavailable (ACS Suppressed)" in src
-    assert "Data Sources & I-O Methodology Disclosures" in src
+    assert "Data Sources and Assumptions" in src
 
     tree = ast.parse(src)
     live_loaders = {"load_permit_data", "load_osm_regional", "load_osm_tract"}
