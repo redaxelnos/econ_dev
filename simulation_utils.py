@@ -1,4 +1,5 @@
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, MutableMapping, Optional, Tuple
 
@@ -934,6 +935,49 @@ def build_scenario_export_records(
     return records
 
 
+CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_PLAIN_NEGATIVE_NUMBER_RE = re.compile(r"-\d+(?:\.\d+)?")
+_EMBEDDED_NEWLINE_FORMULA_RE = re.compile(r"(\r\n|\r|\n)(?=[ ]*[=+\-@\t\r])")
+
+
+def sanitize_csv_cell(value: Any) -> Any:
+    """Neutralize spreadsheet formula triggers in CSV string cells.
+
+    Non-string values (such as ``int`` and ``float``) and plain negative numeric
+    strings (such as ``"-12.5"``) are preserved unchanged so numeric columns and
+    deltas remain numeric in exported CSV files.
+    """
+    if not isinstance(value, str) or not value:
+        return value
+
+    sanitized = _EMBEDDED_NEWLINE_FORMULA_RE.sub(r"\1'", value)
+
+    if _PLAIN_NEGATIVE_NUMBER_RE.fullmatch(sanitized):
+        return sanitized
+
+    stripped_spaces = sanitized.lstrip(" ")
+    stripped_ws = sanitized.lstrip()
+    if (
+        sanitized.startswith(CSV_FORMULA_PREFIXES)
+        or (stripped_spaces and stripped_spaces.startswith(CSV_FORMULA_PREFIXES))
+        or (stripped_ws and stripped_ws.startswith(CSV_FORMULA_PREFIXES))
+    ):
+        return f"'{sanitized}"
+
+    return sanitized
+
+
+def sanitize_dataframe_for_csv(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of ``df`` with string cells and headers neutralized for CSV export."""
+    sanitized = df.copy()
+    sanitized.columns = [sanitize_csv_cell(col) for col in sanitized.columns]
+    for col in sanitized.columns:
+        dtype = sanitized[col].dtype
+        if pd.api.types.is_object_dtype(dtype) or pd.api.types.is_string_dtype(dtype):
+            sanitized[col] = sanitized[col].map(sanitize_csv_cell)
+    return sanitized
+
+
 def export_scenario_csv(records: List[Dict[str, Any]]) -> str:
     """Serialize scenario export records to a flat CSV string."""
     flat_rows = []
@@ -945,7 +989,7 @@ def export_scenario_csv(records: List[Dict[str, Any]]) -> str:
             else:
                 flat[key] = val
         flat_rows.append(flat)
-    return pd.DataFrame(flat_rows).to_csv(index=False)
+    return sanitize_dataframe_for_csv(pd.DataFrame(flat_rows)).to_csv(index=False)
 
 
 def export_scenario_json(

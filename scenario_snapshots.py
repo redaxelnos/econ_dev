@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import html
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -18,9 +19,11 @@ from simulation_utils import (
     build_spillover_spatial_lookup,
     compute_spillover_halo,
     compute_tract_io_projection,
+    sanitize_dataframe_for_csv,
 )
 
 SCENARIO_SCHEMA_VERSION = "1.0"
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 # Ordered core I-O metrics for side-by-side comparison and delta computation.
 COMPARISON_METRIC_SPECS: List[Tuple[str, str]] = [
@@ -383,7 +386,7 @@ def export_comparison_csv(comparison_records: List[Dict[str, Any]]) -> str:
     """Serialize scenario comparison records (totals + deltas) to a UTF-8 CSV string."""
     if not comparison_records:
         return ""
-    df = pd.DataFrame(comparison_records)
+    df = sanitize_dataframe_for_csv(pd.DataFrame(comparison_records))
     return df.to_csv(index=False)
 
 
@@ -494,7 +497,8 @@ def import_scenarios_json(
             )
 
         created_at = item.get("created_at")
-        created_at_str = str(created_at) if created_at else _utc_now_iso()
+        cleaned_created_at = _CONTROL_CHAR_RE.sub("", str(created_at)).strip() if created_at else ""
+        created_at_str = cleaned_created_at or _utc_now_iso()
 
         ok, msg = save_scenario_snapshot(
             updated,

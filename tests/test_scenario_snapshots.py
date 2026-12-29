@@ -480,3 +480,93 @@ class TestAnchorAllowlistAndMarkerEscaping:
         assert "Tech / R&amp;D Campus" in rendered
         assert "R&amp;amp;D" not in rendered
 
+
+class TestCsvFormulaInjectionProtection:
+    def test_import_and_comparison_csv_neutralizes_formula_prefixes_and_preserves_deltas(self):
+        formula_prefixes = ("=", "+", "-", "@", "\t", "\r")
+        valid_anchor = "Small / Community-Scale Bank / Financial Institution"
+        bundle = json.dumps(
+            {
+                "schema_version": SCENARIO_SCHEMA_VERSION,
+                "scenarios": [
+                    {
+                        "name": "=1+1",
+                        "created_at": "@SUM(1,1)",
+                        "tract_modifications": {"+42003000000": [valid_anchor]},
+                    },
+                    {
+                        "name": "-1+1",
+                        "created_at": "\t=1+1",
+                        "tract_modifications": {"42003010301": [valid_anchor]},
+                    },
+                ],
+            }
+        )
+        snapshots, imported_names, _ = import_scenarios_json(bundle, {})
+        assert imported_names == ["=1+1", "-1+1"]
+        # Control characters such as \t are stripped from created_at on import
+        assert snapshots["-1+1"]["created_at"] == "=1+1"
+        # In-memory names stay unescaped for UI/JSON fidelity
+        assert "=1+1" in snapshots
+
+        comp = build_scenario_comparison(
+            gpd.GeoDataFrame(columns=["GEOID", "geometry"]),
+            snapshots,
+            baseline_name="=1+1",
+            comparison_names=["-1+1"],
+        )
+        # Inject a negative numeric delta to confirm numeric deltas are preserved
+        comp["comparison_records"][1]["delta_capex_millions"] = -12.5
+
+        comp_csv = export_comparison_csv(comp["comparison_records"])
+        rows = list(csv.DictReader(io.StringIO(comp_csv)))
+        assert len(rows) == 2
+
+        assert rows[0]["scenario_name"] == "'=1+1"
+        assert rows[0]["baseline_scenario"] == "'=1+1"
+        assert rows[0]["created_at"] == "'@SUM(1,1)"
+        assert rows[0]["anchors"] == f"'+42003000000: {valid_anchor}"
+
+        assert rows[1]["scenario_name"] == "'-1+1"
+        assert rows[1]["baseline_scenario"] == "'=1+1"
+        assert rows[1]["created_at"] == "'=1+1"
+        assert rows[1]["delta_capex_millions"] == "-12.5"
+
+        # None of the string cells may start with a formula trigger character
+        string_cols = {"scenario_name", "role", "baseline_scenario", "created_at", "anchors"}
+        for row in rows:
+            for col in string_cols:
+                assert not row[col].startswith(formula_prefixes), (
+                    f"Unescaped formula prefix in column {col}: {row[col]!r}"
+                )
+
+        # JSON export remains unescaped
+        exported_json = json.loads(
+            export_scenarios_json(gpd.GeoDataFrame(columns=["GEOID", "geometry"]), snapshots)
+        )
+        assert exported_json["scenarios"][0]["name"] == "=1+1"
+
+    def test_import_scenarios_json_strips_control_chars_from_created_at(self):
+        bundle = json.dumps(
+            {
+                "schema_version": SCENARIO_SCHEMA_VERSION,
+                "scenarios": [
+                    {
+                        "name": "Clean Timestamp",
+                        "created_at": "\t\r\n2026-01-15T12:00:00+00:00\x00",
+                        "tract_modifications": {},
+                    },
+                    {
+                        "name": "Only Control Chars",
+                        "created_at": "\t\r\n\x00",
+                        "tract_modifications": {},
+                    },
+                ],
+            }
+        )
+        snapshots, imported, _ = import_scenarios_json(bundle, {})
+        assert imported == ["Clean Timestamp", "Only Control Chars"]
+        assert snapshots["Clean Timestamp"]["created_at"] == "2026-01-15T12:00:00+00:00"
+        assert "T" in snapshots["Only Control Chars"]["created_at"]
+        assert "\t" not in snapshots["Only Control Chars"]["created_at"]
+        assert "\r" not in snapshots["Only Control Chars"]["created_at"]
