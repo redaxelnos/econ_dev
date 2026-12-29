@@ -4,10 +4,12 @@ import http.cookiejar
 import json
 import logging
 import os
+import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import altair as alt
 import branca.colormap as cm
@@ -41,6 +43,7 @@ from a11y_helpers import (
 )
 from lodes_aggregation import aggregate_wac_chunks, build_xwalk_map
 from scenario_snapshots import (
+    MAX_IMPORT_BYTES,
     build_intervention_marker_labels,
     build_scenario_comparison,
     delete_scenario_snapshot,
@@ -71,6 +74,52 @@ logger = logging.getLogger(__name__)
 
 # Prevent OpenStreetMap from hanging the cloud server
 ox.settings.timeout = 20
+
+STARTUP_MAX_WORKERS = 6
+CENSUS_MAX_WORKERS = 4
+_HTTP_SESSION: Optional[requests.Session] = None
+_HTTP_SESSION_LOCK = threading.Lock()
+
+
+def get_http_session() -> requests.Session:
+    """Return a shared, thread-safe pooled requests.Session."""
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        with _HTTP_SESSION_LOCK:
+            if _HTTP_SESSION is None:
+                session = requests.Session()
+                adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10)
+                session.mount("https://", adapter)
+                session.mount("http://", adapter)
+                session.headers.update({"User-Agent": "Mozilla/5.0"})
+                session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
+                _HTTP_SESSION = session
+    return _HTTP_SESSION
+
+
+def close_http_session() -> None:
+    """Close and reset the shared pooled requests.Session."""
+    global _HTTP_SESSION
+    with _HTTP_SESSION_LOCK:
+        if _HTTP_SESSION is not None:
+            _HTTP_SESSION.close()
+            _HTTP_SESSION = None
+
+
+atexit.register(close_http_session)
+
+
+def _download_to_file(url: str, dest_path: str, timeout: int = 60) -> str:
+    """Stream a remote URL to dest_path using the shared HTTP session and close the response."""
+    session = get_http_session()
+    with session.get(url, stream=True, timeout=timeout) as response:
+        response.raise_for_status()
+        with open(dest_path, "wb") as f:
+            for chunk in response.iter_content(chunk_size=1024 * 64):
+                if chunk:
+                    f.write(chunk)
+    return dest_path
+
 
 # Prebuilt snapshot manifest paths & ACS suppression label
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -736,6 +785,65 @@ def add_tract_display_columns(gdf_mapped: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return result
 
 
+def build_tract_selector_data(
+    filtered_tracts: Optional[gpd.GeoDataFrame],
+) -> Tuple[List[str], Dict[str, str], Callable[[Any], Optional[Tuple[float, float]]]]:
+    """Build sorted tract selector options, display labels, and a lazy centroid resolver.
+
+    Extracts selector options and formatted labels from string columns without
+    sorting the full GeoDataFrame or computing per-row ``geometry.centroid``
+    values during rerun preparation.
+    """
+    if filtered_tracts is None or filtered_tracts.empty or "GEOID" not in filtered_tracts.columns:
+        return [], {}, lambda _geoid: None
+
+    geoids = filtered_tracts["GEOID"].astype(str)
+    geoid_list = geoids.tolist()
+    filtered_tract_options = sorted(set(geoid_list))
+
+    if "tract_display_name" in filtered_tracts.columns:
+        display_names = [
+            f"Tract {g}" if pd.isna(v) else str(v)
+            for g, v in zip(geoid_list, filtered_tracts["tract_display_name"].tolist(), strict=True)
+        ]
+    else:
+        display_names = [f"Tract {g}" for g in geoid_list]
+
+    if "Investment_Rating" in filtered_tracts.columns:
+        ratings = [
+            "" if pd.isna(v) else str(v) for v in filtered_tracts["Investment_Rating"].tolist()
+        ]
+    else:
+        ratings = [""] * len(geoid_list)
+
+    filtered_tract_labels: Dict[str, str] = {}
+    for geoid_str, t_disp, rating in zip(geoid_list, display_names, ratings, strict=True):
+        if geoid_str not in filtered_tract_labels:
+            filtered_tract_labels[geoid_str] = f"{t_disp} (GEOID: {geoid_str}) — {rating}"
+
+    def _resolve_tract_center(geoid: Any) -> Optional[Tuple[float, float]]:
+        if geoid is None:
+            return None
+        target = str(geoid)
+        matches = filtered_tracts.loc[geoids == target]
+        if matches.empty:
+            return None
+        if hasattr(matches, "geometry"):
+            geom = matches.geometry.iloc[0]
+        elif "geometry" in matches.columns:
+            geom = matches["geometry"].iloc[0]
+        else:
+            return None
+        if geom is None or getattr(geom, "is_empty", False):
+            return None
+        centroid_pt = geom.centroid
+        if centroid_pt is None or getattr(centroid_pt, "is_empty", False):
+            return None
+        return (float(centroid_pt.y), float(centroid_pt.x))
+
+    return filtered_tract_options, filtered_tract_labels, _resolve_tract_center
+
+
 def resolve_geoid_for_region(gdf_mapped: gpd.GeoDataFrame, region_cfg: dict) -> Optional[str]:
     """Resolve the tract GEOID inside a region's county containing region_coords (or fallback)."""
     if gdf_mapped is None or gdf_mapped.empty or "GEOID" not in gdf_mapped.columns:
@@ -837,32 +945,56 @@ def get_tab1_home_value_label(is_verified: bool, acs_year: str) -> str:
     return "Modeled Home Value Estimate (Job-Based Proxy)"
 
 
-# 1. Federal Data (Pre-indexed Crosswalk & Chunked Aggregation)
-@st.cache_data(ttl=86400)
+# 1. Federal Data (Pre-indexed Crosswalk & Concurrent Downloads)
+@st.cache_data(ttl=86400, show_spinner=False)
 def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger_tract_url: str):
-    xwalk = pd.read_csv(xwalk_url, usecols=["tabblk2020", "trct"], dtype=str)
-    xwalk_map = build_xwalk_map(xwalk)
-    del xwalk
+    with tempfile.TemporaryDirectory() as tmpdir:
+        xwalk_path = os.path.join(tmpdir, "xwalk.csv.gz")
+        start_wac_path = os.path.join(tmpdir, "start_wac.csv.gz")
+        end_wac_path = os.path.join(tmpdir, "end_wac.csv.gz")
+        tiger_path = os.path.join(tmpdir, "tiger_tracts.zip")
 
-    tract_end = aggregate_wac_chunks(
-        pd.read_csv(
-            end_wac_url,
-            usecols=["w_geocode", "C000", "CE03"],
-            dtype={"w_geocode": str},
-            chunksize=50000,
-        ),
-        xwalk_map,
-    )
-    tract_start = aggregate_wac_chunks(
-        pd.read_csv(
-            start_wac_url,
-            usecols=["w_geocode", "C000", "CE03"],
-            dtype={"w_geocode": str},
-            chunksize=50000,
-        ),
-        xwalk_map,
-    )
-    del xwalk_map
+        def _fetch_xwalk():
+            _download_to_file(xwalk_url, xwalk_path)
+            xwalk = pd.read_csv(xwalk_path, usecols=["tabblk2020", "trct"], dtype=str)
+            return build_xwalk_map(xwalk)
+
+        def _fetch_tracts():
+            _download_to_file(tiger_tract_url, tiger_path)
+            gdf = gpd.read_file(tiger_path)
+            gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
+            return gdf
+
+        with ThreadPoolExecutor(max_workers=CENSUS_MAX_WORKERS) as executor:
+            fut_xwalk = executor.submit(_fetch_xwalk)
+            fut_end_wac = executor.submit(_download_to_file, end_wac_url, end_wac_path)
+            fut_start_wac = executor.submit(_download_to_file, start_wac_url, start_wac_path)
+            fut_tracts = executor.submit(_fetch_tracts)
+
+            xwalk_map = fut_xwalk.result()
+            fut_end_wac.result()
+            fut_start_wac.result()
+            gdf_tracts = fut_tracts.result()
+
+        tract_end = aggregate_wac_chunks(
+            pd.read_csv(
+                end_wac_path,
+                usecols=["w_geocode", "C000", "CE03"],
+                dtype={"w_geocode": str},
+                chunksize=50000,
+            ),
+            xwalk_map,
+        )
+        tract_start = aggregate_wac_chunks(
+            pd.read_csv(
+                start_wac_path,
+                usecols=["w_geocode", "C000", "CE03"],
+                dtype={"w_geocode": str},
+                chunksize=50000,
+            ),
+            xwalk_map,
+        )
+        del xwalk_map
 
     df_jobs = pd.merge(
         tract_end, tract_start, on="trct", suffixes=("_end", "_start"), how="outer"
@@ -871,11 +1003,6 @@ def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger
     df_jobs["C000_21"] = df_jobs["C000_end"]
     df_jobs["job_growth"] = df_jobs["C000_end"] - df_jobs["C000_start"]
     df_jobs["high_wage_growth"] = df_jobs["CE03_end"] - df_jobs["CE03_start"]
-
-    gdf_tracts = gpd.read_file(tiger_tract_url)
-    gdf_tracts["geometry"] = gdf_tracts["geometry"].simplify(
-        tolerance=0.001, preserve_topology=True
-    )
 
     gdf_mapped = gdf_tracts.merge(df_jobs, left_on="GEOID", right_on="trct", how="left")
     for col in ["job_growth", "high_wage_growth", "baseline_jobs", "C000_21"]:
@@ -886,7 +1013,7 @@ def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger
 
 
 # 1b. Live Census ACS 5-Year Median Home Value Loader (B25077_001E)
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=86400, show_spinner=False)
 def load_acs_home_values(
     acs_api_url: str,
     acs_year: str,
@@ -905,15 +1032,35 @@ def load_acs_home_values(
         params["key"] = _api_key
 
     empty_df = pd.DataFrame(columns=["GEOID", "acs_home_value"])
+    session = get_http_session()
 
     try:
-        response = requests.get(
+        with session.get(
             acs_api_url,
             params=params,
             headers={"User-Agent": "PA-Economic-Gap-App/1.0"},
             timeout=timeout_seconds,
-        )
-        response.raise_for_status()
+        ) as response:
+            response.raise_for_status()
+            try:
+                payload = response.json()
+            except ValueError:
+                body_lower = (response.text or "").lower()
+                if "missing key" in body_lower or "invalid key" in body_lower:
+                    msg = (
+                        "Census ACS API requires an API key or keyless quota was exceeded "
+                        "(configure CENSUS_API_KEY)."
+                    )
+                else:
+                    msg = "Census ACS API returned a non-JSON response."
+                return {
+                    "data": empty_df,
+                    "status": "fallback",
+                    "error": msg,
+                    "loaded_at": loaded_at,
+                    "acs_year": acs_year,
+                    "source_url": acs_api_url,
+                }
     except requests.Timeout:
         return {
             "data": empty_df,
@@ -928,23 +1075,6 @@ def load_acs_home_values(
             "data": empty_df,
             "status": "fallback",
             "error": f"HTTP/network error while querying Census ACS API ({exc.__class__.__name__}).",
-            "loaded_at": loaded_at,
-            "acs_year": acs_year,
-            "source_url": acs_api_url,
-        }
-
-    try:
-        payload = response.json()
-    except ValueError:
-        body_lower = (response.text or "").lower()
-        if "missing key" in body_lower or "invalid key" in body_lower:
-            msg = "Census ACS API requires an API key or keyless quota was exceeded (configure CENSUS_API_KEY)."
-        else:
-            msg = "Census ACS API returned a non-JSON response."
-        return {
-            "data": empty_df,
-            "status": "fallback",
-            "error": msg,
             "loaded_at": loaded_at,
             "acs_year": acs_year,
             "source_url": acs_api_url,
@@ -1004,16 +1134,15 @@ def load_acs_home_values(
 
 
 # 2. Commercial Permit Data (Pittsburgh / Allegheny County)
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=86400, show_spinner=False)
 def load_permit_data(wprdc_url: str, resource_id: str):
     loaded_at = _utc_now_str()
     params = {"resource_id": resource_id, "q": "COMMERCIAL", "limit": 1000}
     try:
-        response = requests.get(
-            wprdc_url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=10
-        )
-        response.raise_for_status()
-        df_permits = pd.DataFrame(response.json()["result"]["records"])
+        session = get_http_session()
+        with session.get(wprdc_url, params=params, timeout=10) as response:
+            response.raise_for_status()
+            df_permits = pd.DataFrame(response.json()["result"]["records"])
         if df_permits.empty:
             return gpd.GeoDataFrame(), loaded_at
         df_permits["cost"] = pd.to_numeric(
@@ -1035,7 +1164,7 @@ def load_permit_data(wprdc_url: str, resource_id: str):
 
 
 # 3. True Polygon OSM Loaders
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=86400, show_spinner=False)
 def load_osm_regional(query_str: Optional[str]):
     if not query_str:
         return gpd.GeoDataFrame()
@@ -1055,7 +1184,7 @@ def load_osm_regional(query_str: Optional[str]):
     return gpd.GeoDataFrame()
 
 
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=86400, show_spinner=False)
 def load_osm_tract(wkt_polygon: str):
     try:
         gdf = ox.features_from_polygon(wkt.loads(wkt_polygon), tags=OSM_TAGS)
@@ -1074,13 +1203,14 @@ def load_osm_tract(wkt_polygon: str):
 
 
 # 4. Federal Boundaries
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=86400, show_spinner=False)
 def load_federal_boundaries(layer_type: str, service_url: str):
     loaded_at = _utc_now_str()
     out_fields = "GEOID,TRACT,NAME" if layer_type == "QCT" else "TRACT,STATE_NAME"
     where_clause = "GEOID LIKE '42%'" if layer_type == "QCT" else "TRACT LIKE '42%'"
     all_features = []
     offset = 0
+    session = get_http_session()
     while offset < 4000:
         params = {
             "where": where_clause,
@@ -1090,22 +1220,20 @@ def load_federal_boundaries(layer_type: str, service_url: str):
             "f": "geojson",
         }
         try:
-            response = requests.get(
-                service_url, params=params, headers={"User-Agent": "Mozilla/5.0"}, timeout=15
-            )
-            if response.ok:
-                payload = response.json()
-                if isinstance(payload, dict) and "error" in payload:
+            with session.get(service_url, params=params, timeout=15) as response:
+                if response.ok:
+                    payload = response.json()
+                    if isinstance(payload, dict) and "error" in payload:
+                        break
+                    features = payload.get("features", []) if isinstance(payload, dict) else []
+                    if not features:
+                        break
+                    all_features.extend(features)
+                    if len(features) < 1000:
+                        break
+                    offset += 1000
+                else:
                     break
-                features = payload.get("features", []) if isinstance(payload, dict) else []
-                if not features:
-                    break
-                all_features.extend(features)
-                if len(features) < 1000:
-                    break
-                offset += 1000
-            else:
-                break
         except (requests.RequestException, ValueError, KeyError, TypeError, OSError):
             break
     if all_features:
@@ -1121,6 +1249,116 @@ def load_federal_boundaries(layer_type: str, service_url: str):
             )
             return gdf, loaded_at
     return gpd.GeoDataFrame(), loaded_at
+
+
+def _fallback_acs_result(data_config: dict, exc: Exception) -> dict:
+    return {
+        "data": pd.DataFrame(columns=["GEOID", "acs_home_value"]),
+        "status": "fallback",
+        "error": f"Failed to load Census ACS API ({exc.__class__.__name__}).",
+        "loaded_at": _utc_now_str(),
+        "acs_year": data_config["acs_year"],
+        "source_url": data_config["acs_api_url"],
+    }
+
+
+def load_startup_data(
+    selected_region: str,
+    region_query: Optional[str],
+    data_config: dict,
+    max_workers: int = STARTUP_MAX_WORKERS,
+):
+    """Run independent startup dataset loaders concurrently using a bounded thread pool."""
+    worker_count = max(1, min(max_workers, STARTUP_MAX_WORKERS))
+    load_timestamps: Dict[str, str] = {}
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = {
+            "census": executor.submit(
+                load_census_data,
+                data_config["lodes_xwalk_url"],
+                data_config["lodes_start_wac_url"],
+                data_config["lodes_end_wac_url"],
+                data_config["tiger_tract_url"],
+            ),
+            "acs": executor.submit(
+                load_acs_home_values,
+                data_config["acs_api_url"],
+                data_config["acs_year"],
+                timeout_seconds=data_config["acs_timeout_seconds"],
+                has_api_key=bool(data_config["census_api_key"]),
+                _api_key=data_config["census_api_key"],
+            ),
+            "qct": executor.submit(load_federal_boundaries, "QCT", data_config["qct_service_url"]),
+            "oz": executor.submit(load_federal_boundaries, "OZ", data_config["oz_service_url"]),
+            "infra": executor.submit(load_osm_regional, region_query),
+        }
+        if selected_region == "Pittsburgh":
+            futures["permits"] = executor.submit(
+                load_permit_data,
+                data_config["wprdc_url"],
+                data_config["wprdc_resource_id"],
+            )
+
+        gdf_base, load_timestamps["census"] = futures["census"].result()
+
+        try:
+            acs_result = futures["acs"].result()
+            if not isinstance(acs_result, dict):
+                raise TypeError("Unexpected ACS response format")
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("ACS startup loader failed; falling back: %s", exc)
+            acs_result = _fallback_acs_result(data_config, exc)
+
+        def _safe_gdf_with_timestamp(key: str):
+            if key not in futures:
+                return gpd.GeoDataFrame(), None
+            try:
+                result = futures[key].result()
+                if isinstance(result, tuple) and len(result) == 2:
+                    gdf, ts = result
+                    return (gdf if isinstance(gdf, gpd.GeoDataFrame) else gpd.GeoDataFrame()), ts
+                if isinstance(result, gpd.GeoDataFrame):
+                    return result, _utc_now_str()
+            except (
+                requests.RequestException,
+                RuntimeError,
+                ValueError,
+                TypeError,
+                KeyError,
+                OSError,
+            ) as exc:
+                logger.warning("Non-core startup loader '%s' failed: %s", key, exc)
+            return gpd.GeoDataFrame(), _utc_now_str()
+
+        gdf_qct, load_timestamps["qct"] = _safe_gdf_with_timestamp("qct")
+        gdf_oz, load_timestamps["oz"] = _safe_gdf_with_timestamp("oz")
+        gdf_permits, permits_ts = _safe_gdf_with_timestamp("permits")
+        if permits_ts is not None:
+            load_timestamps["permits"] = permits_ts
+
+        try:
+            infra_res = futures["infra"].result()
+            gdf_infra = infra_res if isinstance(infra_res, gpd.GeoDataFrame) else gpd.GeoDataFrame()
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("Regional OSM startup loader failed: %s", exc)
+            gdf_infra = gpd.GeoDataFrame()
+
+    return gdf_base, acs_result, gdf_qct, gdf_oz, gdf_permits, gdf_infra, load_timestamps
 
 
 def evaluate_investment_risk(
@@ -1230,7 +1468,7 @@ def score_investment_risk(gdf_mapped, gdf_qct, gdf_oz):
     return scored, gdf_high_opp, gdf_high_risk
 
 
-@st.cache_data(ttl=86400)
+@st.cache_data(ttl=86400, show_spinner=False)
 def load_scored_core_data(
     xwalk_url: str,
     start_wac_url: str,
@@ -1244,22 +1482,73 @@ def load_scored_core_data(
     oz_service_url: str,
     _api_key: str = "",
 ):
-    gdf_base, census_loaded_at = load_census_data(
-        xwalk_url,
-        start_wac_url,
-        end_wac_url,
-        tiger_tract_url,
-    )
-    acs_result = load_acs_home_values(
-        acs_api_url,
-        acs_year,
-        timeout_seconds=acs_timeout_seconds,
-        has_api_key=has_api_key,
-        _api_key=_api_key,
-    )
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        fut_census = executor.submit(
+            load_census_data,
+            xwalk_url,
+            start_wac_url,
+            end_wac_url,
+            tiger_tract_url,
+        )
+        fut_acs = executor.submit(
+            load_acs_home_values,
+            acs_api_url,
+            acs_year,
+            timeout_seconds=acs_timeout_seconds,
+            has_api_key=has_api_key,
+            _api_key=_api_key,
+        )
+        fut_qct = executor.submit(load_federal_boundaries, "QCT", qct_service_url)
+        fut_oz = executor.submit(load_federal_boundaries, "OZ", oz_service_url)
+
+        gdf_base, census_loaded_at = fut_census.result()
+        try:
+            acs_result = fut_acs.result()
+            if not isinstance(acs_result, dict):
+                raise TypeError("Unexpected ACS response format")
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("ACS core loader failed; falling back: %s", exc)
+            acs_result = {
+                "data": pd.DataFrame(columns=["GEOID", "acs_home_value"]),
+                "status": "fallback",
+                "error": f"Failed to load Census ACS API ({exc.__class__.__name__}).",
+                "loaded_at": _utc_now_str(),
+                "acs_year": acs_year,
+                "source_url": acs_api_url,
+            }
+        try:
+            gdf_qct, qct_loaded_at = fut_qct.result()
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("QCT core loader failed: %s", exc)
+            gdf_qct, qct_loaded_at = gpd.GeoDataFrame(), _utc_now_str()
+        try:
+            gdf_oz, oz_loaded_at = fut_oz.result()
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("OZ core loader failed: %s", exc)
+            gdf_oz, oz_loaded_at = gpd.GeoDataFrame(), _utc_now_str()
+
     gdf_merged = merge_acs_home_values(gdf_base, acs_result, acs_year)
-    gdf_qct, qct_loaded_at = load_federal_boundaries("QCT", qct_service_url)
-    gdf_oz, oz_loaded_at = load_federal_boundaries("OZ", oz_service_url)
     gdf_scored, gdf_high_opp, gdf_high_risk = score_investment_risk(gdf_merged, gdf_qct, gdf_oz)
     timestamps = {
         "census": census_loaded_at,
@@ -1666,73 +1955,38 @@ def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
     )
     if uploaded_file is not None:
         raw_bytes = uploaded_file.getvalue()
-        file_digest = hashlib.sha256(raw_bytes).hexdigest()
-        if st.session_state.get("last_imported_scenario_digest") != file_digest:
-            st.session_state["last_imported_scenario_digest"] = file_digest
-            try:
-                raw_text = raw_bytes.decode("utf-8")
-                updated_snaps, imported_names, import_warnings = import_scenarios_json(
-                    raw_text, st.session_state.scenario_snapshots
-                )
-                st.session_state.scenario_snapshots = updated_snaps
-                if imported_names:
-                    st.session_state["scenario_import_feedback"] = (
-                        "success",
-                        f"Restored {len(imported_names)} scenario snapshot(s): {', '.join(imported_names)}.",
+        if len(raw_bytes) > MAX_IMPORT_BYTES:
+            st.error(
+                f"Could not import scenario bundle: file size ({len(raw_bytes):,} bytes) "
+                f"exceeds the maximum allowed size of {MAX_IMPORT_BYTES:,} bytes."
+            )
+        else:
+            file_digest = hashlib.sha256(raw_bytes).hexdigest()
+            if st.session_state.get("last_imported_scenario_digest") != file_digest:
+                st.session_state["last_imported_scenario_digest"] = file_digest
+                try:
+                    raw_text = raw_bytes.decode("utf-8")
+                    updated_snaps, imported_names, import_warnings = import_scenarios_json(
+                        raw_text, st.session_state.scenario_snapshots
                     )
-                elif import_warnings:
-                    st.session_state["scenario_import_feedback"] = (
-                        "warning",
-                        " ".join(import_warnings),
-                    )
-                if imported_names and import_warnings:
-                    st.session_state["scenario_import_warnings"] = import_warnings
-                else:
-                    st.session_state["scenario_import_warnings"] = []
-                st.rerun()
-            except (UnicodeDecodeError, ValueError) as exc:
-                st.error(f"Could not import scenario bundle: {exc}")
-
-
-_HTTP_SESSION = None
-_HTTP_SESSION_LOCK = threading.Lock()
-
-
-def get_http_session():
-    global _HTTP_SESSION
-    if _HTTP_SESSION is None:
-        with _HTTP_SESSION_LOCK:
-            if _HTTP_SESSION is None:
-                session = requests.Session()
-                adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10)
-                session.mount("https://", adapter)
-                session.mount("http://", adapter)
-                session.headers.update({"User-Agent": "Mozilla/5.0"})
-                session.cookies.set_policy(http.cookiejar.DefaultCookiePolicy(allowed_domains=[]))
-                _HTTP_SESSION = session
-    return _HTTP_SESSION
-
-
-def close_http_session():
-    global _HTTP_SESSION
-    with _HTTP_SESSION_LOCK:
-        if _HTTP_SESSION is not None:
-            _HTTP_SESSION.close()
-            _HTTP_SESSION = None
-
-
-atexit.register(close_http_session)
-
-
-def _download_to_file(url: str, dest_path: str, timeout: int = 60) -> str:
-    session = get_http_session()
-    with session.get(url, stream=True, timeout=timeout) as response:
-        response.raise_for_status()
-        with open(dest_path, "wb") as f:
-            for chunk in response.iter_content(chunk_size=1024 * 64):
-                if chunk:
-                    f.write(chunk)
-    return dest_path
+                    st.session_state.scenario_snapshots = updated_snaps
+                    if imported_names:
+                        st.session_state["scenario_import_feedback"] = (
+                            "success",
+                            f"Restored {len(imported_names)} scenario snapshot(s): {', '.join(imported_names)}.",
+                        )
+                    elif import_warnings:
+                        st.session_state["scenario_import_feedback"] = (
+                            "warning",
+                            " ".join(import_warnings),
+                        )
+                    if imported_names and import_warnings:
+                        st.session_state["scenario_import_warnings"] = import_warnings
+                    else:
+                        st.session_state["scenario_import_warnings"] = []
+                    st.rerun()
+                except (UnicodeDecodeError, ValueError) as exc:
+                    st.error(f"Could not import scenario bundle: {exc}")
 
 
 def format_signed_int(value: Any) -> str:
@@ -2209,6 +2463,19 @@ def main() -> None:
     ):
         try:
             (
+                _gdf_base,
+                _startup_acs_result,
+                _startup_qct,
+                _startup_oz,
+                gdf_permits,
+                gdf_infra,
+                startup_timestamps,
+            ) = load_startup_data(
+                selected_region,
+                region_query,
+                data_config,
+            )
+            (
                 gdf_mapped,
                 gdf_qct,
                 gdf_oz,
@@ -2230,6 +2497,8 @@ def main() -> None:
                 _api_key=data_config["census_api_key"],
             )
             load_timestamps.update(core_timestamps)
+            if "permits" in startup_timestamps:
+                load_timestamps["permits"] = startup_timestamps["permits"]
 
             # Synchronize selected_geoid when region changes BEFORE running spatial intersections
             valid_geoids = set(gdf_mapped["GEOID"].astype(str)) if not gdf_mapped.empty else set()
@@ -2243,14 +2512,6 @@ def main() -> None:
                     st.session_state["econ_tract_selector"] = resolved_geoid
                 st.session_state.last_region = selected_region
 
-            if selected_region == "Pittsburgh":
-                gdf_permits, load_timestamps["permits"] = load_permit_data(
-                    data_config["wprdc_url"], data_config["wprdc_resource_id"]
-                )
-            else:
-                gdf_permits = gpd.GeoDataFrame()
-
-            gdf_infra = load_osm_regional(region_query)
             if not gdf_mapped.empty and (
                 gdf_infra.empty
                 or not tract_matches_region(str(st.session_state.selected_geoid), region_cfg)
@@ -2852,19 +3113,9 @@ def main() -> None:
     render_heading(f"Interactive Tract Inspector — {selected_display_name}", level=2, emoji="📍")
     st.caption(f"Census Tract GEOID: `{primary_geoid}`")
 
-    filtered_tract_options = []
-    filtered_tract_labels = {}
-    filtered_tract_centers = {}
-    if not filtered_tracts.empty:
-        for _, t_row in filtered_tracts.sort_values("GEOID").iterrows():
-            geoid_str = str(t_row["GEOID"])
-            t_disp = str(t_row.get("tract_display_name", f"Tract {geoid_str}"))
-            filtered_tract_options.append(geoid_str)
-            filtered_tract_labels[geoid_str] = (
-                f"{t_disp} (GEOID: {geoid_str}) — {t_row.get('Investment_Rating', '')}"
-            )
-            centroid_pt = t_row.geometry.centroid
-            filtered_tract_centers[geoid_str] = (float(centroid_pt.y), float(centroid_pt.x))
+    filtered_tract_options, filtered_tract_labels, filtered_tract_center_lookup = (
+        build_tract_selector_data(filtered_tracts)
+    )
 
     if filtered_tract_options:
         render_synced_selectbox(
@@ -2878,7 +3129,7 @@ def main() -> None:
                 "Keyboard-accessible alternative to clicking census tracts on the map. "
                 "Selecting a tract highlights and centers it on the map."
             ),
-            center_lookup=filtered_tract_centers,
+            center_lookup=filtered_tract_center_lookup,
             map_key_prefix="econ_map_view",
             focus_min_zoom=12.0,
             external_state_key="selected_geoid",

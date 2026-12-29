@@ -308,7 +308,7 @@ def test_federal_boundaries_reuses_pooled_session_and_closes_responses():
         gdf_qct, loaded_at = app.load_federal_boundaries("QCT", config["qct_service_url"])
 
     assert len(gdf_qct) == 1001
-    assert (gdf_qct["Designation"] == "HUD Distressed Area (QCT)").all()
+    assert (gdf_qct["Designation"] == "Low-Income Qualified Census Tract (HUD)").all()
     assert isinstance(loaded_at, str) and "UTC" in loaded_at
     assert fake_session.get.call_count == 2
     assert fake_session.get.call_args_list[0].kwargs["timeout"] == 15
@@ -350,6 +350,29 @@ def test_permit_data_reuses_pooled_session_and_handles_timeout():
     with mock.patch.object(app, "get_http_session", return_value=fake_session):
         gdf_timeout, _ = app.load_permit_data(config["wprdc_url"], config["wprdc_resource_id"])
     assert gdf_timeout.empty
+
+
+def test_acs_home_values_reuses_pooled_session_and_closes_response():
+    app.load_acs_home_values.clear()
+    resp = _FakeResponse(
+        json_data=[
+            ["NAME", "B25077_001E", "state", "county", "tract"],
+            ["Census Tract 103, Allegheny County, PA", "285000", "42", "003", "010300"],
+        ]
+    )
+    fake_session = mock.Mock()
+    fake_session.get.return_value = resp
+
+    with mock.patch.object(app, "get_http_session", return_value=fake_session):
+        res = app.load_acs_home_values(
+            "https://api.census.gov/data/2023/acs/acs5", "2023", timeout_seconds=15
+        )
+
+    assert res["status"] == "live"
+    assert len(res["data"]) == 1
+    assert fake_session.get.call_count == 1
+    assert fake_session.get.call_args.kwargs["timeout"] == 15
+    assert resp.closed
 
 
 def test_http_session_is_singleton_and_closable():
@@ -413,6 +436,8 @@ def test_end_to_end_app_renders_on_provider_timeouts_and_region_switch():
             if url.endswith(suffix):
                 census_hits.append(suffix)
                 return _FakeResponse(content=data)
+        if "api.census.gov" in url:
+            raise requests.Timeout("simulated acs timeout")
         if "arcgis.com" in url:
             raise requests.Timeout("simulated arcgis timeout")
         if "wprdc.org" in url:
