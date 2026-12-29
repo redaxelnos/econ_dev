@@ -25,8 +25,8 @@ import app  # noqa: E402
 DATA_DIR = REPO_ROOT / "data"
 MANIFEST_PATH = DATA_DIR / "data_manifest.json"
 LEGACY_ROOT_MANIFEST = REPO_ROOT / "data_manifest.json"
-LEGACY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "data-refresh.yml"
-CONSOLIDATED_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "refresh_data.yml"
+LEGACY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "refresh_data.yml"
+CONSOLIDATED_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "data-refresh.yml"
 
 
 def _sample_poly() -> Polygon:
@@ -39,16 +39,16 @@ def test_single_authoritative_manifest_and_consolidated_workflow():
         "data/data_manifest.json must exist as the authoritative manifest"
     )
     assert not LEGACY_WORKFLOW.exists(), (
-        "Duplicate .github/workflows/data-refresh.yml must be removed"
+        "Duplicate .github/workflows/refresh_data.yml must be removed"
     )
     assert CONSOLIDATED_WORKFLOW.exists(), (
-        "Consolidated .github/workflows/refresh_data.yml must exist"
+        "Consolidated .github/workflows/data-refresh.yml must exist"
     )
 
     wf_text = CONSOLIDATED_WORKFLOW.read_text(encoding="utf-8")
     assert "scripts/refresh_data.py" in wf_text
     assert "pytest -v" in wf_text
-    assert "git add data/" in wf_text
+    assert "add-paths: data/" in wf_text
 
 
 def test_manifest_includes_validated_qct_oz_and_permits_snapshots():
