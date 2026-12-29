@@ -37,6 +37,7 @@ from a11y_helpers import (
 )
 from lodes_aggregation import aggregate_wac_chunks, build_xwalk_map
 from scenario_snapshots import (
+    MAX_IMPORT_BYTES,
     build_intervention_marker_labels,
     build_scenario_comparison,
     delete_scenario_snapshot,
@@ -1358,32 +1359,38 @@ def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
     )
     if uploaded_file is not None:
         raw_bytes = uploaded_file.getvalue()
-        file_digest = hashlib.sha256(raw_bytes).hexdigest()
-        if st.session_state.get("last_imported_scenario_digest") != file_digest:
-            st.session_state["last_imported_scenario_digest"] = file_digest
-            try:
-                raw_text = raw_bytes.decode("utf-8")
-                updated_snaps, imported_names, import_warnings = import_scenarios_json(
-                    raw_text, st.session_state.scenario_snapshots
-                )
-                st.session_state.scenario_snapshots = updated_snaps
-                if imported_names:
-                    st.session_state["scenario_import_feedback"] = (
-                        "success",
-                        f"Restored {len(imported_names)} scenario snapshot(s): {', '.join(imported_names)}.",
+        if len(raw_bytes) > MAX_IMPORT_BYTES:
+            st.error(
+                f"Could not import scenario bundle: file size ({len(raw_bytes):,} bytes) "
+                f"exceeds the maximum allowed size of {MAX_IMPORT_BYTES:,} bytes."
+            )
+        else:
+            file_digest = hashlib.sha256(raw_bytes).hexdigest()
+            if st.session_state.get("last_imported_scenario_digest") != file_digest:
+                st.session_state["last_imported_scenario_digest"] = file_digest
+                try:
+                    raw_text = raw_bytes.decode("utf-8")
+                    updated_snaps, imported_names, import_warnings = import_scenarios_json(
+                        raw_text, st.session_state.scenario_snapshots
                     )
-                elif import_warnings:
-                    st.session_state["scenario_import_feedback"] = (
-                        "warning",
-                        " ".join(import_warnings),
-                    )
-                if imported_names and import_warnings:
-                    st.session_state["scenario_import_warnings"] = import_warnings
-                else:
-                    st.session_state["scenario_import_warnings"] = []
-                st.rerun()
-            except (UnicodeDecodeError, ValueError) as exc:
-                st.error(f"Could not import scenario bundle: {exc}")
+                    st.session_state.scenario_snapshots = updated_snaps
+                    if imported_names:
+                        st.session_state["scenario_import_feedback"] = (
+                            "success",
+                            f"Restored {len(imported_names)} scenario snapshot(s): {', '.join(imported_names)}.",
+                        )
+                    elif import_warnings:
+                        st.session_state["scenario_import_feedback"] = (
+                            "warning",
+                            " ".join(import_warnings),
+                        )
+                    if imported_names and import_warnings:
+                        st.session_state["scenario_import_warnings"] = import_warnings
+                    else:
+                        st.session_state["scenario_import_warnings"] = []
+                    st.rerun()
+                except (UnicodeDecodeError, ValueError) as exc:
+                    st.error(f"Could not import scenario bundle: {exc}")
 
 
 def main() -> None:
@@ -9801,32 +9808,38 @@ def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
     )
     if uploaded_file is not None:
         raw_bytes = uploaded_file.getvalue()
-        file_digest = hashlib.sha256(raw_bytes).hexdigest()
-        if st.session_state.get("last_imported_scenario_digest") != file_digest:
-            st.session_state["last_imported_scenario_digest"] = file_digest
-            try:
-                raw_text = raw_bytes.decode("utf-8")
-                updated_snaps, imported_names, import_warnings = import_scenarios_json(
-                    raw_text, st.session_state.scenario_snapshots
-                )
-                st.session_state.scenario_snapshots = updated_snaps
-                if imported_names:
-                    st.session_state["scenario_import_feedback"] = (
-                        "success",
-                        f"Restored {len(imported_names)} scenario snapshot(s): {', '.join(imported_names)}.",
+        if len(raw_bytes) > MAX_IMPORT_BYTES:
+            st.error(
+                f"Could not import scenario bundle: file size ({len(raw_bytes):,} bytes) "
+                f"exceeds the maximum allowed size of {MAX_IMPORT_BYTES:,} bytes."
+            )
+        else:
+            file_digest = hashlib.sha256(raw_bytes).hexdigest()
+            if st.session_state.get("last_imported_scenario_digest") != file_digest:
+                st.session_state["last_imported_scenario_digest"] = file_digest
+                try:
+                    raw_text = raw_bytes.decode("utf-8")
+                    updated_snaps, imported_names, import_warnings = import_scenarios_json(
+                        raw_text, st.session_state.scenario_snapshots
                     )
-                elif import_warnings:
-                    st.session_state["scenario_import_feedback"] = (
-                        "warning",
-                        " ".join(import_warnings),
-                    )
-                if imported_names and import_warnings:
-                    st.session_state["scenario_import_warnings"] = import_warnings
-                else:
-                    st.session_state["scenario_import_warnings"] = []
-                st.rerun()
-            except (UnicodeDecodeError, ValueError) as exc:
-                st.error(f"Could not import scenario bundle: {exc}")
+                    st.session_state.scenario_snapshots = updated_snaps
+                    if imported_names:
+                        st.session_state["scenario_import_feedback"] = (
+                            "success",
+                            f"Restored {len(imported_names)} scenario snapshot(s): {', '.join(imported_names)}.",
+                        )
+                    elif import_warnings:
+                        st.session_state["scenario_import_feedback"] = (
+                            "warning",
+                            " ".join(import_warnings),
+                        )
+                    if imported_names and import_warnings:
+                        st.session_state["scenario_import_warnings"] = import_warnings
+                    else:
+                        st.session_state["scenario_import_warnings"] = []
+                    st.rerun()
+                except (UnicodeDecodeError, ValueError) as exc:
+                    st.error(f"Could not import scenario bundle: {exc}")
 
 
 def render_data_load_error_banner(
