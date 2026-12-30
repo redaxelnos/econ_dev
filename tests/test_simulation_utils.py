@@ -1,7 +1,9 @@
+import base64
 import csv
 import io
 import json
 import time
+import zlib
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -19,7 +21,12 @@ from simulation_utils import (
     BASE_METRIC_OPTIONS,
     FEATURE_OPTIONS,
     IO_MATRIX,
+    MAX_DECOMPRESSED_MODS_BYTES,
+    MAX_MODS_ENTRIES,
+    MAX_MODS_PARAM_LENGTH,
+    MAX_URL_HYDRATION_WARNINGS,
     MAX_URL_QUERY_LENGTH,
+    _decompress_mods_payload,
     apply_recommended_anchor,
     build_halo_breakdown_df,
     build_io_breakdown_df,
@@ -1169,6 +1176,118 @@ class TestScenarioUrlStateCodec:
         assert len(encoded["query_string"]) <= MAX_URL_QUERY_LENGTH
         assert "mods" not in encoded["params"]
         assert "anchors" not in encoded["params"]
+
+    def test_decompress_mods_payload_rejects_oversized_encoded_input(self):
+        oversized = "z:" + ("A" * (MAX_MODS_PARAM_LENGTH - 1))
+        assert len(oversized) > MAX_MODS_PARAM_LENGTH
+        with pytest.raises(ValueError, match="maximum allowed length"):
+            _decompress_mods_payload(oversized)
+
+        decoded = decode_scenario_url_state(
+            {"mods": oversized},
+            valid_regions=["Statewide View", "Pittsburgh"],
+            valid_geoids=None,
+        )
+        assert decoded["tract_modifications"] == {}
+        assert len(decoded["warnings"]) == 1
+        assert "mods" in decoded["warnings"][0]
+
+    def test_decompress_mods_payload_enforces_exact_and_over_limit_decompressed_bytes(self):
+        exact_payload = "a" * MAX_DECOMPRESSED_MODS_BYTES
+        exact_encoded = "z:" + base64.urlsafe_b64encode(
+            zlib.compress(exact_payload.encode("utf-8"), level=9)
+        ).decode("ascii").rstrip("=")
+        assert _decompress_mods_payload(exact_encoded) == exact_payload
+
+        over_payload = "a" * (MAX_DECOMPRESSED_MODS_BYTES + 1)
+        over_encoded = "z:" + base64.urlsafe_b64encode(
+            zlib.compress(over_payload.encode("utf-8"), level=9)
+        ).decode("ascii").rstrip("=")
+        with pytest.raises(ValueError, match="size limit"):
+            _decompress_mods_payload(over_encoded)
+
+    def test_decompress_mods_payload_rejects_truncated_and_trailing_zlib_streams(self):
+        valid_compressed = zlib.compress(b"42003020100:1", level=9)
+
+        # Truncated zlib stream (not decomp.eof)
+        truncated_encoded = "z:" + base64.urlsafe_b64encode(valid_compressed[:-4]).decode(
+            "ascii"
+        ).rstrip("=")
+        with pytest.raises(ValueError, match="invalid"):
+            _decompress_mods_payload(truncated_encoded)
+
+        # Trailing garbage bytes appended after valid zlib stream (unused_data)
+        trailing_encoded = "z:" + base64.urlsafe_b64encode(
+            valid_compressed + b"trailing-bytes"
+        ).decode("ascii").rstrip("=")
+        with pytest.raises(ValueError, match="invalid"):
+            _decompress_mods_payload(trailing_encoded)
+
+        # Both recover cleanly with a single warning through decode_scenario_url_state
+        for bad_param in (truncated_encoded, trailing_encoded):
+            decoded = decode_scenario_url_state(
+                {"mods": bad_param},
+                valid_regions=["Statewide View", "Pittsburgh"],
+                valid_geoids=None,
+            )
+            assert decoded["tract_modifications"] == {}
+            assert len(decoded["warnings"]) == 1
+            assert "mods" in decoded["warnings"][0]
+
+    def test_decode_rejects_zlib_bomb_with_bounded_warnings(self):
+        bomb_param = "z:" + base64.urlsafe_b64encode(zlib.compress(b"a;" * 131072, 9)).decode(
+            "ascii"
+        ).rstrip("=")
+        decoded = decode_scenario_url_state(
+            {"mods": bomb_param},
+            valid_regions=["Statewide View", "Pittsburgh"],
+            valid_geoids=None,
+        )
+        assert decoded["tract_modifications"] == {}
+        assert len(decoded["warnings"]) == 1
+        assert "mods" in decoded["warnings"][0]
+
+    def test_decode_rejects_oversized_uncompressed_mods_param(self):
+        oversized_plain = "42003020100:1;" * (MAX_DECOMPRESSED_MODS_BYTES // 10)
+        assert len(oversized_plain.encode("utf-8")) > MAX_DECOMPRESSED_MODS_BYTES
+        decoded = decode_scenario_url_state(
+            {"mods": oversized_plain},
+            valid_regions=["Statewide View", "Pittsburgh"],
+            valid_geoids=None,
+        )
+        assert decoded["tract_modifications"] == {}
+        assert len(decoded["warnings"]) == 1
+        assert "oversized" in decoded["warnings"][0].lower()
+
+    def test_decode_caps_mods_entries_at_limit_with_summary_warning(self):
+        total_entries = MAX_MODS_ENTRIES + 25
+        entries = [f"42003{i:06d}:1" for i in range(total_entries)]
+        plain_mods = ";".join(entries)
+        assert len(plain_mods.encode("utf-8")) <= MAX_DECOMPRESSED_MODS_BYTES
+
+        decoded = decode_scenario_url_state(
+            {"mods": plain_mods},
+            valid_regions=["Statewide View", "Pittsburgh"],
+            valid_geoids=None,
+        )
+        assert len(decoded["tract_modifications"]) == MAX_MODS_ENTRIES
+        assert f"42003{MAX_MODS_ENTRIES - 1:06d}" in decoded["tract_modifications"]
+        assert f"42003{MAX_MODS_ENTRIES:06d}" not in decoded["tract_modifications"]
+        assert len(decoded["warnings"]) == 1
+        assert str(MAX_MODS_ENTRIES) in decoded["warnings"][0]
+
+    def test_decode_truncates_hydration_warnings_to_cap_plus_notice(self):
+        # 60 malformed entries exceed MAX_URL_HYDRATION_WARNINGS (20)
+        bad_mods = ";".join(f"bad_entry_{i}" for i in range(60))
+        decoded = decode_scenario_url_state(
+            {"mods": bad_mods},
+            valid_regions=["Statewide View", "Pittsburgh"],
+            valid_geoids=None,
+        )
+        assert decoded["tract_modifications"] == {}
+        assert len(decoded["warnings"]) == MAX_URL_HYDRATION_WARNINGS + 1
+        assert "40" in decoded["warnings"][-1]
+        assert "omitted" in decoded["warnings"][-1].lower()
 
 
 class TestExecutiveHtmlBriefAndMemoization:
