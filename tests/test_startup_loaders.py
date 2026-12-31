@@ -391,7 +391,6 @@ def test_per_loader_caching_across_region_changes():
     assert second["status"] == "ok"
     assert not first["data"].empty
     assert len(first["data"]) == len(second["data"])
-    assert len(first["data"]) > 0
     assert mock_read_parquet.call_count == 1
 
 

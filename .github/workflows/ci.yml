@@ -176,6 +176,10 @@ jobs:
           print(f"AST integrity check passed for all {len(tracked_py)} tracked Python files.")
           PY
 
+      - name: Startup import and accessibility CSS smoke check
+        run: |
+          python -c "import a11y_helpers, app; assert '.a11y-sr-only' in a11y_helpers.get_a11y_css('light'); assert '.a11y-sr-only' in a11y_helpers.get_a11y_css('dark'); print('Startup import and a11y CSS smoke check passed')"
+
       - name: Lint and format check with Ruff
         run: |
           ruff check .

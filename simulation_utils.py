@@ -1816,7 +1816,24 @@ URL_STATE_PARAM_KEYS: tuple[str, ...] = (
     "metric",
     "anchors",
     "mods",
+    "ovr",
+    "sens",
 )
+
+_OVERRIDE_URL_SHORT_KEYS: dict[str, str] = {
+    "capex": "c",
+    "direct": "d",
+    "multiplier_scale": "m",
+    "local_capture": "l",
+    "halo_tax_ratio": "h",
+}
+_URL_SHORT_TO_OVERRIDE_KEY: dict[str, str] = {v: k for k, v in _OVERRIDE_URL_SHORT_KEYS.items()}
+
+
+def _format_url_float(value: float) -> str:
+    """Format a finite float compactly without trailing zeroes or scientific notation."""
+    formatted = f"{float(value):.4f}".rstrip("0").rstrip(".")
+    return formatted if formatted and formatted != "-0" else "0"
 
 
 def _first_query_value(query_params: Mapping[str, Any], key: str) -> str | None:
@@ -1909,14 +1926,18 @@ def encode_scenario_url_state(
     base_metric: str = BASE_METRIC_OPTIONS[0],
     tract_modifications: dict[str, list[str]] | None = None,
     max_length: int = MAX_URL_QUERY_LENGTH,
+    tract_input_overrides: dict[str, dict[str, Any]] | None = None,
+    show_sensitivity_band: bool = False,
 ) -> dict[str, Any]:
     """Encode active scenario state into compact URL query parameters.
 
     Single-tract modifications on ``selected_geoid`` use ``anchors=1,26``;
     multi-tract portfolios use URL-safe compressed ``mods=z:...``.
+    Sanitized per-tract calibration overrides are encoded in ``ovr`` and
+    ``show_sensitivity_band=True`` is encoded as ``sens=1``.
     If the encoded query string exceeds ``max_length`` (default 1,800 chars),
-    modifications are omitted from the URL and a warning advising JSON export
-    is returned.
+    overrides (and if still over the limit, modifications) are omitted from the
+    URL and a warning advising JSON export is returned.
     """
     params: dict[str, str] = {}
     region_str = str(selected_region).strip()
@@ -1956,6 +1977,36 @@ def encode_scenario_url_state(
             compressed_val if len(compressed_val) <= len(compact_text) else compact_text
         )
 
+    normalized_overrides: dict[str, dict[str, float]] = {}
+    if isinstance(tract_input_overrides, dict):
+        for g in sorted(tract_input_overrides.keys(), key=str):
+            g_str = str(g).strip()
+            if not g_str:
+                continue
+            cleaned_ovr = sanitize_tract_overrides(tract_input_overrides.get(g))
+            if cleaned_ovr:
+                normalized_overrides[g_str] = cleaned_ovr
+
+    if normalized_overrides:
+        ovr_parts: list[str] = []
+        for g, ovr in normalized_overrides.items():
+            kv_pairs = [
+                f"{short_key}={_format_url_float(ovr[field_name])}"
+                for field_name, short_key in _OVERRIDE_URL_SHORT_KEYS.items()
+                if field_name in ovr
+            ]
+            if kv_pairs:
+                ovr_parts.append(f"{g}:{','.join(kv_pairs)}")
+        if ovr_parts:
+            compact_ovr = ";".join(ovr_parts)
+            compressed_ovr = _compress_mods_payload(compact_ovr)
+            params["ovr"] = (
+                compressed_ovr if len(compressed_ovr) <= len(compact_ovr) else compact_ovr
+            )
+
+    if show_sensitivity_band:
+        params["sens"] = "1"
+
     def _build_qs(p: dict[str, str]) -> str:
         encoded = urllib.parse.urlencode(p, safe=",:")
         return f"?{encoded}" if encoded else ""
@@ -1966,13 +2017,30 @@ def encode_scenario_url_state(
 
     if len(query_string) > max_length:
         truncated = True
-        params.pop("mods", None)
-        params.pop("anchors", None)
+        dropped_ovr = params.pop("ovr", None) is not None
         query_string = _build_qs(params)
-        warning = (
-            f"The current multi-tract simulation portfolio exceeds the {max_length:,}-character "
-            "shareable URL limit. Use **Download Scenario JSON** to share the full portfolio."
-        )
+        if len(query_string) > max_length:
+            params.pop("mods", None)
+            params.pop("anchors", None)
+            query_string = _build_qs(params)
+            if dropped_ovr:
+                warning = (
+                    f"The current simulation portfolio and custom calibration overrides exceed the "
+                    f"{max_length:,}-character shareable URL limit. Overrides and portfolio "
+                    "anchors were omitted from the link. Use **Download Scenario JSON** to share "
+                    "the full calibrated scenario."
+                )
+            else:
+                warning = (
+                    f"The current multi-tract simulation portfolio exceeds the {max_length:,}-character "
+                    "shareable URL limit. Use **Download Scenario JSON** to share the full portfolio."
+                )
+        elif dropped_ovr:
+            warning = (
+                f"Custom calibration overrides were omitted because the shareable URL exceeds the "
+                f"{max_length:,}-character limit. Use **Download Scenario JSON** to share the full "
+                "calibrated scenario."
+            )
 
     return {
         "params": params,
@@ -2114,6 +2182,92 @@ def decode_scenario_url_state(
             else:
                 tract_modifications[selected_geoid] = valid_anchors
 
+    # 6. Per-tract calibration overrides (`ovr`)
+    tract_input_overrides: dict[str, dict[str, float]] = {}
+    raw_ovr = _first_query_value(query_params, "ovr")
+    if raw_ovr is not None:
+        decoded_ovr_text: str | None = None
+        if raw_ovr.startswith("z:"):
+            try:
+                decoded_ovr_text = _decompress_mods_payload(raw_ovr)
+            except (binascii.Error, zlib.error, UnicodeDecodeError, ValueError):
+                _add_warning("Ignored malformed or truncated calibration 'ovr' parameter.")
+        elif len(raw_ovr.encode("utf-8")) > MAX_DECOMPRESSED_MODS_BYTES:
+            _add_warning("Ignored oversized calibration 'ovr' parameter.")
+        else:
+            decoded_ovr_text = raw_ovr
+
+        if decoded_ovr_text:
+            ovr_entry_count = 0
+            for raw_entry in decoded_ovr_text.split(";"):
+                entry = raw_entry.strip()
+                if not entry:
+                    continue
+                if ovr_entry_count >= MAX_MODS_ENTRIES:
+                    _add_warning(
+                        f"Ignored remaining override entries beyond the {MAX_MODS_ENTRIES}-entry "
+                        "URL limit."
+                    )
+                    break
+                ovr_entry_count += 1
+                if ":" not in entry:
+                    _add_warning(f"Ignored malformed override entry '{entry}'.")
+                    continue
+                g_part, fields_part = entry.split(":", 1)
+                g_str = g_part.strip()
+                if not g_str:
+                    _add_warning(f"Ignored malformed override entry '{entry}'.")
+                    continue
+                if valid_geoid_set is not None and g_str not in valid_geoid_set:
+                    _add_warning(f"Ignored unknown tract GEOID '{g_str}' in overrides.")
+                    continue
+                raw_fields: dict[str, Any] = {}
+                for raw_pair in fields_part.split(","):
+                    pair = raw_pair.strip()
+                    if not pair:
+                        continue
+                    if "=" not in pair:
+                        _add_warning(
+                            f"Ignored malformed override token '{pair}' for tract '{g_str}'."
+                        )
+                        continue
+                    k_part, v_part = pair.split("=", 1)
+                    k_clean = k_part.strip()
+                    v_clean = v_part.strip()
+                    canonical_key = _URL_SHORT_TO_OVERRIDE_KEY.get(
+                        k_clean,
+                        k_clean if k_clean in _OVERRIDE_URL_SHORT_KEYS else None,
+                    )
+                    if canonical_key is None:
+                        _add_warning(
+                            f"Ignored unrecognized override key '{k_clean}' for tract '{g_str}'."
+                        )
+                        continue
+                    parsed_num = _parse_finite_float(v_clean)
+                    if parsed_num is None:
+                        _add_warning(
+                            f"Ignored non-numeric override value '{v_clean}' for '{canonical_key}' "
+                            f"in tract '{g_str}'."
+                        )
+                        continue
+                    raw_fields[canonical_key] = parsed_num
+
+                sanitized_ovr = sanitize_tract_overrides(raw_fields)
+                if sanitized_ovr:
+                    tract_input_overrides[g_str] = sanitized_ovr
+
+    # 7. Sensitivity band display toggle (`sens`)
+    show_sensitivity_band = False
+    raw_sens = _first_query_value(query_params, "sens")
+    if raw_sens is not None:
+        sens_lower = raw_sens.lower()
+        if sens_lower in ("1", "true", "yes", "on"):
+            show_sensitivity_band = True
+        elif sens_lower in ("0", "false", "no", "off"):
+            show_sensitivity_band = False
+        else:
+            _add_warning(f"Ignored unrecognized sensitivity flag '{raw_sens}'.")
+
     if suppressed_warnings > 0:
         warnings.append(f"Additional URL parameter warnings ({suppressed_warnings}) were omitted.")
 
@@ -2124,6 +2278,8 @@ def decode_scenario_url_state(
         "analysis_mode": analysis_mode,
         "base_metric": base_metric,
         "tract_modifications": tract_modifications,
+        "tract_input_overrides": tract_input_overrides,
+        "show_sensitivity_band": show_sensitivity_band,
         "warnings": warnings,
         "geoid_from_url": geoid_from_url,
     }
@@ -2134,8 +2290,17 @@ def validate_hydrated_geoids(
     tract_modifications: dict[str, list[str]],
     valid_geoids: Iterable[str],
     geoid_from_url: bool = False,
-) -> tuple[str | None, dict[str, list[str]], list[str]]:
-    """Validate hydrated GEOIDs against ``gdf_mapped`` after dataset loading."""
+    tract_input_overrides: dict[str, dict[str, Any]] | None = None,
+) -> (
+    tuple[str | None, dict[str, list[str]], list[str]]
+    | tuple[str | None, dict[str, list[str]], dict[str, dict[str, float]], list[str]]
+):
+    """Validate hydrated GEOIDs against ``gdf_mapped`` after dataset loading.
+
+    When ``tract_input_overrides`` is provided (not ``None``), returns a 4-tuple
+    ``(validated_geoid, validated_mods, validated_overrides, warnings)``.
+    Legacy callers omitting ``tract_input_overrides`` receive the original 3-tuple.
+    """
     valid_set = {str(g) for g in valid_geoids}
     warnings: list[str] = []
 
@@ -2159,7 +2324,21 @@ def validate_hydrated_geoids(
         if cleaned_anchors:
             validated_mods[g_str] = cleaned_anchors
 
-    return validated_geoid, validated_mods, warnings
+    if tract_input_overrides is None:
+        return validated_geoid, validated_mods, warnings
+
+    validated_overrides: dict[str, dict[str, float]] = {}
+    for g, raw_ovr in tract_input_overrides.items():
+        g_str = str(g)
+        if valid_set and g_str not in valid_set:
+            if not (geoid_from_url and g_str == str(selected_geoid)):
+                warnings.append(f"Ignored unknown tract GEOID '{g_str}' in calibration overrides.")
+            continue
+        cleaned_ovr = sanitize_tract_overrides(raw_ovr)
+        if cleaned_ovr:
+            validated_overrides[g_str] = cleaned_ovr
+
+    return validated_geoid, validated_mods, validated_overrides, warnings
 
 
 # ---------------------------------------------------------------------------
@@ -2415,6 +2594,207 @@ def export_scenario_html_brief(
             "</section>"
         )
 
+    # Calibration Overrides Disclosure (when any tract has active overrides)
+    override_records = [r for r in records if r.get("overrides_active")]
+    overrides_section_html = ""
+    if override_records:
+        override_rows: list[str] = []
+        for rec in override_records:
+            g = str(rec.get("geoid", ""))
+            t_label = names_lookup.get(g) or f"Census Tract {g}"
+            ovr_capex = rec.get("override_capex_millions")
+            ovr_direct = rec.get("override_direct_jobs")
+            mult_scale = float(rec.get("multiplier_scale", DEFAULT_MULTIPLIER_SCALE))
+            local_cap = float(rec.get("local_capture_share", DEFAULT_LOCAL_CAPTURE))
+            halo_cap = float(rec.get("halo_capture_share", 1.0 - local_cap))
+            halo_tax_ratio = float(rec.get("halo_tax_ratio", DEFAULT_HALO_TAX_RATIO))
+
+            capex_cell = (
+                esc(_format_capex_millions(float(ovr_capex)))
+                if ovr_capex is not None
+                else "Preset default"
+            )
+            direct_cell = (
+                esc(f"{round(float(ovr_direct)):,}") if ovr_direct is not None else "Preset default"
+            )
+            mult_cell = esc(f"{mult_scale:.2f}x")
+            capture_cell = esc(f"{round(local_cap * 100)}% / {round(halo_cap * 100)}%")
+            if abs(halo_tax_ratio - DEFAULT_HALO_TAX_RATIO) > 1e-6:
+                capture_cell += f'<div class="sub-meta">Halo tax ratio: {esc(f"{round(halo_tax_ratio * 100)}%")}</div>'
+
+            override_rows.append(
+                "<tr>"
+                f'<td><strong>{esc(t_label)}</strong><div class="sub-meta">{esc(g)}</div></td>'
+                f'<td class="num">{capex_cell}</td>'
+                f'<td class="num">{direct_cell}</td>'
+                f'<td class="num">{mult_cell}</td>'
+                f'<td class="num">{capture_cell}</td>'
+                "</tr>"
+            )
+        overrides_section_html = (
+            '<section class="brief-section">'
+            "<h3>Calibration Overrides &amp; Assumptions</h3>"
+            '<div class="table-wrap">'
+            "<table>"
+            "<thead><tr>"
+            '<th style="width:34%">Census Tract</th>'
+            '<th class="num" style="width:16%">CapEx Override</th>'
+            '<th class="num" style="width:16%">Direct Jobs</th>'
+            '<th class="num" style="width:16%">Multiplier Scale</th>'
+            '<th class="num" style="width:18%">Local / Halo Capture</th>'
+            "</tr></thead>"
+            f"<tbody>{''.join(override_rows)}</tbody>"
+            "</table>"
+            "</div>"
+            "</section>"
+        )
+
+    # Low / Base / High Sensitivity Range Table (matching export_scenario_json)
+    sens_local_low = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_local_jobs_low",
+                    float(r.get("local_jobs_created", 0.0)) * SENSITIVITY_LOW_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_local_base = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_local_jobs_base",
+                    float(r.get("local_jobs_created", 0.0)) * SENSITIVITY_BASE_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_local_high = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_local_jobs_high",
+                    float(r.get("local_jobs_created", 0.0)) * SENSITIVITY_HIGH_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_halo_low = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_halo_jobs_low",
+                    float(r.get("halo_total_jobs", 0.0)) * SENSITIVITY_LOW_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_halo_base = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_halo_jobs_base",
+                    float(r.get("halo_total_jobs", 0.0)) * SENSITIVITY_BASE_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_halo_high = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_halo_jobs_high",
+                    float(r.get("halo_total_jobs", 0.0)) * SENSITIVITY_HIGH_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_tax_low = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_total_tax_low",
+                    float(r.get("total_annual_tax_yield", 0.0)) * SENSITIVITY_LOW_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_tax_base = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_total_tax_base",
+                    float(r.get("total_annual_tax_yield", 0.0)) * SENSITIVITY_BASE_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_tax_high = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_total_tax_high",
+                    float(r.get("total_annual_tax_yield", 0.0)) * SENSITIVITY_HIGH_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+
+    sensitivity_section_html = (
+        '<section class="brief-section">'
+        "<h3>Sensitivity Range Analysis (Low / Base / High)</h3>"
+        '<div class="table-wrap">'
+        "<table>"
+        "<thead><tr>"
+        '<th style="width:40%">Impact Metric</th>'
+        '<th class="num" style="width:20%">Low (0.8x)</th>'
+        '<th class="num" style="width:20%">Base (1.0x)</th>'
+        '<th class="num" style="width:20%">High (1.2x)</th>'
+        "</tr></thead>"
+        "<tbody>"
+        "<tr>"
+        "<td>Local Net Jobs Created</td>"
+        f'<td class="num">{round(sens_local_low):,}</td>'
+        f'<td class="num strong">{round(sens_local_base):,}</td>'
+        f'<td class="num">{round(sens_local_high):,}</td>'
+        "</tr>"
+        "<tr>"
+        "<td>Regional Spillover Halo Jobs</td>"
+        f'<td class="num">{round(sens_halo_low):,}</td>'
+        f'<td class="num strong">{round(sens_halo_base):,}</td>'
+        f'<td class="num">{round(sens_halo_high):,}</td>'
+        "</tr>"
+        "<tr>"
+        "<td>Total Annual Municipal Tax Lift</td>"
+        f'<td class="num">${round(sens_tax_low):,}</td>'
+        f'<td class="num strong">${round(sens_tax_base):,}</td>'
+        f'<td class="num">${round(sens_tax_high):,}</td>'
+        "</tr>"
+        "</tbody>"
+        "</table>"
+        "</div>"
+        "</section>"
+    )
+
     # Data Provenance details
     lodes_years = esc(prov.get("lodes_years", "2016 & 2021"))
     acs_year = esc(prov.get("acs_year", "2022"))
@@ -2430,6 +2810,12 @@ def export_scenario_html_brief(
     synergy_badge = (
         '<span class="meta-pill meta-pill-synergy">TOD Synergy Active (+25%)</span>'
         if synergy_active_any
+        else ""
+    )
+    override_badge = (
+        f'<span class="meta-pill meta-pill-override">Custom Calibration Active '
+        f"({len(override_records)} Tract{'s' if len(override_records) != 1 else ''})</span>"
+        if override_records
         else ""
     )
 
@@ -2525,6 +2911,11 @@ def export_scenario_html_brief(
       color: var(--primary);
       background: #e6f4f1;
       border-color: #8fd3cc;
+    }}
+    .meta-pill-override {{
+      color: #92400e;
+      background: #fffbeb;
+      border-color: #fde68a;
     }}
     .summary-prose {{
       margin: 0;
@@ -2775,6 +3166,7 @@ def export_scenario_html_brief(
           <span class="meta-pill">Spillover: {zone_summary}</span>
           <span class="meta-pill">Generated: {generated_at}</span>
           {synergy_badge}
+          {override_badge}
         </div>
         <p class="summary-prose">{summary_prose}</p>
       </section>
@@ -2831,6 +3223,10 @@ def export_scenario_html_brief(
         <h3>Deployed Anchor Portfolio</h3>
         {anchors_section_html}
       </section>
+
+      {overrides_section_html}
+
+      {sensitivity_section_html}
 
       {multi_tract_section_html}
 
