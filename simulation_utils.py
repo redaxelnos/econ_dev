@@ -794,6 +794,100 @@ def build_spillover_spatial_lookup(gdf_mapped: gpd.GeoDataFrame | None) -> dict[
     }
 
 
+def find_clicked_tract_geoid(
+    gdf_mapped: gpd.GeoDataFrame | None,
+    click_lat: float,
+    click_lng: float,
+) -> str | None:
+    """Return the first GEOID whose geometry contains (click_lng, click_lat) via STRtree."""
+    if gdf_mapped is None or gdf_mapped.empty or "GEOID" not in gdf_mapped.columns:
+        return None
+    if click_lat is None or click_lng is None:
+        return None
+    try:
+        lat = float(click_lat)
+        lng = float(click_lng)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        return None
+
+    sindex = gdf_mapped.sindex
+    if sindex is None:
+        return None
+
+    click_point = Point(lng, lat)
+    candidate_positions = sindex.query(click_point)
+    if len(candidate_positions) == 0:
+        return None
+
+    sorted_positions = sorted(int(pos) for pos in candidate_positions)
+    geoms = gdf_mapped.geometry
+    geoids = gdf_mapped["GEOID"]
+    for pos in sorted_positions:
+        geom = geoms.iat[pos]
+        if geom is not None and geom.contains(click_point):
+            return str(geoids.iat[pos])
+    return None
+
+
+def extract_tract_osm_amenities(
+    tract_infra: gpd.GeoDataFrame | None,
+    active_geom: Any,
+) -> list[str]:
+    """Return sorted unique formatted OSM amenity labels intersecting active_geom via STRtree."""
+    if (
+        tract_infra is None
+        or tract_infra.empty
+        or active_geom is None
+        or getattr(active_geom, "is_empty", False)
+    ):
+        return []
+
+    sindex = tract_infra.sindex
+    if sindex is None:
+        return []
+
+    matched_positions = sindex.query(active_geom, predicate="intersects")
+    if len(matched_positions) == 0:
+        return []
+
+    cols = [col for col in ("amenity", "healthcare", "shop") if col in tract_infra.columns]
+    if not cols:
+        return []
+
+    local_infra = tract_infra.iloc[matched_positions]
+    col_lists = [local_infra[col].tolist() for col in cols]
+    detected: set[str] = set()
+    for values in zip(*col_lists, strict=False):
+        for val in values:
+            if pd.notna(val):
+                text = str(val)
+                if text:
+                    detected.add(text.replace("_", " ").title())
+                    break
+    return sorted(detected)
+
+
+def build_permit_heatmap_points(
+    gdf_permits: gpd.GeoDataFrame | None,
+) -> list[list[Any]]:
+    """Build Folium HeatMap [lat, lng, cost] rows using vectorized column extraction."""
+    if gdf_permits is None or gdf_permits.empty or "cost" not in gdf_permits.columns:
+        return []
+
+    geoms = gdf_permits.geometry
+    valid_mask = pd.notna(geoms.to_numpy()) & ~geoms.is_empty.to_numpy()
+    gdf_valid = gdf_permits if bool(valid_mask.all()) else gdf_permits.loc[valid_mask]
+    if gdf_valid.empty:
+        return []
+
+    lats = gdf_valid.geometry.y.tolist()
+    lngs = gdf_valid.geometry.x.tolist()
+    costs = gdf_valid["cost"].tolist()
+    return [[lat, lng, cost] for lat, lng, cost in zip(lats, lngs, costs, strict=False)]
+
+
 def compute_spillover_halo(
     gdf_mapped: gpd.GeoDataFrame,
     primary_geoid: str,
@@ -1418,6 +1512,62 @@ def build_phase_timeline_df(projection: dict[str, Any]) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("Year")
 
 
+def resolve_scenario_export_geoids(
+    tract_modifications: dict[str, Iterable[str]] | None,
+    selected_geoid: str,
+    scope: str = "active",
+) -> list[str]:
+    """Resolve the sorted target GEOIDs included in a scenario export."""
+    if scope == "all":
+        if isinstance(tract_modifications, dict):
+            target_geoids = sorted({str(g) for g, mods in tract_modifications.items() if mods})
+        else:
+            target_geoids = []
+        if not target_geoids:
+            target_geoids = [str(selected_geoid)]
+    else:
+        target_geoids = [str(selected_geoid)]
+    return target_geoids
+
+
+def build_scoped_tract_display_names(
+    gdf_mapped: gpd.GeoDataFrame | None,
+    target_geoids: Iterable[str],
+    fallback_names: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build a {GEOID: display_name} mapping restricted to target export GEOIDs."""
+    targets = [str(g) for g in target_geoids]
+    if not targets:
+        return {}
+
+    result: dict[str, str] = {}
+    if isinstance(fallback_names, dict):
+        for geoid in targets:
+            if geoid in fallback_names:
+                result[geoid] = str(fallback_names[geoid])
+
+    missing = [geoid for geoid in targets if geoid not in result]
+    if (
+        missing
+        and gdf_mapped is not None
+        and not gdf_mapped.empty
+        and "GEOID" in gdf_mapped.columns
+        and "tract_display_name" in gdf_mapped.columns
+    ):
+        missing_set = set(missing)
+        geoid_series = gdf_mapped["GEOID"].astype(str)
+        matched = gdf_mapped.loc[geoid_series.isin(missing_set), ["GEOID", "tract_display_name"]]
+        result.update(
+            zip(
+                matched["GEOID"].astype(str).tolist(),
+                matched["tract_display_name"].astype(str).tolist(),
+                strict=False,
+            )
+        )
+
+    return result
+
+
 def build_scenario_export_records(
     gdf_mapped: gpd.GeoDataFrame,
     tract_modifications: dict[str, list[str]],
@@ -1429,12 +1579,11 @@ def build_scenario_export_records(
     tract_input_overrides: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build exportable scenario records for either the active tract or all simulated tracts."""
-    if scope == "all":
-        target_geoids = sorted(str(g) for g, mods in tract_modifications.items() if mods)
-        if not target_geoids:
-            target_geoids = [str(selected_geoid)]
-    else:
-        target_geoids = [str(selected_geoid)]
+    target_geoids = resolve_scenario_export_geoids(
+        tract_modifications=tract_modifications,
+        selected_geoid=selected_geoid,
+        scope=scope,
+    )
 
     spatial_lookup: dict[str, Any] | None = None
     geoid_to_pos: dict[str, int] | None = None
@@ -1697,11 +1846,21 @@ def get_memoized_scenario_exports(
     when ``include_html=True``. The HTML executive brief payload is always
     memoized inside ``session_state[cache_state_key]``.
     """
-    display_names_key = (
-        tuple(sorted((str(k), str(v)) for k, v in tract_display_names.items()))
-        if isinstance(tract_display_names, dict)
-        else ()
+    target_geoids = resolve_scenario_export_geoids(
+        tract_modifications=tract_modifications,
+        selected_geoid=selected_geoid,
+        scope=scope,
     )
+    if isinstance(tract_display_names, dict):
+        scoped_display_names: dict[str, str] | None = {
+            geoid: str(tract_display_names[geoid])
+            for geoid in target_geoids
+            if geoid in tract_display_names
+        }
+        display_names_key = tuple(sorted(scoped_display_names.items()))
+    else:
+        scoped_display_names = None
+        display_names_key = ()
     provenance_key = (
         tuple(sorted((str(k), str(v)) for k, v in data_provenance.items()))
         if isinstance(data_provenance, dict)
@@ -1724,7 +1883,7 @@ def get_memoized_scenario_exports(
                     cached["records"],
                     selected_region=selected_region,
                     scope=scope,
-                    tract_display_names=tract_display_names,
+                    tract_display_names=scoped_display_names,
                     data_provenance=data_provenance,
                 )
             return (
@@ -1755,7 +1914,7 @@ def get_memoized_scenario_exports(
         records,
         selected_region=selected_region,
         scope=scope,
-        tract_display_names=tract_display_names,
+        tract_display_names=scoped_display_names,
         data_provenance=data_provenance,
     )
     session_state[cache_state_key] = {

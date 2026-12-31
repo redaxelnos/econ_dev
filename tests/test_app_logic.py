@@ -4,7 +4,7 @@ from pathlib import Path
 import geopandas as gpd
 import pandas as pd
 import pytest
-from shapely.geometry import Polygon
+from shapely.geometry import Point, Polygon
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -299,3 +299,56 @@ class TestFilterCompanionTractTable:
     def test_tract_table_search_max_chars_is_bounded(self):
         assert isinstance(app.TRACT_TABLE_SEARCH_MAX_CHARS, int)
         assert 1 <= app.TRACT_TABLE_SEARCH_MAX_CHARS <= 200
+
+
+class TestSpatialIndexAndVectorizedMapHelpers:
+    def test_find_clicked_tract_geoid_selects_expected_tract(self):
+        gdf = _make_sample_tracts()
+        assert app.find_clicked_tract_geoid(gdf, 40.44, -80.00) == "42003010300"
+        assert app.find_clicked_tract_geoid(gdf, 39.96, -75.18) == "42101000100"
+        assert app.find_clicked_tract_geoid(gdf, 42.00, -78.00) is None
+
+    def test_extract_tract_osm_amenities_filters_by_spatial_index(self):
+        gdf = _make_sample_tracts()
+        pgh_geom = gdf.loc[gdf["GEOID"] == "42003010300", "geometry"].iloc[0]
+        infra = gpd.GeoDataFrame(
+            {
+                "amenity": ["hospital", None, "bank"],
+                "healthcare": [None, "clinic", None],
+                "shop": [None, None, None],
+            },
+            geometry=[
+                Point(-80.00, 40.44),
+                Point(-79.99, 40.43),
+                Point(-75.18, 39.96),
+            ],
+            crs="EPSG:4326",
+        )
+        assert app.extract_tract_osm_amenities(infra, pgh_geom) == ["Clinic", "Hospital"]
+
+    def test_build_permit_heatmap_points_returns_lat_lng_cost_rows(self):
+        permits = gpd.GeoDataFrame(
+            {"cost": [100000.0, 250000.0]},
+            geometry=[Point(-80.00, 40.44), Point(-79.98, 40.45)],
+            crs="EPSG:4326",
+        )
+        assert app.build_permit_heatmap_points(permits) == [
+            [40.44, -80.00, 100000.0],
+            [40.45, -79.98, 250000.0],
+        ]
+
+    def test_build_scoped_tract_display_names_scopes_to_target_geoids(self):
+        gdf = _make_sample_tracts()
+        gdf["tract_display_name"] = [
+            "Philadelphia County — Census Tract 1",
+            "Allegheny County — Census Tract 103",
+            "Dauphin County — Census Tract 201",
+        ]
+        targets = app.resolve_scenario_export_geoids({}, "42003010300", scope="all")
+        assert targets == ["42003010300"]
+        scoped = app.build_scoped_tract_display_names(
+            gdf,
+            targets,
+            fallback_names={"42003010300": "Allegheny County — Census Tract 103"},
+        )
+        assert scoped == {"42003010300": "Allegheny County — Census Tract 103"}
