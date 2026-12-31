@@ -384,226 +384,6 @@ def format_home_value(value: Any) -> str:
     return f"${round(float(value)):,}"
 
 
-def compute_io_impact(
-    selected_anchors,
-    io_matrix,
-    overrides=None,
-    base_jobs=0.0,
-    base_home_value=0.0,
-):
-    """Compute Input-Output (I-O) projections with optional CapEx, direct job, and multiplier overrides."""
-    base_j = float(base_jobs)
-    base_val_is_na = pd.isna(base_home_value)
-    base_val = np.nan if base_val_is_na else float(base_home_value)
-
-    base_capex = 0.0
-    base_const = 0.0
-    base_direct = 0.0
-    base_indirect = 0.0
-    base_induced = 0.0
-    base_tax = 0.0
-    base_retail = 0.0
-    base_housing_pct = 0.0
-
-    has_commercial = False
-    has_transit = False
-    max_build_years = 1
-    job_categories = set()
-    dream_flags = []
-    stretch_flags = []
-    plausible_flags = []
-
-    if not selected_anchors:
-        return {
-            "plausible_flags": [],
-            "stretch_flags": [],
-            "dream_flags": [],
-            "synergy_active": False,
-            "synergy_multiplier": 1.0,
-            "multiplier_scale": 1.0,
-            "max_build_years": 1,
-            "job_categories": [],
-            "tot_capex": 0.0,
-            "tot_const": 0,
-            "tot_direct": 0,
-            "tot_indirect": 0,
-            "tot_induced": 0,
-            "tot_retail": 0,
-            "tot_tax": 0,
-            "tot_housing_pct": 0.0,
-            "primary_indirect": 0.0,
-            "primary_induced": 0.0,
-            "primary_retail": 0.0,
-            "primary_jobs_created": 0.0,
-            "primary_proj_jobs": base_j,
-            "primary_proj_val": np.nan if base_val_is_na else base_val,
-            "halo_indirect": 0.0,
-            "halo_induced": 0.0,
-            "halo_retail": 0.0,
-            "halo_total_jobs": 0.0,
-            "halo_tax": 0.0,
-            "halo_housing_pct": 0.0,
-        }
-
-    for anchor_name in selected_anchors:
-        if ("Mega-Scale" in anchor_name or "High-Speed Rail" in anchor_name) and base_j < 1500:
-            dream_flags.append(anchor_name)
-        elif ("Regional" in anchor_name or "BRT" in anchor_name) and base_j < 500:
-            stretch_flags.append(anchor_name)
-        else:
-            plausible_flags.append(anchor_name)
-
-        if (
-            "Mega-Scale Hospital" in anchor_name
-            or "High-Speed Rail" in anchor_name
-            or "Mega-Scale College" in anchor_name
-            or "Mega-Scale Advanced Manufacturing" in anchor_name
-            or "Mega-Scale Tech" in anchor_name
-        ):
-            max_build_years = max(max_build_years, 5)
-        elif (
-            "Regional-Scale Hospital" in anchor_name
-            or "Smart Freight Corridor" in anchor_name
-            or "BRT" in anchor_name
-            or "Large / Enterprise" in anchor_name
-        ):
-            max_build_years = max(max_build_years, 3)
-        elif (
-            "Medium / Regional" in anchor_name
-            or "Small / Community-Scale Hospital" in anchor_name
-            or "University" in anchor_name
-            or "Manufacturing" in anchor_name
-        ):
-            max_build_years = max(max_build_years, 2)
-
-        if anchor_name in io_matrix:
-            if (
-                "Transit" in anchor_name
-                or "BRT" in anchor_name
-                or "Complete Streets" in anchor_name
-                or "Freight" in anchor_name
-            ):
-                has_transit = True
-            elif "Campus" in anchor_name or "Hospital" in anchor_name or "Hub" in anchor_name:
-                has_commercial = True
-
-            if "Hospital" in anchor_name:
-                job_categories.update(["Clinical Healthcare", "Medical Admin", "Facilities Ops"])
-            elif "Grocery" in anchor_name:
-                job_categories.update(["Retail Sales", "Inventory Mgt", "Customer Service"])
-            elif "College" in anchor_name:
-                job_categories.update(["Higher Education", "Research", "Campus Admin"])
-            elif "Fulfillment" in anchor_name:
-                job_categories.update(["Logistics", "Warehousing", "Supply Chain Ops"])
-            elif "Bank" in anchor_name:
-                job_categories.update(["Financial Services", "Wealth Mgt", "Retail Banking"])
-            elif "Childcare" in anchor_name:
-                job_categories.update(["Early Education", "Caregiving"])
-            elif "Manufacturing" in anchor_name:
-                job_categories.update(["Precision Manufacturing", "Engineering", "Assembly"])
-            elif "Tech" in anchor_name:
-                job_categories.update(["Software Engineering", "R&D", "Data Science"])
-            elif (
-                "Transit" in anchor_name
-                or "BRT" in anchor_name
-                or "Rail" in anchor_name
-                or "Complete Streets" in anchor_name
-            ):
-                job_categories.update(
-                    ["Transit Operations", "Fleet Maintenance", "Civil Engineering"]
-                )
-
-            d = io_matrix[anchor_name]
-            base_capex += float(d["capex"])
-            base_const += float(d["const"])
-            base_direct += float(d["direct"])
-            base_indirect += float(d["indirect"])
-            base_induced += float(d["induced"])
-            base_tax += float(d["tax"])
-            base_retail += float(d["retail"])
-            base_housing_pct += float(d["housing"])
-
-    override_dict = overrides if isinstance(overrides, dict) else {}
-    multiplier_scale = float(override_dict.get("multiplier_scale", 1.0))
-
-    if override_dict.get("capex") is not None:
-        tot_capex = float(override_dict["capex"])
-    else:
-        tot_capex = float(base_capex)
-
-    capex_ratio = (tot_capex / base_capex) if base_capex > 0 else 0.0
-    tot_const = round(base_const * capex_ratio)
-
-    if override_dict.get("direct") is not None:
-        tot_direct_pre = float(override_dict["direct"])
-    else:
-        tot_direct_pre = float(base_direct)
-
-    direct_ratio = (tot_direct_pre / base_direct) if base_direct > 0 else 0.0
-    secondary_scale = direct_ratio * multiplier_scale
-
-    tot_indirect_pre = base_indirect * secondary_scale
-    tot_induced_pre = base_induced * secondary_scale
-    tot_retail_pre = base_retail * secondary_scale
-    tot_tax_pre = base_tax * secondary_scale
-    tot_housing_pre = base_housing_pct * secondary_scale
-
-    synergy_active = has_commercial and has_transit
-    synergy_multiplier = 1.25 if synergy_active else 1.0
-
-    tot_direct = int(tot_direct_pre * synergy_multiplier)
-    tot_indirect = int(tot_indirect_pre * synergy_multiplier)
-    tot_induced = int(tot_induced_pre * synergy_multiplier)
-    tot_retail = int(tot_retail_pre * synergy_multiplier)
-    tot_tax = int(tot_tax_pre * synergy_multiplier)
-    tot_housing_pct = tot_housing_pre * synergy_multiplier
-
-    local_capture, halo_capture = 0.40, 0.60
-    primary_indirect = tot_indirect * local_capture
-    primary_induced = tot_induced * local_capture
-    primary_retail = tot_retail * local_capture
-    primary_jobs_created = tot_direct + primary_indirect + primary_induced + primary_retail
-    primary_proj_jobs = base_j + primary_jobs_created
-    primary_proj_val = np.nan if base_val_is_na else base_val * (1 + tot_housing_pct)
-
-    halo_indirect = tot_indirect * halo_capture
-    halo_induced = tot_induced * halo_capture
-    halo_retail = tot_retail * halo_capture
-    halo_total_jobs = halo_indirect + halo_induced + halo_retail
-    halo_tax = tot_tax * 0.35
-
-    return {
-        "plausible_flags": plausible_flags,
-        "stretch_flags": stretch_flags,
-        "dream_flags": dream_flags,
-        "synergy_active": synergy_active,
-        "synergy_multiplier": synergy_multiplier,
-        "multiplier_scale": multiplier_scale,
-        "max_build_years": max_build_years,
-        "job_categories": sorted(job_categories),
-        "tot_capex": round(tot_capex, 2),
-        "tot_const": int(tot_const),
-        "tot_direct": int(tot_direct),
-        "tot_indirect": int(tot_indirect),
-        "tot_induced": int(tot_induced),
-        "tot_retail": int(tot_retail),
-        "tot_tax": int(tot_tax),
-        "tot_housing_pct": tot_housing_pct,
-        "primary_indirect": primary_indirect,
-        "primary_induced": primary_induced,
-        "primary_retail": primary_retail,
-        "primary_jobs_created": primary_jobs_created,
-        "primary_proj_jobs": primary_proj_jobs,
-        "primary_proj_val": primary_proj_val,
-        "halo_indirect": halo_indirect,
-        "halo_induced": halo_induced,
-        "halo_retail": halo_retail,
-        "halo_total_jobs": halo_total_jobs,
-        "halo_tax": halo_tax,
-        "halo_housing_pct": tot_housing_pct * 0.35,
-    }
-
-
 def _load_manifest_safe(manifest_path: Path | None = None) -> dict:
     """Load data/data_manifest.json safely, returning an empty dict if missing or malformed."""
     path = Path(manifest_path) if manifest_path is not None else MANIFEST_PATH
@@ -1755,6 +1535,7 @@ def score_investment_risk(
     high_wage = scored["high_wage_growth"].to_numpy()
     distressed = is_distressed.to_numpy(dtype=bool)
     federal_verified = bool(qct_available and oz_available)
+
     conditions = [
         growth <= -30,
         distressed & (growth < -10),
@@ -2003,54 +1784,223 @@ def reset_tract_overrides(
     return overrides_store
 
 
-def recommend_anchors(base_j: float, detected_features: list[str]) -> tuple[str, str]:
-    """Return canonical (likely_anchor, dream_anchor) labels from IO_MATRIX based on tract jobs & OSM gaps."""
-    has_med = any(
-        x in detected_features for x in ["Hospital", "Clinic", "Dentist", "Doctors", "Pharmacy"]
-    )
-    has_food = any(x in detected_features for x in ["Supermarket", "Convenience", "Mall"])
-    has_edu = any(x in detected_features for x in ["University", "College"])
-    has_fin = "Bank" in detected_features
+def compute_io_impact(
+    selected_anchors: list[str],
+    io_matrix: dict[str, dict[str, Any]],
+    overrides: dict[str, Any] | None = None,
+    base_jobs: float = 0.0,
+    base_home_value: float = 0.0,
+) -> dict[str, Any]:
+    """Compute Input-Output (I-O) projections with optional CapEx, direct job, and multiplier overrides."""
+    base_j = float(base_jobs)
+    base_val_is_na = pd.isna(base_home_value)
+    base_val = 0.0 if base_val_is_na else float(base_home_value)
 
-    if base_j > 3000:
-        if has_med and not has_edu:
-            return (
-                "Medium / Regional-Scale College / University",
-                "Large / Enterprise Mega-Scale Tech / R&D Campus",
-            )
-        if has_edu and not has_med:
-            return (
-                "Medium / Regional-Scale Hospital / Medical Center",
-                "Large / Enterprise Mega-Scale Advanced Manufacturing",
-            )
-        return (
-            "Medium / Regional Bus Rapid Transit (BRT) Corridor",
-            "Large / Enterprise Smart Freight Corridor",
-        )
-    if base_j > 800:
-        if has_food and has_fin:
-            return (
-                "Small / Community-Scale Childcare Facility",
-                "Medium / Regional-Scale Hospital / Medical Center",
-            )
-        if has_food and not has_fin:
-            return (
-                "Small / Community-Scale Bank / Financial Institution",
-                "Medium / Regional-Scale Tech / R&D Campus",
-            )
-        return (
-            "Small / Community-Scale Grocery Store / Supermarket",
-            "Large / Enterprise Mega-Scale Hospital / Medical Center",
-        )
-    if has_food:
-        return (
-            "Small / Community EV Charging & Micro-Grid Hub",
-            "Medium / Regional-Scale Advanced Manufacturing",
-        )
-    return (
-        "Small / Community-Scale Childcare Facility",
-        "Small / Community-Scale Bank / Financial Institution",
-    )
+    if not selected_anchors:
+        return {
+            "plausible_flags": [],
+            "stretch_flags": [],
+            "dream_flags": [],
+            "synergy_active": False,
+            "synergy_multiplier": 1.0,
+            "multiplier_scale": 1.0,
+            "max_build_years": 1,
+            "job_categories": [],
+            "tot_capex": 0.0,
+            "tot_const": 0,
+            "tot_direct": 0,
+            "tot_indirect": 0,
+            "tot_induced": 0,
+            "tot_retail": 0,
+            "tot_tax": 0,
+            "tot_housing_pct": 0.0,
+            "primary_indirect": 0.0,
+            "primary_induced": 0.0,
+            "primary_retail": 0.0,
+            "primary_jobs_created": 0.0,
+            "primary_proj_jobs": base_j,
+            "primary_proj_val": np.nan if base_val_is_na else base_val,
+            "halo_indirect": 0.0,
+            "halo_induced": 0.0,
+            "halo_retail": 0.0,
+            "halo_total_jobs": 0.0,
+            "halo_tax": 0.0,
+            "halo_housing_pct": 0.0,
+        }
+
+    base_capex = 0.0
+    base_const = 0.0
+    base_direct = 0.0
+    base_indirect = 0.0
+    base_induced = 0.0
+    base_tax = 0.0
+    base_retail = 0.0
+    base_housing_pct = 0.0
+
+    has_commercial = False
+    has_transit = False
+    max_build_years = 1
+    job_categories: set[str] = set()
+    dream_flags: list[str] = []
+    stretch_flags: list[str] = []
+    plausible_flags: list[str] = []
+
+    for anchor_name in selected_anchors:
+        if ("Mega-Scale" in anchor_name or "High-Speed Rail" in anchor_name) and base_j < 1500:
+            dream_flags.append(anchor_name)
+        elif ("Regional" in anchor_name or "BRT" in anchor_name) and base_j < 500:
+            stretch_flags.append(anchor_name)
+        else:
+            plausible_flags.append(anchor_name)
+
+        if (
+            "Mega-Scale Hospital" in anchor_name
+            or "High-Speed Rail" in anchor_name
+            or "Mega-Scale College" in anchor_name
+            or "Mega-Scale Advanced Manufacturing" in anchor_name
+            or "Mega-Scale Tech" in anchor_name
+        ):
+            max_build_years = max(max_build_years, 5)
+        elif (
+            "Regional-Scale Hospital" in anchor_name
+            or "Smart Freight Corridor" in anchor_name
+            or "BRT" in anchor_name
+            or "Large / Enterprise" in anchor_name
+        ):
+            max_build_years = max(max_build_years, 3)
+        elif (
+            "Medium / Regional" in anchor_name
+            or "Small / Community-Scale Hospital" in anchor_name
+            or "University" in anchor_name
+            or "Manufacturing" in anchor_name
+        ):
+            max_build_years = max(max_build_years, 2)
+
+        if anchor_name in io_matrix:
+            if (
+                "Transit" in anchor_name
+                or "BRT" in anchor_name
+                or "Complete Streets" in anchor_name
+                or "Freight" in anchor_name
+            ):
+                has_transit = True
+            elif "Campus" in anchor_name or "Hospital" in anchor_name or "Hub" in anchor_name:
+                has_commercial = True
+
+            if "Hospital" in anchor_name:
+                job_categories.update(["Clinical Healthcare", "Medical Admin", "Facilities Ops"])
+            elif "Grocery" in anchor_name:
+                job_categories.update(["Retail Sales", "Inventory Mgt", "Customer Service"])
+            elif "College" in anchor_name:
+                job_categories.update(["Higher Education", "Research", "Campus Admin"])
+            elif "Fulfillment" in anchor_name:
+                job_categories.update(["Logistics", "Warehousing", "Supply Chain Ops"])
+            elif "Bank" in anchor_name:
+                job_categories.update(["Financial Services", "Wealth Mgt", "Retail Banking"])
+            elif "Childcare" in anchor_name:
+                job_categories.update(["Early Education", "Caregiving"])
+            elif "Manufacturing" in anchor_name:
+                job_categories.update(["Precision Manufacturing", "Engineering", "Assembly"])
+            elif "Tech" in anchor_name:
+                job_categories.update(["Software Engineering", "R&D", "Data Science"])
+            elif (
+                "Transit" in anchor_name
+                or "BRT" in anchor_name
+                or "Rail" in anchor_name
+                or "Complete Streets" in anchor_name
+            ):
+                job_categories.update(
+                    ["Transit Operations", "Fleet Maintenance", "Civil Engineering"]
+                )
+
+            d = io_matrix[anchor_name]
+            base_capex += float(d["capex"])
+            base_const += float(d["const"])
+            base_direct += float(d["direct"])
+            base_indirect += float(d["indirect"])
+            base_induced += float(d["induced"])
+            base_tax += float(d["tax"])
+            base_retail += float(d["retail"])
+            base_housing_pct += float(d["housing"])
+
+    override_dict = overrides if isinstance(overrides, dict) else {}
+    multiplier_scale = float(override_dict.get("multiplier_scale", 1.0))
+
+    if override_dict.get("capex") is not None:
+        tot_capex = float(override_dict["capex"])
+    else:
+        tot_capex = float(base_capex)
+
+    capex_ratio = (tot_capex / base_capex) if base_capex > 0 else 0.0
+    tot_const = round(base_const * capex_ratio)
+
+    if override_dict.get("direct") is not None:
+        tot_direct_pre = float(override_dict["direct"])
+    else:
+        tot_direct_pre = float(base_direct)
+
+    direct_ratio = (tot_direct_pre / base_direct) if base_direct > 0 else 0.0
+    secondary_scale = direct_ratio * multiplier_scale
+
+    tot_indirect_pre = base_indirect * secondary_scale
+    tot_induced_pre = base_induced * secondary_scale
+    tot_retail_pre = base_retail * secondary_scale
+    tot_tax_pre = base_tax * secondary_scale
+    tot_housing_pre = base_housing_pct * secondary_scale
+
+    synergy_active = has_commercial and has_transit
+    synergy_multiplier = TOD_SYNERGY_MULTIPLIER if synergy_active else 1.0
+
+    tot_direct = int(tot_direct_pre * synergy_multiplier)
+    tot_indirect = int(tot_indirect_pre * synergy_multiplier)
+    tot_induced = int(tot_induced_pre * synergy_multiplier)
+    tot_retail = int(tot_retail_pre * synergy_multiplier)
+    tot_tax = int(tot_tax_pre * synergy_multiplier)
+    tot_housing_pct = tot_housing_pre * synergy_multiplier
+
+    primary_indirect = tot_indirect * LOCAL_CAPTURE_SHARE
+    primary_induced = tot_induced * LOCAL_CAPTURE_SHARE
+    primary_retail = tot_retail * LOCAL_CAPTURE_SHARE
+    primary_jobs_created = tot_direct + primary_indirect + primary_induced + primary_retail
+    primary_proj_jobs = base_j + primary_jobs_created
+    primary_proj_val = np.nan if base_val_is_na else base_val * (1 + tot_housing_pct)
+
+    halo_indirect = tot_indirect * HALO_CAPTURE_SHARE
+    halo_induced = tot_induced * HALO_CAPTURE_SHARE
+    halo_retail = tot_retail * HALO_CAPTURE_SHARE
+    halo_total_jobs = halo_indirect + halo_induced + halo_retail
+    halo_tax = tot_tax * HALO_TAX_FACTOR
+
+    return {
+        "plausible_flags": plausible_flags,
+        "stretch_flags": stretch_flags,
+        "dream_flags": dream_flags,
+        "synergy_active": synergy_active,
+        "synergy_multiplier": synergy_multiplier,
+        "multiplier_scale": multiplier_scale,
+        "max_build_years": max_build_years,
+        "job_categories": sorted(job_categories),
+        "tot_capex": round(tot_capex, 2),
+        "tot_const": int(tot_const),
+        "tot_direct": int(tot_direct),
+        "tot_indirect": int(tot_indirect),
+        "tot_induced": int(tot_induced),
+        "tot_retail": int(tot_retail),
+        "tot_tax": int(tot_tax),
+        "tot_housing_pct": tot_housing_pct,
+        "primary_indirect": primary_indirect,
+        "primary_induced": primary_induced,
+        "primary_retail": primary_retail,
+        "primary_jobs_created": primary_jobs_created,
+        "primary_proj_jobs": primary_proj_jobs,
+        "primary_proj_val": primary_proj_val,
+        "halo_indirect": halo_indirect,
+        "halo_induced": halo_induced,
+        "halo_retail": halo_retail,
+        "halo_total_jobs": halo_total_jobs,
+        "halo_tax": halo_tax,
+        "halo_housing_pct": tot_housing_pct * HALO_HOUSING_FACTOR,
+    }
 
 
 def _format_health_badge(layer_status: dict | None, default_label: str = "Healthy") -> str:
@@ -2875,6 +2825,55 @@ def format_data_health_banner(statuses: list[dict[str, Any]]) -> str | None:
     return "\n".join(lines)
 
 
+def recommend_anchors(base_jobs: float, detected_features: list[str]) -> tuple[str, str]:
+    """Return canonical (likely_anchor, dream_anchor) labels from IO_MATRIX based on tract jobs & OSM gaps."""
+    features = set(detected_features)
+    has_med = bool(features & {"Hospital", "Clinic", "Dentist", "Doctors", "Pharmacy"})
+    has_food = bool(features & {"Supermarket", "Convenience", "Mall"})
+    has_edu = bool(features & {"University", "College"})
+    has_fin = "Bank" in features
+
+    if base_jobs > 3000:
+        if has_med and not has_edu:
+            return (
+                "Medium / Regional-Scale College / University",
+                "Large / Enterprise Mega-Scale Tech / R&D Campus",
+            )
+        if has_edu and not has_med:
+            return (
+                "Medium / Regional-Scale Hospital / Medical Center",
+                "Large / Enterprise Mega-Scale Advanced Manufacturing",
+            )
+        return (
+            "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+            "Large / Enterprise Smart Freight Corridor",
+        )
+    if base_jobs > 800:
+        if has_food and has_fin:
+            return (
+                "Small / Community-Scale Childcare Facility",
+                "Medium / Regional-Scale Hospital / Medical Center",
+            )
+        if has_food and not has_fin:
+            return (
+                "Small / Community-Scale Bank / Financial Institution",
+                "Medium / Regional-Scale Tech / R&D Campus",
+            )
+        return (
+            "Small / Community-Scale Grocery Store / Supermarket",
+            "Large / Enterprise Mega-Scale Hospital / Medical Center",
+        )
+    if has_food:
+        return (
+            "Small / Community EV Charging & Micro-Grid Hub",
+            "Medium / Regional-Scale Advanced Manufacturing",
+        )
+    return (
+        "Small / Community-Scale Childcare Facility",
+        "Small / Community-Scale Bank / Financial Institution",
+    )
+
+
 def apply_anchor_to_tract(
     tract_modifications: dict[str, list[str]],
     geoid: str,
@@ -3120,7 +3119,7 @@ def _render_shareable_link_strip(
         <span id="copy-link-label">Copy Shareable Link</span>
       </button>
     </div>
-    <p class="strip-caption">URL stays synced with your active region, tract, and anchors</p>
+    <p class="strip-caption">URL stays synced with your active region, tract, anchors, calibration overrides, and sensitivity toggle</p>
     <span id="copy-status" class="sr-only" aria-live="polite"></span>
   </div>
   <script>
@@ -3199,6 +3198,8 @@ def main() -> None:
             st.session_state["econ_base_metric"] = hydrated["base_metric"]
             st.session_state["selected_geoid"] = hydrated["selected_geoid"]
             st.session_state["tract_modifications"] = hydrated["tract_modifications"]
+            st.session_state["tract_input_overrides"] = hydrated["tract_input_overrides"]
+            st.session_state["show_sensitivity_band"] = bool(hydrated["show_sensitivity_band"])
             st.session_state["last_region"] = hydrated["selected_region"]
 
     selected_region = st.sidebar.selectbox(
@@ -3255,13 +3256,20 @@ def main() -> None:
             valid_geoids = set(gdf_mapped["GEOID"].astype(str)) if not gdf_mapped.empty else set()
 
             if st.session_state.get("_url_geoid_validation_pending") and valid_geoids:
-                validated_geoid, validated_mods, geoid_warnings = validate_hydrated_geoids(
+                (
+                    validated_geoid,
+                    validated_mods,
+                    validated_overrides,
+                    geoid_warnings,
+                ) = validate_hydrated_geoids(
                     selected_geoid=str(st.session_state.selected_geoid),
                     tract_modifications=st.session_state.tract_modifications,
                     valid_geoids=valid_geoids,
                     geoid_from_url=bool(st.session_state.get("_url_geoid_from_url")),
+                    tract_input_overrides=st.session_state.tract_input_overrides,
                 )
                 st.session_state.tract_modifications = validated_mods
+                st.session_state.tract_input_overrides = validated_overrides
                 if validated_geoid is not None:
                     st.session_state.selected_geoid = validated_geoid
                 if geoid_warnings:
@@ -3463,6 +3471,8 @@ def main() -> None:
         analysis_mode=analysis_mode,
         base_metric=base_metric,
         tract_modifications=st.session_state.tract_modifications,
+        tract_input_overrides=st.session_state.tract_input_overrides,
+        show_sensitivity_band=bool(st.session_state.show_sensitivity_band),
     )
     _sync_scenario_query_params(url_state["params"])
 
@@ -4407,11 +4417,28 @@ def main() -> None:
                     )
 
                 if load_snap_clicked:
-                    loaded_mods = load_scenario_snapshot(
-                        st.session_state.scenario_snapshots, selected_snapshot
+                    loaded_state = load_scenario_snapshot(
+                        st.session_state.scenario_snapshots,
+                        selected_snapshot,
+                        include_overrides=True,
                     )
-                    if loaded_mods is not None:
+                    if loaded_state is not None:
+                        loaded_mods, loaded_overrides = loaded_state
                         st.session_state.tract_modifications = loaded_mods
+                        st.session_state.tract_input_overrides = loaded_overrides
+                        for state_key in list(st.session_state.keys()):
+                            if isinstance(state_key, str) and state_key.startswith(
+                                (
+                                    "cal_capex_",
+                                    "cal_direct_",
+                                    "cal_mult_",
+                                    "cal_local_cap_",
+                                    "cal_sens_toggle_",
+                                    "_sim_anchors_synced_",
+                                    "sim_anchors_",
+                                )
+                            ):
+                                st.session_state.pop(state_key, None)
                         valid_geoids = set(gdf_mapped["GEOID"].astype(str))
                         if primary_geoid not in loaded_mods:
                             for g in sorted(loaded_mods.keys()):
@@ -4567,7 +4594,7 @@ def main() -> None:
                         st.dataframe(
                             build_sensitivity_summary_df(projection, focus="local"),
                             hide_index=True,
-                            use_container_width=True,
+                            width="stretch",
                         )
                 else:
                     render_heading(
@@ -4637,7 +4664,7 @@ def main() -> None:
                         st.dataframe(
                             build_sensitivity_summary_df(projection, focus="halo"),
                             hide_index=True,
-                            use_container_width=True,
+                            width="stretch",
                         )
                 else:
                     render_heading("Regional Halo Spillover Breakdown", level=3, visual_level=4)
@@ -4755,6 +4782,8 @@ def main() -> None:
             analysis_mode=analysis_mode,
             base_metric=base_metric,
             tract_modifications=st.session_state.tract_modifications,
+            tract_input_overrides=st.session_state.tract_input_overrides,
+            show_sensitivity_band=bool(st.session_state.show_sensitivity_band),
         )
         _sync_scenario_query_params(export_url_state["params"])
         _render_shareable_link_strip(
