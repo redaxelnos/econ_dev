@@ -37,6 +37,9 @@ _SHARED_HEADING_SR_CSS = """
         margin-top: 0.65rem;
         margin-bottom: 0.25rem;
     }
+"""
+
+_SR_ONLY_CSS = """
     .a11y-sr-only {
         position: absolute !important;
         width: 1px !important;
@@ -107,16 +110,6 @@ def render_heading(
         visual_level=visual_level,
         extra_class=extra_class,
         emoji=emoji,
-    target = (st.sidebar if sidebar else st) if container is None else container
-    target.markdown(
-        build_heading_html(
-            text,
-            level=level,
-            visual_level=visual_level,
-            extra_class=extra_class,
-            emoji=emoji,
-        ),
-        unsafe_allow_html=True,
     )
     target = (st.sidebar if sidebar else st) if container is None else container
     target.markdown(markup, unsafe_allow_html=True)
@@ -269,7 +262,6 @@ def flush_live_announcement(
 
 
 def get_a11y_css(theme: str = "dark") -> str:
-    """Return CSS for accessible headings, live regions, summaries, and semantic companion tables."""
     """Return CSS for semantic headings, sr-only live regions, visualization summaries, and companion tables."""
     if theme == "light":
         return (

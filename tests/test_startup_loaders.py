@@ -93,9 +93,10 @@ def _sample_acs_result():
     }
 
 
-def test_startup_loaders_run_concurrently_for_pittsburgh():
+def test_startup_loaders_run_concurrently_for_pittsburgh(tmp_path):
     delay = 0.2
     config = app.build_data_config()
+    missing_manifest = str(tmp_path / "missing_manifest.json")
     sample_gdf = gpd.GeoDataFrame(
         {"GEOID": ["42003010300"]},
         geometry=[Polygon([(-80.0, 40.44), (-79.99, 40.44), (-79.99, 40.45), (-80.0, 40.45)])],
@@ -127,6 +128,7 @@ def test_startup_loaders_run_concurrently_for_pittsburgh():
                 "Pittsburgh",
                 "Allegheny County, Pennsylvania, USA",
                 config,
+                manifest_path=missing_manifest,
             )
         )
         elapsed = time.perf_counter() - t0
@@ -143,8 +145,9 @@ def test_startup_loaders_run_concurrently_for_pittsburgh():
         assert len(gdf) == 1
 
 
-def test_startup_skips_permits_outside_pittsburgh():
+def test_startup_skips_permits_outside_pittsburgh(tmp_path):
     config = app.build_data_config()
+    missing_manifest = str(tmp_path / "missing_manifest.json")
     sample_gdf = gpd.GeoDataFrame({"GEOID": ["42003010300"]}, geometry=[None], crs="EPSG:4326")
     with (
         mock.patch.object(app, "load_census_data", return_value=(sample_gdf, "ts")),
@@ -154,7 +157,7 @@ def test_startup_skips_permits_outside_pittsburgh():
         mock.patch.object(app, "load_osm_regional", return_value=gpd.GeoDataFrame()) as m_osm,
     ):
         _, _, _, _, gdf_permits, gdf_infra, timestamps = app.load_startup_data(
-            "Statewide View", None, config
+            "Statewide View", None, config, manifest_path=missing_manifest
         )
 
     m_permits.assert_not_called()
@@ -164,8 +167,9 @@ def test_startup_skips_permits_outside_pittsburgh():
     assert "permits" not in timestamps
 
 
-def test_startup_isolates_non_core_provider_failures():
+def test_startup_isolates_non_core_provider_failures(tmp_path):
     config = app.build_data_config()
+    missing_manifest = str(tmp_path / "missing_manifest.json")
     sample_census = gpd.GeoDataFrame({"GEOID": ["42003010300"]}, geometry=[None], crs="EPSG:4326")
     with (
         mock.patch.object(app, "load_census_data", return_value=(sample_census, "ts")),
@@ -180,6 +184,7 @@ def test_startup_isolates_non_core_provider_failures():
             "Pittsburgh",
             "Allegheny County, Pennsylvania, USA",
             config,
+            manifest_path=missing_manifest,
         )
 
     assert len(gdf_base) == 1
@@ -191,8 +196,9 @@ def test_startup_isolates_non_core_provider_failures():
     assert gdf_infra.empty
 
 
-def test_startup_propagates_core_census_failure():
+def test_startup_propagates_core_census_failure(tmp_path):
     config = app.build_data_config()
+    missing_manifest = str(tmp_path / "missing_manifest.json")
     with (
         mock.patch.object(app, "load_census_data", side_effect=RuntimeError("census down")),
         mock.patch.object(app, "load_acs_home_values", return_value=_sample_acs_result()),
@@ -200,7 +206,7 @@ def test_startup_propagates_core_census_failure():
         mock.patch.object(app, "load_osm_regional", return_value=gpd.GeoDataFrame()),
     ):
         with pytest.raises(RuntimeError, match="census down"):
-            app.load_startup_data("Statewide View", None, config)
+            app.load_startup_data("Statewide View", None, config, manifest_path=missing_manifest)
 
 
 def test_census_data_downloads_concurrently_and_preserves_schema():
@@ -380,45 +386,233 @@ def test_http_session_is_singleton_and_closable():
 def test_per_loader_caching_across_region_changes():
     config = app.build_data_config()
     app.load_federal_boundaries.clear()
+    app.load_federal_boundaries_snapshot.clear()
     app.load_permit_data.clear()
 
-    with mock.patch.object(
-        app.gpd, "read_parquet", wraps=app.gpd.read_parquet
-    ) as mock_read_parquet:
     real_read_parquet = app.gpd.read_parquet
-    with mock.patch.object(app.gpd, "read_parquet", wraps=real_read_parquet) as mock_read:
+    with mock.patch.object(app.gpd, "read_parquet", wraps=real_read_parquet) as mock_read_parquet:
         first = app.load_federal_boundaries("QCT", config["qct_service_url"])
         second = app.load_federal_boundaries("QCT", config["qct_service_url"])
 
     assert first["status"] == "ok"
     assert second["status"] == "ok"
-    assert len(first["data"]) == len(second["data"])
-    assert len(first["data"]) > 0
-    assert mock_read_parquet.call_count == 1
     assert not first["data"].empty
     assert len(first["data"]) == len(second["data"])
-    assert mock_read.call_count == 1
+    assert mock_read_parquet.call_count == 1
+
+
+def test_startup_cold_start_uses_local_snapshots_with_zero_http_calls():
+    config = app.build_data_config()
+    app.load_census_snapshot.clear()
+    app.load_federal_boundaries.clear()
+    app.load_federal_boundaries_snapshot.clear()
+    app.load_permit_data.clear()
+    app.load_osm_regional.clear()
+
+    with (
+        mock.patch.object(
+            app, "load_census_data", side_effect=AssertionError("Live Census must not be called")
+        ),
+        mock.patch.object(
+            app, "load_acs_home_values", side_effect=AssertionError("Live ACS must not be called")
+        ),
+        mock.patch.object(
+            app, "get_http_session", side_effect=AssertionError("HTTP session must not be called")
+        ),
+        mock.patch.object(
+            app.requests, "get", side_effect=AssertionError("requests.get must not be called")
+        ),
+        mock.patch.object(
+            app,
+            "load_osm_regional",
+            return_value=app.make_layer_status(
+                "OpenStreetMap Amenities (Regional)",
+                gpd.GeoDataFrame(),
+                status="ok",
+                source="Mock OSM",
+            ),
+        ),
+    ):
+        startup = app.load_startup_data(
+            "Pittsburgh",
+            "Allegheny County, Pennsylvania, USA",
+            config,
+        )
+
+    gdf_base, acs_result, gdf_qct, gdf_oz, gdf_permits, _gdf_infra, timestamps = startup
+    assert len(gdf_base) == 3446
+    assert gdf_base.crs is not None and gdf_base.crs.to_epsg() == 4326
+    assert gdf_base["GEOID"].astype(str).str.startswith("42").all()
+    assert acs_result["status"] == "live"
+    assert len(acs_result["data"]) > 3000
+    assert "Parquet Snapshot" in acs_result["source_url"]
+    assert len(gdf_qct) == 606
+    assert len(gdf_oz) == 300
+    assert len(gdf_permits) == 2000
+    assert set(timestamps.keys()) == {"census", "qct", "oz", "permits"}
+    assert set(startup.layer_statuses.keys()) == {"qct", "oz", "permits", "osm"}
+    assert startup.layer_statuses["qct"]["status"] == "ok"
+    assert startup.layer_statuses["oz"]["status"] == "ok"
+    assert startup.layer_statuses["permits"]["status"] == "ok"
+
+
+def test_regression_census_does_not_bypass_snapshots_or_serialize_ahead_of_pool(tmp_path):
+    config = app.build_data_config()
+
+    # Part A: Valid manifest must read local Census snapshot and skip live Census/ACS HTTP
+    app.load_census_snapshot.clear()
+    with (
+        mock.patch.object(app, "load_census_data") as m_live_census,
+        mock.patch.object(app, "load_acs_home_values") as m_live_acs,
+        mock.patch.object(
+            app, "load_osm_regional", return_value=app.make_layer_status("OSM", status="skipped")
+        ),
+    ):
+        app.load_startup_data("Statewide View", None, config)
+    assert m_live_census.call_count == 0, "load_startup_data bypassed local Census snapshot"
+    assert m_live_acs.call_count == 0, "load_startup_data made redundant live ACS call"
+
+    # Part B: Live fallback must run load_census_data inside the thread pool concurrently
+    missing_manifest = str(tmp_path / "missing_manifest.json")
+    events: list[tuple[str, float]] = []
+    sample_gdf = gpd.GeoDataFrame(
+        {"GEOID": ["42003010300"]},
+        geometry=[Polygon([(-80.0, 40.44), (-79.99, 40.44), (-79.99, 40.45), (-80.0, 40.45)])],
+        crs="EPSG:4326",
+    )
+
+    def slow_census(*_args, **_kwargs):
+        events.append(("census_start", time.perf_counter()))
+        time.sleep(0.2)
+        events.append(("census_end", time.perf_counter()))
+        return sample_gdf.copy(), "2026-01-01 00:00:00 UTC"
+
+    def fast_fed(*_args, **_kwargs):
+        events.append(("fed_start", time.perf_counter()))
+        return sample_gdf.copy(), "2026-01-01 00:00:00 UTC"
+
+    with (
+        mock.patch.object(app, "load_census_data", side_effect=slow_census),
+        mock.patch.object(app, "load_acs_home_values", return_value=_sample_acs_result()),
+        mock.patch.object(app, "load_federal_boundaries", side_effect=fast_fed),
+        mock.patch.object(app, "load_osm_regional", return_value=gpd.GeoDataFrame()),
+    ):
+        app.load_startup_data("Statewide View", None, config, manifest_path=missing_manifest)
+
+    census_end = next(ts for name, ts in events if name == "census_end")
+    fed_starts = [ts for name, ts in events if name == "fed_start"]
+    assert fed_starts and min(fed_starts) < census_end, (
+        "load_census_data ran synchronously ahead of the startup thread pool"
+    )
+
+
+def test_snapshot_first_startup_benchmark_speedup_and_rating_parity(tmp_path):
+    """Compare simulated sequential live-fetch startup vs snapshot-first concurrent startup."""
+    config = app.build_data_config()
+    app.load_census_snapshot.clear()
+    app.load_federal_boundaries.clear()
+    app.load_federal_boundaries_snapshot.clear()
+    app.load_permit_data.clear()
+
+    # Post-fix: snapshot-first concurrent startup (zero HTTP)
+    with (
+        mock.patch.object(
+            app, "get_http_session", side_effect=AssertionError("No HTTP expected for snapshots")
+        ),
+        mock.patch.object(
+            app,
+            "load_osm_regional",
+            return_value=app.make_layer_status("OSM", status="skipped"),
+        ),
+    ):
+        t0 = time.perf_counter()
+        snap_base, snap_acs, snap_qct, snap_oz, snap_permits, _, _ = app.load_startup_data(
+            "Pittsburgh",
+            "Allegheny County, Pennsylvania, USA",
+            config,
+        )
+        snapshot_elapsed = time.perf_counter() - t0
+
+    snap_merged = app.merge_acs_home_values(snap_base, snap_acs, snap_acs["acs_year"])
+    snap_scored, _, _ = app.score_investment_risk(snap_merged, snap_qct, snap_oz)
+
+    # Baseline simulation: sequential live Census + live ACS + paginated QCT/OZ/Permits
+    simulated_http_delay = 0.15
+    live_http_calls = {"count": 0}
+
+    def fake_live_census(*_args, **_kwargs):
+        live_http_calls["count"] += 4
+        time.sleep(simulated_http_delay * 2)
+        return snap_base.copy(), "2026-01-01 00:00:00 UTC"
+
+    def fake_live_acs(*_args, **_kwargs):
+        live_http_calls["count"] += 1
+        time.sleep(simulated_http_delay)
+        return snap_acs
+
+    def fake_live_fed(layer_type, *_args, **_kwargs):
+        live_http_calls["count"] += 1
+        time.sleep(simulated_http_delay)
+        return (snap_qct.copy() if layer_type == "QCT" else snap_oz.copy()), "ts"
+
+    def fake_live_permits(*_args, **_kwargs):
+        live_http_calls["count"] += 1
+        time.sleep(simulated_http_delay)
+        return snap_permits.copy(), "ts"
+
+    t0 = time.perf_counter()
+    base_census, _ = fake_live_census()
+    base_acs = fake_live_acs()
+    base_qct, _ = fake_live_fed("QCT")
+    base_oz, _ = fake_live_fed("OZ")
+    _base_permits, _ = fake_live_permits()
+    baseline_elapsed = time.perf_counter() - t0
+
+    base_merged = app.merge_acs_home_values(base_census, base_acs, base_acs["acs_year"])
+    base_scored, _, _ = app.score_investment_risk(base_merged, base_qct, base_oz)
+
+    assert live_http_calls["count"] == 8
+    assert snapshot_elapsed < baseline_elapsed, (
+        f"Expected snapshot-first startup ({snapshot_elapsed:.3f}s) to beat "
+        f"sequential live baseline ({baseline_elapsed:.3f}s)"
+    )
+    assert len(snap_scored) == len(base_scored) == 3446
+    assert (
+        snap_scored.sort_values("GEOID")["Investment_Rating"].tolist()
+        == base_scored.sort_values("GEOID")["Investment_Rating"].tolist()
+    )
+
+
+def test_main_does_not_reinvoke_startup_loaders():
+    """Verify main() unpacks layer statuses from load_startup_data without repeating loader calls."""
+    import ast
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parent.parent / "app.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    main_fn = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    called_names = [
+        node.func.id
+        for node in ast.walk(main_fn)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    assert called_names.count("load_startup_data") == 1
+    assert "load_federal_boundaries" not in called_names
+    assert "load_permit_data" not in called_names
+    assert "load_osm_regional" not in called_names
 
 
 def test_end_to_end_app_renders_on_provider_timeouts_and_region_switch():
     from streamlit.testing.v1 import AppTest
 
-    payloads = _make_sample_census_payloads()
     census_hits = []
     osm_tract_calls = []
 
     def fake_session_get(self, url, **kwargs):
-        for suffix, data in payloads.items():
-            if url.endswith(suffix):
-                census_hits.append(suffix)
-                return _FakeResponse(content=data)
-        if "api.census.gov" in url:
-            raise requests.Timeout("simulated acs timeout")
-        if "arcgis.com" in url:
-            raise requests.Timeout("simulated arcgis timeout")
-        if "wprdc.org" in url:
-            raise requests.Timeout("simulated wprdc timeout")
-        raise AssertionError(f"Unexpected URL: {url}")
+        census_hits.append(url)
+        raise AssertionError(f"Unexpected live HTTP call during snapshot-first startup: {url}")
 
     def fake_osm_tract(polygon, tags=None):
         osm_tract_calls.append(polygon)
@@ -438,11 +632,11 @@ def test_end_to_end_app_renders_on_provider_timeouts_and_region_switch():
         assert len(at.error) == 0
         assert any("Interactive Tract Inspector" in m.value for m in at.markdown)
         assert len(osm_tract_calls) == 1
-        assert len(census_hits) == 4
+        assert len(census_hits) == 0
 
-        # Switch region to Pittsburgh: Census cache should be reused (no extra Census downloads)
+        # Switch region to Pittsburgh: cached snapshots should be reused with zero HTTP calls
         at.sidebar.selectbox[0].select("Pittsburgh").run()
         assert len(at.exception) == 0
         assert len(at.error) == 0
         assert any("Interactive Tract Inspector" in m.value for m in at.markdown)
-        assert len(census_hits) == 4
+        assert len(census_hits) == 0

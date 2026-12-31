@@ -67,6 +67,8 @@ def test_federal_boundaries_surfaces_degraded_status_on_snapshot_failure(tmp_pat
         res_ok = app.fetch_federal_boundaries_with_status("QCT", url)
     assert res_ok["status"] == "ok"
     assert len(res_ok["data"]) > 0
+
+
 def test_permit_loader_raises_typed_error_and_does_not_cache_failure(tmp_path):
     app.load_permit_data.clear()
     missing_manifest = tmp_path / "missing_manifest.json"

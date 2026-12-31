@@ -53,6 +53,13 @@ COMPARISON_METRIC_SPECS: list[tuple[str, str]] = [
     ("host_tax_lift", "Host Municipal Tax Lift ($)"),
     ("halo_tax_lift", "Halo Municipal Tax Lift ($)"),
     ("total_tax_lift", "Total Municipal Tax Lift ($)"),
+    ("total_labor_income", "Total Labor Income ($)"),
+    ("total_value_added", "Total Value Added / GDP ($)"),
+    ("total_economic_output", "Total Economic Output ($)"),
+    ("total_tax_federal", "Federal Tax Lift ($)"),
+    ("total_tax_state", "State Tax Lift ($)"),
+    ("total_tax_county", "County Tax Lift ($)"),
+    ("total_multi_tier_tax_lift", "Total Multi-Tier Tax Lift ($)"),
     ("housing_lift_pct", "Avg Host Housing Lift (%)"),
     ("max_build_years", "Max Build Duration (Yrs)"),
 ]
@@ -173,12 +180,23 @@ def save_scenario_snapshot(
 def load_scenario_snapshot(
     snapshots: dict[str, dict[str, Any]],
     name: str,
-) -> dict[str, list[str]] | None:
-    """Return a deep copy of a saved scenario's ``tract_modifications``, or None if missing."""
+    *,
+    include_overrides: bool = False,
+) -> dict[str, list[str]] | tuple[dict[str, list[str]], dict[str, dict[str, float]]] | None:
+    """Return a deep copy of a saved scenario's ``tract_modifications``, or None if missing.
+
+    When ``include_overrides=True``, returns ``(tract_modifications, tract_input_overrides)``
+    with both dicts normalized and deep-copied (or ``None`` if the snapshot is missing).
+    Legacy snapshots without ``tract_input_overrides`` return an empty overrides dict.
+    """
     snapshot = snapshots.get(name)
     if not snapshot:
         return None
-    return normalize_tract_modifications(snapshot.get("tract_modifications", {}))
+    mods = normalize_tract_modifications(snapshot.get("tract_modifications", {}))
+    if include_overrides:
+        overrides = normalize_tract_input_overrides(snapshot.get("tract_input_overrides"))
+        return mods, overrides
+    return mods
 
 
 def delete_scenario_snapshot(
@@ -233,6 +251,31 @@ def compute_scenario_portfolio(
         "host_tax_lift": 0,
         "halo_tax_lift": 0.0,
         "total_tax_lift": 0.0,
+        "direct_labor_income": 0.0,
+        "indirect_labor_income": 0.0,
+        "induced_labor_income": 0.0,
+        "total_labor_income": 0.0,
+        "direct_value_added": 0.0,
+        "indirect_value_added": 0.0,
+        "induced_value_added": 0.0,
+        "total_value_added": 0.0,
+        "direct_economic_output": 0.0,
+        "indirect_economic_output": 0.0,
+        "induced_economic_output": 0.0,
+        "total_economic_output": 0.0,
+        "host_tax_federal": 0,
+        "host_tax_state": 0,
+        "host_tax_county": 0,
+        "host_tax_municipal": 0,
+        "halo_tax_federal": 0.0,
+        "halo_tax_state": 0.0,
+        "halo_tax_county": 0.0,
+        "halo_tax_municipal": 0.0,
+        "total_tax_federal": 0.0,
+        "total_tax_state": 0.0,
+        "total_tax_county": 0.0,
+        "total_tax_municipal": 0.0,
+        "total_multi_tier_tax_lift": 0.0,
         "housing_lift_pct": 0.0,
         "max_build_years": 0,
         "overrides_applied": {},
@@ -240,6 +283,10 @@ def compute_scenario_portfolio(
             "local_jobs_created": {"low": 0.0, "base": 0.0, "high": 0.0},
             "halo_jobs": {"low": 0.0, "base": 0.0, "high": 0.0},
             "total_annual_tax_lift": {"low": 0.0, "base": 0.0, "high": 0.0},
+            "total_labor_income": {"low": 0.0, "base": 0.0, "high": 0.0},
+            "total_value_added": {"low": 0.0, "base": 0.0, "high": 0.0},
+            "total_economic_output": {"low": 0.0, "base": 0.0, "high": 0.0},
+            "total_multi_tier_tax_lift": {"low": 0.0, "base": 0.0, "high": 0.0},
         },
         "missing_geoids": [],
         "tract_breakdowns": [],
@@ -294,6 +341,35 @@ def compute_scenario_portfolio(
         totals["host_tax_lift"] += int(proj["tot_tax"])
         totals["halo_tax_lift"] += float(proj["halo_tax"])
         totals["total_tax_lift"] += float(proj["tot_tax"]) + float(proj["halo_tax"])
+        totals["direct_labor_income"] += float(proj.get("direct_labor_income", 0.0))
+        totals["indirect_labor_income"] += float(proj.get("indirect_labor_income", 0.0))
+        totals["induced_labor_income"] += float(proj.get("induced_labor_income", 0.0))
+        totals["total_labor_income"] += float(proj.get("total_labor_income", 0.0))
+        totals["direct_value_added"] += float(proj.get("direct_value_added", 0.0))
+        totals["indirect_value_added"] += float(proj.get("indirect_value_added", 0.0))
+        totals["induced_value_added"] += float(proj.get("induced_value_added", 0.0))
+        totals["total_value_added"] += float(proj.get("total_value_added", 0.0))
+        totals["direct_economic_output"] += float(proj.get("direct_economic_output", 0.0))
+        totals["indirect_economic_output"] += float(proj.get("indirect_economic_output", 0.0))
+        totals["induced_economic_output"] += float(proj.get("induced_economic_output", 0.0))
+        totals["total_economic_output"] += float(proj.get("total_economic_output", 0.0))
+        totals["host_tax_federal"] += int(proj.get("host_tax_federal", 0))
+        totals["host_tax_state"] += int(proj.get("host_tax_state", 0))
+        totals["host_tax_county"] += int(proj.get("host_tax_county", 0))
+        totals["host_tax_municipal"] += int(proj.get("host_tax_municipal", proj["tot_tax"]))
+        totals["halo_tax_federal"] += float(proj.get("halo_tax_federal", 0.0))
+        totals["halo_tax_state"] += float(proj.get("halo_tax_state", 0.0))
+        totals["halo_tax_county"] += float(proj.get("halo_tax_county", 0.0))
+        totals["halo_tax_municipal"] += float(proj.get("halo_tax_municipal", proj["halo_tax"]))
+        totals["total_tax_federal"] += float(proj.get("total_tax_federal", 0.0))
+        totals["total_tax_state"] += float(proj.get("total_tax_state", 0.0))
+        totals["total_tax_county"] += float(proj.get("total_tax_county", 0.0))
+        totals["total_tax_municipal"] += float(
+            proj.get("total_tax_municipal", float(proj["tot_tax"]) + float(proj["halo_tax"]))
+        )
+        totals["total_multi_tier_tax_lift"] += float(
+            proj.get("total_multi_tier_tax", float(proj["tot_tax"]) + float(proj["halo_tax"]))
+        )
         totals["max_build_years"] = max(totals["max_build_years"], int(proj["max_build_years"]))
         housing_pcts.append(tract_housing_pct)
 
@@ -321,6 +397,18 @@ def compute_scenario_portfolio(
                 "host_tax_lift": int(proj["tot_tax"]),
                 "halo_tax_lift": round(float(proj["halo_tax"]), 2),
                 "total_tax_lift": tract_total_tax,
+                "total_labor_income": round(float(proj.get("total_labor_income", 0.0)), 2),
+                "total_value_added": round(float(proj.get("total_value_added", 0.0)), 2),
+                "total_economic_output": round(float(proj.get("total_economic_output", 0.0)), 2),
+                "total_tax_federal": round(float(proj.get("total_tax_federal", 0.0)), 2),
+                "total_tax_state": round(float(proj.get("total_tax_state", 0.0)), 2),
+                "total_tax_county": round(float(proj.get("total_tax_county", 0.0)), 2),
+                "total_tax_municipal": round(
+                    float(proj.get("total_tax_municipal", tract_total_tax)), 2
+                ),
+                "total_multi_tier_tax_lift": round(
+                    float(proj.get("total_multi_tier_tax", tract_total_tax)), 2
+                ),
                 "housing_lift_pct": tract_housing_pct,
                 "sensitivity_band": proj.get("sensitivity_band", {}),
                 "max_build_years": int(proj["max_build_years"]),
@@ -333,6 +421,27 @@ def compute_scenario_portfolio(
     totals["total_stabilized_jobs"] = round(totals["total_stabilized_jobs"], 2)
     totals["halo_tax_lift"] = round(totals["halo_tax_lift"], 2)
     totals["total_tax_lift"] = round(totals["total_tax_lift"], 2)
+    totals["direct_labor_income"] = round(totals["direct_labor_income"], 2)
+    totals["indirect_labor_income"] = round(totals["indirect_labor_income"], 2)
+    totals["induced_labor_income"] = round(totals["induced_labor_income"], 2)
+    totals["total_labor_income"] = round(totals["total_labor_income"], 2)
+    totals["direct_value_added"] = round(totals["direct_value_added"], 2)
+    totals["indirect_value_added"] = round(totals["indirect_value_added"], 2)
+    totals["induced_value_added"] = round(totals["induced_value_added"], 2)
+    totals["total_value_added"] = round(totals["total_value_added"], 2)
+    totals["direct_economic_output"] = round(totals["direct_economic_output"], 2)
+    totals["indirect_economic_output"] = round(totals["indirect_economic_output"], 2)
+    totals["induced_economic_output"] = round(totals["induced_economic_output"], 2)
+    totals["total_economic_output"] = round(totals["total_economic_output"], 2)
+    totals["halo_tax_federal"] = round(totals["halo_tax_federal"], 2)
+    totals["halo_tax_state"] = round(totals["halo_tax_state"], 2)
+    totals["halo_tax_county"] = round(totals["halo_tax_county"], 2)
+    totals["halo_tax_municipal"] = round(totals["halo_tax_municipal"], 2)
+    totals["total_tax_federal"] = round(totals["total_tax_federal"], 2)
+    totals["total_tax_state"] = round(totals["total_tax_state"], 2)
+    totals["total_tax_county"] = round(totals["total_tax_county"], 2)
+    totals["total_tax_municipal"] = round(totals["total_tax_municipal"], 2)
+    totals["total_multi_tier_tax_lift"] = round(totals["total_multi_tier_tax_lift"], 2)
     totals["housing_lift_pct"] = (
         round(sum(housing_pcts) / len(housing_pcts), 2) if housing_pcts else 0.0
     )
@@ -351,6 +460,26 @@ def compute_scenario_portfolio(
             "low": round(totals["total_tax_lift"] * SENSITIVITY_LOW_FACTOR, 2),
             "base": round(totals["total_tax_lift"] * SENSITIVITY_BASE_FACTOR, 2),
             "high": round(totals["total_tax_lift"] * SENSITIVITY_HIGH_FACTOR, 2),
+        },
+        "total_labor_income": {
+            "low": round(totals["total_labor_income"] * SENSITIVITY_LOW_FACTOR, 2),
+            "base": round(totals["total_labor_income"] * SENSITIVITY_BASE_FACTOR, 2),
+            "high": round(totals["total_labor_income"] * SENSITIVITY_HIGH_FACTOR, 2),
+        },
+        "total_value_added": {
+            "low": round(totals["total_value_added"] * SENSITIVITY_LOW_FACTOR, 2),
+            "base": round(totals["total_value_added"] * SENSITIVITY_BASE_FACTOR, 2),
+            "high": round(totals["total_value_added"] * SENSITIVITY_HIGH_FACTOR, 2),
+        },
+        "total_economic_output": {
+            "low": round(totals["total_economic_output"] * SENSITIVITY_LOW_FACTOR, 2),
+            "base": round(totals["total_economic_output"] * SENSITIVITY_BASE_FACTOR, 2),
+            "high": round(totals["total_economic_output"] * SENSITIVITY_HIGH_FACTOR, 2),
+        },
+        "total_multi_tier_tax_lift": {
+            "low": round(totals["total_multi_tier_tax_lift"] * SENSITIVITY_LOW_FACTOR, 2),
+            "base": round(totals["total_multi_tier_tax_lift"] * SENSITIVITY_BASE_FACTOR, 2),
+            "high": round(totals["total_multi_tier_tax_lift"] * SENSITIVITY_HIGH_FACTOR, 2),
         },
     }
 

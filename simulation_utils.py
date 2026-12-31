@@ -75,6 +75,13 @@ IO_MATRIX = {
         "tax": 450000,
         "retail": 12,
         "housing": 0.025,
+        "labor_income": 4100000,
+        "value_added": 5600000,
+        "economic_output": 9250000,
+        "tax_federal": 2340000,
+        "tax_state": 1080000,
+        "tax_county": 225000,
+        "tax_municipal": 450000,
     },
     "Medium / Regional-Scale Hospital / Medical Center": {
         "capex": 150,
@@ -85,6 +92,13 @@ IO_MATRIX = {
         "tax": 3500000,
         "retail": 75,
         "housing": 0.080,
+        "labor_income": 24600000,
+        "value_added": 33600000,
+        "economic_output": 55500000,
+        "tax_federal": 18200000,
+        "tax_state": 8400000,
+        "tax_county": 1750000,
+        "tax_municipal": 3500000,
     },
     "Large / Enterprise Mega-Scale Hospital / Medical Center": {
         "capex": 500,
@@ -95,6 +109,13 @@ IO_MATRIX = {
         "tax": 12000000,
         "retail": 190,
         "housing": 0.160,
+        "labor_income": 57400000,
+        "value_added": 78400000,
+        "economic_output": 129500000,
+        "tax_federal": 62400000,
+        "tax_state": 28800000,
+        "tax_county": 6000000,
+        "tax_municipal": 12000000,
     },
     "Small / Community-Scale Grocery Store / Supermarket": {
         "capex": 2,
@@ -105,6 +126,13 @@ IO_MATRIX = {
         "tax": 60000,
         "retail": 5,
         "housing": 0.015,
+        "labor_income": 950000,
+        "value_added": 1450000,
+        "economic_output": 2400000,
+        "tax_federal": 264000,
+        "tax_state": 156000,
+        "tax_county": 33000,
+        "tax_municipal": 60000,
     },
     "Medium / Regional-Scale Grocery Store / Supermarket": {
         "capex": 18,
@@ -115,6 +143,13 @@ IO_MATRIX = {
         "tax": 280000,
         "retail": 22,
         "housing": 0.045,
+        "labor_income": 3420000,
+        "value_added": 5220000,
+        "economic_output": 8640000,
+        "tax_federal": 1232000,
+        "tax_state": 728000,
+        "tax_county": 154000,
+        "tax_municipal": 280000,
     },
     "Large / Enterprise Mega-Scale Grocery Store / Supermarket": {
         "capex": 45,
@@ -125,6 +160,13 @@ IO_MATRIX = {
         "tax": 750000,
         "retail": 55,
         "housing": 0.075,
+        "labor_income": 7980000,
+        "value_added": 12180000,
+        "economic_output": 20160000,
+        "tax_federal": 3300000,
+        "tax_state": 1950000,
+        "tax_county": 412500,
+        "tax_municipal": 750000,
     },
     "Small / Community-Scale College / University": {
         "capex": 40,
@@ -135,6 +177,13 @@ IO_MATRIX = {
         "tax": 150000,
         "retail": 40,
         "housing": 0.050,
+        "labor_income": 9120000,
+        "value_added": 12480000,
+        "economic_output": 18960000,
+        "tax_federal": 1050000,
+        "tax_state": 480000,
+        "tax_county": 67500,
+        "tax_municipal": 150000,
     },
     "Medium / Regional-Scale College / University": {
         "capex": 180,
@@ -145,6 +194,13 @@ IO_MATRIX = {
         "tax": 600000,
         "retail": 120,
         "housing": 0.100,
+        "labor_income": 26600000,
+        "value_added": 36400000,
+        "economic_output": 55300000,
+        "tax_federal": 4200000,
+        "tax_state": 1920000,
+        "tax_county": 270000,
+        "tax_municipal": 600000,
     },
     "Large / Enterprise Mega-Scale College / University": {
         "capex": 600,
@@ -155,6 +211,13 @@ IO_MATRIX = {
         "tax": 2200000,
         "retail": 320,
         "housing": 0.180,
+        "labor_income": 60800000,
+        "value_added": 83200000,
+        "economic_output": 126400000,
+        "tax_federal": 15400000,
+        "tax_state": 7040000,
+        "tax_county": 990000,
+        "tax_municipal": 2200000,
     },
     "Small / Community-Scale Fulfillment / Logistics Hub": {
         "capex": 25,
@@ -165,6 +228,13 @@ IO_MATRIX = {
         "tax": 400000,
         "retail": 14,
         "housing": 0.020,
+        "labor_income": 4200000,
+        "value_added": 6600000,
+        "economic_output": 12150000,
+        "tax_federal": 1920000,
+        "tax_state": 920000,
+        "tax_county": 220000,
+        "tax_municipal": 400000,
     },
     "Medium / Regional-Scale Fulfillment / Logistics Hub": {
         "capex": 120,
@@ -175,6 +245,13 @@ IO_MATRIX = {
         "tax": 1800000,
         "retail": 50,
         "housing": 0.060,
+        "labor_income": 14000000,
+        "value_added": 22000000,
+        "economic_output": 40500000,
+        "tax_federal": 8640000,
+        "tax_state": 4140000,
+        "tax_county": 990000,
+        "tax_municipal": 1800000,
     },
     "Large / Enterprise Mega-Scale Fulfillment / Logistics Hub": {
         "capex": 350,
@@ -185,6 +262,13 @@ IO_MATRIX = {
         "tax": 4500000,
         "retail": 110,
         "housing": 0.110,
+        "labor_income": 28000000,
+        "value_added": 44000000,
+        "economic_output": 81000000,
+        "tax_federal": 21600000,
+        "tax_state": 10350000,
+        "tax_county": 2475000,
+        "tax_municipal": 4500000,
     },
     "Small / Community-Scale Bank / Financial Institution": {
         "capex": 2,
@@ -195,6 +279,13 @@ IO_MATRIX = {
         "tax": 25000,
         "retail": 1,
         "housing": 0.005,
+        "labor_income": 588000,
+        "value_added": 990000,
+        "economic_output": 1650000,
+        "tax_federal": 155000,
+        "tax_state": 67500,
+        "tax_county": 12500,
+        "tax_municipal": 25000,
     },
     "Medium / Regional-Scale Bank / Financial Institution": {
         "capex": 10,
@@ -205,6 +296,13 @@ IO_MATRIX = {
         "tax": 150000,
         "retail": 4,
         "housing": 0.020,
+        "labor_income": 2156000,
+        "value_added": 3630000,
+        "economic_output": 6050000,
+        "tax_federal": 930000,
+        "tax_state": 405000,
+        "tax_county": 75000,
+        "tax_municipal": 150000,
     },
     "Large / Enterprise Mega-Scale Bank / Financial Institution": {
         "capex": 75,
@@ -215,6 +313,13 @@ IO_MATRIX = {
         "tax": 1200000,
         "retail": 25,
         "housing": 0.055,
+        "labor_income": 17640000,
+        "value_added": 29700000,
+        "economic_output": 49500000,
+        "tax_federal": 7440000,
+        "tax_state": 3240000,
+        "tax_county": 600000,
+        "tax_municipal": 1200000,
     },
     "Small / Community-Scale Childcare Facility": {
         "capex": 0.3,
@@ -225,6 +330,13 @@ IO_MATRIX = {
         "tax": 8000,
         "retail": 2,
         "housing": 0.010,
+        "labor_income": 288000,
+        "value_added": 400000,
+        "economic_output": 624000,
+        "tax_federal": 33600,
+        "tax_state": 17600,
+        "tax_county": 4000,
+        "tax_municipal": 8000,
     },
     "Medium / Regional-Scale Childcare Facility": {
         "capex": 2,
@@ -235,6 +347,13 @@ IO_MATRIX = {
         "tax": 45000,
         "retail": 6,
         "housing": 0.025,
+        "labor_income": 1008000,
+        "value_added": 1400000,
+        "economic_output": 2184000,
+        "tax_federal": 189000,
+        "tax_state": 99000,
+        "tax_county": 22500,
+        "tax_municipal": 45000,
     },
     "Large / Enterprise Mega-Scale Childcare Facility": {
         "capex": 8,
@@ -245,6 +364,13 @@ IO_MATRIX = {
         "tax": 180000,
         "retail": 18,
         "housing": 0.050,
+        "labor_income": 3060000,
+        "value_added": 4250000,
+        "economic_output": 6630000,
+        "tax_federal": 756000,
+        "tax_state": 396000,
+        "tax_county": 90000,
+        "tax_municipal": 180000,
     },
     "Small / Community-Scale Advanced Manufacturing": {
         "capex": 20,
@@ -255,6 +381,13 @@ IO_MATRIX = {
         "tax": 200000,
         "retail": 8,
         "housing": 0.030,
+        "labor_income": 3520000,
+        "value_added": 6200000,
+        "economic_output": 13600000,
+        "tax_federal": 1160000,
+        "tax_state": 520000,
+        "tax_county": 110000,
+        "tax_municipal": 200000,
     },
     "Medium / Regional-Scale Advanced Manufacturing": {
         "capex": 85,
@@ -265,6 +398,13 @@ IO_MATRIX = {
         "tax": 900000,
         "retail": 35,
         "housing": 0.075,
+        "labor_income": 15840000,
+        "value_added": 27900000,
+        "economic_output": 61200000,
+        "tax_federal": 5220000,
+        "tax_state": 2340000,
+        "tax_county": 495000,
+        "tax_municipal": 900000,
     },
     "Large / Enterprise Mega-Scale Advanced Manufacturing": {
         "capex": 400,
@@ -275,6 +415,13 @@ IO_MATRIX = {
         "tax": 3800000,
         "retail": 140,
         "housing": 0.140,
+        "labor_income": 52800000,
+        "value_added": 93000000,
+        "economic_output": 204000000,
+        "tax_federal": 22040000,
+        "tax_state": 9880000,
+        "tax_county": 2090000,
+        "tax_municipal": 3800000,
     },
     "Small / Community-Scale Tech / R&D Campus": {
         "capex": 12,
@@ -285,6 +432,13 @@ IO_MATRIX = {
         "tax": 350000,
         "retail": 18,
         "housing": 0.040,
+        "labor_income": 8100000,
+        "value_added": 12600000,
+        "economic_output": 19200000,
+        "tax_federal": 2275000,
+        "tax_state": 980000,
+        "tax_county": 175000,
+        "tax_municipal": 350000,
     },
     "Medium / Regional-Scale Tech / R&D Campus": {
         "capex": 80,
@@ -295,6 +449,13 @@ IO_MATRIX = {
         "tax": 1600000,
         "retail": 90,
         "housing": 0.110,
+        "labor_income": 40500000,
+        "value_added": 63000000,
+        "economic_output": 96000000,
+        "tax_federal": 10400000,
+        "tax_state": 4480000,
+        "tax_county": 800000,
+        "tax_municipal": 1600000,
     },
     "Large / Enterprise Mega-Scale Tech / R&D Campus": {
         "capex": 300,
@@ -305,6 +466,13 @@ IO_MATRIX = {
         "tax": 5500000,
         "retail": 280,
         "housing": 0.210,
+        "labor_income": 128250000,
+        "value_added": 199500000,
+        "economic_output": 304000000,
+        "tax_federal": 35750000,
+        "tax_state": 15400000,
+        "tax_county": 2750000,
+        "tax_municipal": 5500000,
     },
     "Small / Community EV Charging & Micro-Grid Hub": {
         "capex": 5,
@@ -315,6 +483,13 @@ IO_MATRIX = {
         "tax": 40000,
         "retail": 10,
         "housing": 0.015,
+        "labor_income": 420000,
+        "value_added": 725000,
+        "economic_output": 1300000,
+        "tax_federal": 208000,
+        "tax_state": 96000,
+        "tax_county": 22000,
+        "tax_municipal": 40000,
     },
     "Medium / Regional Complete Streets & Pedestrianization": {
         "capex": 45,
@@ -325,6 +500,13 @@ IO_MATRIX = {
         "tax": 800000,
         "retail": 350,
         "housing": 0.060,
+        "labor_income": 1360000,
+        "value_added": 2200000,
+        "economic_output": 3900000,
+        "tax_federal": 3680000,
+        "tax_state": 1920000,
+        "tax_county": 440000,
+        "tax_municipal": 800000,
     },
     "Medium / Regional Bus Rapid Transit (BRT) Corridor": {
         "capex": 120,
@@ -335,6 +517,13 @@ IO_MATRIX = {
         "tax": 1500000,
         "retail": 200,
         "housing": 0.080,
+        "labor_income": 10800000,
+        "value_added": 17250000,
+        "economic_output": 30750000,
+        "tax_federal": 7500000,
+        "tax_state": 3600000,
+        "tax_county": 750000,
+        "tax_municipal": 1500000,
     },
     "Large / Enterprise Smart Freight Corridor": {
         "capex": 600,
@@ -345,6 +534,13 @@ IO_MATRIX = {
         "tax": 5000000,
         "retail": 100,
         "housing": 0.050,
+        "labor_income": 11700000,
+        "value_added": 20250000,
+        "economic_output": 39750000,
+        "tax_federal": 26000000,
+        "tax_state": 12500000,
+        "tax_county": 2750000,
+        "tax_municipal": 5000000,
     },
     "Large / Enterprise High-Speed Rail & Transit Hub": {
         "capex": 800,
@@ -355,6 +551,13 @@ IO_MATRIX = {
         "tax": 8000000,
         "retail": 500,
         "housing": 0.250,
+        "labor_income": 32800000,
+        "value_added": 52800000,
+        "economic_output": 94000000,
+        "tax_federal": 41600000,
+        "tax_state": 20000000,
+        "tax_county": 4000000,
+        "tax_municipal": 8000000,
     },
 }
 
@@ -1043,6 +1246,15 @@ SENSITIVITY_LOW_FACTOR = 0.8
 SENSITIVITY_BASE_FACTOR = 1.0
 SENSITIVITY_HIGH_FACTOR = 1.2
 
+# Stylized BEA / RIMS-II Pennsylvania regional per-job coefficients for secondary channels.
+# Guarantees 0 < Labor Income <= Value Added (GDP) <= Economic Output across all channels.
+INDIRECT_LABOR_INCOME_PER_JOB = 68_000.0
+INDIRECT_VALUE_ADDED_PER_JOB = 112_000.0
+INDIRECT_ECONOMIC_OUTPUT_PER_JOB = 205_000.0
+INDUCED_LABOR_INCOME_PER_JOB = 48_000.0
+INDUCED_VALUE_ADDED_PER_JOB = 82_000.0
+INDUCED_ECONOMIC_OUTPUT_PER_JOB = 142_000.0
+
 
 def _parse_finite_float(value: Any) -> float | None:
     """Return a finite float or None if value is missing or non-numeric."""
@@ -1102,6 +1314,13 @@ def compute_preset_baseline_totals(anchors: Iterable[str]) -> dict[str, float]:
         "tax": 0.0,
         "retail": 0.0,
         "housing": 0.0,
+        "labor_income": 0.0,
+        "value_added": 0.0,
+        "economic_output": 0.0,
+        "tax_federal": 0.0,
+        "tax_state": 0.0,
+        "tax_county": 0.0,
+        "tax_municipal": 0.0,
     }
     for anchor_name in anchors or ():
         if anchor_name in IO_MATRIX:
@@ -1114,6 +1333,13 @@ def compute_preset_baseline_totals(anchors: Iterable[str]) -> dict[str, float]:
             totals["tax"] += float(entry["tax"])
             totals["retail"] += float(entry["retail"])
             totals["housing"] += float(entry["housing"])
+            totals["labor_income"] += float(entry["labor_income"])
+            totals["value_added"] += float(entry["value_added"])
+            totals["economic_output"] += float(entry["economic_output"])
+            totals["tax_federal"] += float(entry["tax_federal"])
+            totals["tax_state"] += float(entry["tax_state"])
+            totals["tax_county"] += float(entry["tax_county"])
+            totals["tax_municipal"] += float(entry["tax_municipal"])
     totals["capex"] = round(totals["capex"], 2)
     return totals
 
@@ -1125,6 +1351,10 @@ def compute_sensitivity_band(projection: dict[str, Any]) -> dict[str, dict[str, 
     host_tax = float(projection.get("tot_tax", 0.0))
     halo_tax = float(projection.get("halo_tax", 0.0))
     total_tax = host_tax + halo_tax
+    total_labor_income = float(projection.get("total_labor_income", 0.0))
+    total_value_added = float(projection.get("total_value_added", 0.0))
+    total_economic_output = float(projection.get("total_economic_output", 0.0))
+    total_multi_tier_tax = float(projection.get("total_multi_tier_tax", total_tax))
 
     def _band(base_val: float) -> dict[str, float]:
         return {
@@ -1139,6 +1369,10 @@ def compute_sensitivity_band(projection: dict[str, Any]) -> dict[str, dict[str, 
         "host_tax_lift": _band(host_tax),
         "halo_tax_lift": _band(halo_tax),
         "total_annual_tax_lift": _band(total_tax),
+        "total_labor_income": _band(total_labor_income),
+        "total_value_added": _band(total_value_added),
+        "total_economic_output": _band(total_economic_output),
+        "total_multi_tier_tax_lift": _band(total_multi_tier_tax),
     }
 
 
@@ -1147,7 +1381,11 @@ def build_sensitivity_summary_df(
     focus: str = "local",
 ) -> pd.DataFrame:
     """Build a compact Low / Base / High sensitivity table for UI display."""
-    band = projection.get("sensitivity_band") or compute_sensitivity_band(projection)
+    raw_band = projection.get("sensitivity_band")
+    if isinstance(raw_band, dict) and "total_multi_tier_tax_lift" in raw_band:
+        band = raw_band
+    else:
+        band = compute_sensitivity_band(projection)
 
     def _fmt_jobs(vals: dict[str, float]) -> tuple[str, str, str]:
         return (
@@ -1169,6 +1407,10 @@ def build_sensitivity_summary_df(
             ("Local Jobs Created", _fmt_jobs(band["local_jobs_created"])),
             ("Halo Municipal Tax Lift", _fmt_dollars(band["halo_tax_lift"])),
             ("Total Annual Tax Lift", _fmt_dollars(band["total_annual_tax_lift"])),
+            ("Total Labor Income", _fmt_dollars(band["total_labor_income"])),
+            ("Total Value Added (GDP)", _fmt_dollars(band["total_value_added"])),
+            ("Total Economic Output", _fmt_dollars(band["total_economic_output"])),
+            ("Total Multi-Tier Tax Lift", _fmt_dollars(band["total_multi_tier_tax_lift"])),
         ]
     else:
         specs = [
@@ -1176,6 +1418,10 @@ def build_sensitivity_summary_df(
             ("Halo Jobs", _fmt_jobs(band["halo_jobs"])),
             ("Host Municipal Tax Lift", _fmt_dollars(band["host_tax_lift"])),
             ("Total Annual Tax Lift", _fmt_dollars(band["total_annual_tax_lift"])),
+            ("Total Labor Income", _fmt_dollars(band["total_labor_income"])),
+            ("Total Value Added (GDP)", _fmt_dollars(band["total_value_added"])),
+            ("Total Economic Output", _fmt_dollars(band["total_economic_output"])),
+            ("Total Multi-Tier Tax Lift", _fmt_dollars(band["total_multi_tier_tax_lift"])),
         ]
 
     rows = [
@@ -1221,6 +1467,13 @@ def compute_tract_io_projection(
     base_tax = 0
     base_retail = 0
     base_housing_pct = 0.0
+    base_labor_income = 0.0
+    base_value_added = 0.0
+    base_economic_output = 0.0
+    base_tax_federal = 0.0
+    base_tax_state = 0.0
+    base_tax_county = 0.0
+    base_tax_municipal = 0.0
     has_commercial = False
     has_transit = False
     max_build_years = 1
@@ -1309,6 +1562,13 @@ def compute_tract_io_projection(
                 base_tax += d["tax"]
                 base_retail += d["retail"]
                 base_housing_pct += d["housing"]
+                base_labor_income += float(d["labor_income"])
+                base_value_added += float(d["value_added"])
+                base_economic_output += float(d["economic_output"])
+                base_tax_federal += float(d["tax_federal"])
+                base_tax_state += float(d["tax_state"])
+                base_tax_county += float(d["tax_county"])
+                base_tax_municipal += float(d["tax_municipal"])
 
     sanitized_overrides = sanitize_tract_overrides(overrides)
     multiplier_scale = sanitized_overrides.get("multiplier_scale", DEFAULT_MULTIPLIER_SCALE)
@@ -1338,12 +1598,20 @@ def compute_tract_io_projection(
         tot_retail_pre = base_retail
         tot_tax_pre = base_tax
         tot_housing_pre = base_housing_pct
+        tot_tax_federal_pre = base_tax_federal
+        tot_tax_state_pre = base_tax_state
+        tot_tax_county_pre = base_tax_county
+        tot_tax_municipal_pre = base_tax_municipal
     else:
         tot_indirect_pre = base_indirect * secondary_scale
         tot_induced_pre = base_induced * secondary_scale
         tot_retail_pre = base_retail * secondary_scale
         tot_tax_pre = base_tax * secondary_scale
         tot_housing_pre = base_housing_pct * secondary_scale
+        tot_tax_federal_pre = base_tax_federal * secondary_scale
+        tot_tax_state_pre = base_tax_state * secondary_scale
+        tot_tax_county_pre = base_tax_county * secondary_scale
+        tot_tax_municipal_pre = base_tax_municipal * secondary_scale
 
     synergy_active = has_commercial and has_transit
     synergy_multiplier = 1.25 if synergy_active else 1.0
@@ -1354,6 +1622,52 @@ def compute_tract_io_projection(
     tot_retail = int(tot_retail_pre * synergy_multiplier)
     tot_tax = int(tot_tax_pre * synergy_multiplier)
     tot_housing_pct = tot_housing_pre * synergy_multiplier
+
+    # Economic Indicators (Direct, Indirect, Induced, Total + Host/Halo split)
+    direct_labor_income = round(base_labor_income * direct_ratio * synergy_multiplier, 2)
+    direct_value_added = round(base_value_added * direct_ratio * synergy_multiplier, 2)
+    direct_economic_output = round(base_economic_output * direct_ratio * synergy_multiplier, 2)
+
+    indirect_labor_income = round(tot_indirect * INDIRECT_LABOR_INCOME_PER_JOB, 2)
+    indirect_value_added = round(tot_indirect * INDIRECT_VALUE_ADDED_PER_JOB, 2)
+    indirect_economic_output = round(tot_indirect * INDIRECT_ECONOMIC_OUTPUT_PER_JOB, 2)
+
+    induced_employment_total = tot_induced + tot_retail
+    induced_labor_income = round(induced_employment_total * INDUCED_LABOR_INCOME_PER_JOB, 2)
+    induced_value_added = round(induced_employment_total * INDUCED_VALUE_ADDED_PER_JOB, 2)
+    induced_economic_output = round(induced_employment_total * INDUCED_ECONOMIC_OUTPUT_PER_JOB, 2)
+
+    total_labor_income = round(
+        direct_labor_income + indirect_labor_income + induced_labor_income, 2
+    )
+    total_value_added = round(direct_value_added + indirect_value_added + induced_value_added, 2)
+    total_economic_output = round(
+        direct_economic_output + indirect_economic_output + induced_economic_output, 2
+    )
+
+    local_labor_income = round(
+        direct_labor_income + (indirect_labor_income + induced_labor_income) * local_capture, 2
+    )
+    halo_labor_income = round((indirect_labor_income + induced_labor_income) * halo_capture, 2)
+    local_value_added = round(
+        direct_value_added + (indirect_value_added + induced_value_added) * local_capture, 2
+    )
+    halo_value_added = round((indirect_value_added + induced_value_added) * halo_capture, 2)
+    local_economic_output = round(
+        direct_economic_output
+        + (indirect_economic_output + induced_economic_output) * local_capture,
+        2,
+    )
+    halo_economic_output = round(
+        (indirect_economic_output + induced_economic_output) * halo_capture, 2
+    )
+
+    # 4-Tier Fiscal Impacts (Host Municipal strictly aligned with tot_tax)
+    host_tax_federal = int(tot_tax_federal_pre * synergy_multiplier)
+    host_tax_state = int(tot_tax_state_pre * synergy_multiplier)
+    host_tax_county = int(tot_tax_county_pre * synergy_multiplier)
+    host_tax_municipal = int(tot_tax_municipal_pre * synergy_multiplier)
+    host_tax_total = host_tax_federal + host_tax_state + host_tax_county + host_tax_municipal
 
     primary_indirect = tot_indirect * local_capture
     primary_induced = tot_induced * local_capture
@@ -1367,6 +1681,20 @@ def compute_tract_io_projection(
     halo_retail = tot_retail * halo_capture
     halo_total_jobs = halo_indirect + halo_induced + halo_retail
     halo_tax = tot_tax * halo_tax_ratio
+
+    halo_tax_federal = round(host_tax_federal * halo_tax_ratio, 2)
+    halo_tax_state = round(host_tax_state * halo_tax_ratio, 2)
+    halo_tax_county = round(host_tax_county * halo_tax_ratio, 2)
+    halo_tax_municipal = round(host_tax_municipal * halo_tax_ratio, 2)
+    halo_tax_total = round(
+        halo_tax_federal + halo_tax_state + halo_tax_county + halo_tax_municipal, 2
+    )
+
+    total_tax_federal = round(host_tax_federal + halo_tax_federal, 2)
+    total_tax_state = round(host_tax_state + halo_tax_state, 2)
+    total_tax_county = round(host_tax_county + halo_tax_county, 2)
+    total_tax_municipal = round(host_tax_municipal + halo_tax_municipal, 2)
+    total_multi_tier_tax = round(host_tax_total + halo_tax_total, 2)
 
     halo_data = halo_info or {
         "zone_type": "Unknown",
@@ -1421,6 +1749,39 @@ def compute_tract_io_projection(
         "halo_total_jobs": halo_total_jobs,
         "halo_tax": halo_tax,
         "halo_housing_pct": tot_housing_pct * halo_tax_ratio,
+        "direct_labor_income": direct_labor_income,
+        "indirect_labor_income": indirect_labor_income,
+        "induced_labor_income": induced_labor_income,
+        "total_labor_income": total_labor_income,
+        "local_labor_income": local_labor_income,
+        "halo_labor_income": halo_labor_income,
+        "direct_value_added": direct_value_added,
+        "indirect_value_added": indirect_value_added,
+        "induced_value_added": induced_value_added,
+        "total_value_added": total_value_added,
+        "local_value_added": local_value_added,
+        "halo_value_added": halo_value_added,
+        "direct_economic_output": direct_economic_output,
+        "indirect_economic_output": indirect_economic_output,
+        "induced_economic_output": induced_economic_output,
+        "total_economic_output": total_economic_output,
+        "local_economic_output": local_economic_output,
+        "halo_economic_output": halo_economic_output,
+        "host_tax_federal": host_tax_federal,
+        "host_tax_state": host_tax_state,
+        "host_tax_county": host_tax_county,
+        "host_tax_municipal": host_tax_municipal,
+        "host_tax_total": host_tax_total,
+        "halo_tax_federal": halo_tax_federal,
+        "halo_tax_state": halo_tax_state,
+        "halo_tax_county": halo_tax_county,
+        "halo_tax_municipal": halo_tax_municipal,
+        "halo_tax_total": halo_tax_total,
+        "total_tax_federal": total_tax_federal,
+        "total_tax_state": total_tax_state,
+        "total_tax_county": total_tax_county,
+        "total_tax_municipal": total_tax_municipal,
+        "total_multi_tier_tax": total_multi_tier_tax,
         "zone_type": halo_data.get("zone_type", "Unknown"),
         "halo_radius_miles": halo_data.get("halo_radius_miles", 0.0),
         "spillover_geoids": list(halo_data.get("spillover_geoids", [])),
@@ -1467,6 +1828,106 @@ def build_halo_breakdown_df(projection: dict[str, Any]) -> pd.DataFrame:
         },
     ]
     return pd.DataFrame(rows).set_index("Spillover Channel")
+
+
+def build_economic_indicator_summary_df(projection: dict[str, Any]) -> pd.DataFrame:
+    """Build IMPLAN-style Economic Indicator Summary table by effect type.
+
+    Returns a DataFrame indexed by ``Impact Type`` (Direct, Indirect, Induced, Total)
+    with Employment, Labor Income ($), Value Added ($), and Economic Output ($).
+    """
+    direct_emp = round(float(projection.get("tot_direct", 0.0)), 1)
+    indirect_emp = round(float(projection.get("tot_indirect", 0.0)), 1)
+    induced_emp = round(
+        float(projection.get("tot_induced", 0.0)) + float(projection.get("tot_retail", 0.0)),
+        1,
+    )
+    total_emp = round(direct_emp + indirect_emp + induced_emp, 1)
+
+    rows = [
+        {
+            "Impact Type": "Direct",
+            "Employment": direct_emp,
+            "Labor Income ($)": round(float(projection.get("direct_labor_income", 0.0)), 2),
+            "Value Added ($)": round(float(projection.get("direct_value_added", 0.0)), 2),
+            "Economic Output ($)": round(float(projection.get("direct_economic_output", 0.0)), 2),
+        },
+        {
+            "Impact Type": "Indirect",
+            "Employment": indirect_emp,
+            "Labor Income ($)": round(float(projection.get("indirect_labor_income", 0.0)), 2),
+            "Value Added ($)": round(float(projection.get("indirect_value_added", 0.0)), 2),
+            "Economic Output ($)": round(float(projection.get("indirect_economic_output", 0.0)), 2),
+        },
+        {
+            "Impact Type": "Induced",
+            "Employment": induced_emp,
+            "Labor Income ($)": round(float(projection.get("induced_labor_income", 0.0)), 2),
+            "Value Added ($)": round(float(projection.get("induced_value_added", 0.0)), 2),
+            "Economic Output ($)": round(float(projection.get("induced_economic_output", 0.0)), 2),
+        },
+        {
+            "Impact Type": "Total",
+            "Employment": total_emp,
+            "Labor Income ($)": round(float(projection.get("total_labor_income", 0.0)), 2),
+            "Value Added ($)": round(float(projection.get("total_value_added", 0.0)), 2),
+            "Economic Output ($)": round(float(projection.get("total_economic_output", 0.0)), 2),
+        },
+    ]
+    return pd.DataFrame(rows).set_index("Impact Type")
+
+
+def build_fiscal_impact_summary_df(projection: dict[str, Any]) -> pd.DataFrame:
+    """Build 4-Tier Fiscal Impact Summary table (Federal, State, County, Municipal, Total)."""
+    host_fed = round(float(projection.get("host_tax_federal", 0.0)), 2)
+    host_state = round(float(projection.get("host_tax_state", 0.0)), 2)
+    host_county = round(float(projection.get("host_tax_county", 0.0)), 2)
+    host_muni = round(
+        float(projection.get("host_tax_municipal", projection.get("tot_tax", 0.0))), 2
+    )
+    host_total = round(host_fed + host_state + host_county + host_muni, 2)
+
+    halo_fed = round(float(projection.get("halo_tax_federal", 0.0)), 2)
+    halo_state = round(float(projection.get("halo_tax_state", 0.0)), 2)
+    halo_county = round(float(projection.get("halo_tax_county", 0.0)), 2)
+    halo_muni = round(
+        float(projection.get("halo_tax_municipal", projection.get("halo_tax", 0.0))), 2
+    )
+    halo_total = round(halo_fed + halo_state + halo_county + halo_muni, 2)
+
+    rows = [
+        {
+            "Tax Tier": "Federal",
+            "Host Tract ($)": host_fed,
+            "Regional Halo ($)": halo_fed,
+            "Combined Total ($)": round(host_fed + halo_fed, 2),
+        },
+        {
+            "Tax Tier": "State",
+            "Host Tract ($)": host_state,
+            "Regional Halo ($)": halo_state,
+            "Combined Total ($)": round(host_state + halo_state, 2),
+        },
+        {
+            "Tax Tier": "County",
+            "Host Tract ($)": host_county,
+            "Regional Halo ($)": halo_county,
+            "Combined Total ($)": round(host_county + halo_county, 2),
+        },
+        {
+            "Tax Tier": "Municipal",
+            "Host Tract ($)": host_muni,
+            "Regional Halo ($)": halo_muni,
+            "Combined Total ($)": round(host_muni + halo_muni, 2),
+        },
+        {
+            "Tax Tier": "Total",
+            "Host Tract ($)": host_total,
+            "Regional Halo ($)": halo_total,
+            "Combined Total ($)": round(host_total + halo_total, 2),
+        },
+    ]
+    return pd.DataFrame(rows).set_index("Tax Tier")
 
 
 def build_phase_timeline_df(projection: dict[str, Any]) -> pd.DataFrame:
@@ -1666,6 +2127,49 @@ def build_scenario_export_records(
                     proj["primary_jobs_created"] + proj["halo_total_jobs"]
                 ),
                 "total_annual_tax_yield": round(proj["tot_tax"] + proj["halo_tax"], 2),
+                "direct_labor_income": round(float(proj.get("direct_labor_income", 0.0)), 2),
+                "indirect_labor_income": round(float(proj.get("indirect_labor_income", 0.0)), 2),
+                "induced_labor_income": round(float(proj.get("induced_labor_income", 0.0)), 2),
+                "total_labor_income": round(float(proj.get("total_labor_income", 0.0)), 2),
+                "local_labor_income": round(float(proj.get("local_labor_income", 0.0)), 2),
+                "halo_labor_income": round(float(proj.get("halo_labor_income", 0.0)), 2),
+                "direct_value_added": round(float(proj.get("direct_value_added", 0.0)), 2),
+                "indirect_value_added": round(float(proj.get("indirect_value_added", 0.0)), 2),
+                "induced_value_added": round(float(proj.get("induced_value_added", 0.0)), 2),
+                "total_value_added": round(float(proj.get("total_value_added", 0.0)), 2),
+                "local_value_added": round(float(proj.get("local_value_added", 0.0)), 2),
+                "halo_value_added": round(float(proj.get("halo_value_added", 0.0)), 2),
+                "direct_economic_output": round(float(proj.get("direct_economic_output", 0.0)), 2),
+                "indirect_economic_output": round(
+                    float(proj.get("indirect_economic_output", 0.0)), 2
+                ),
+                "induced_economic_output": round(
+                    float(proj.get("induced_economic_output", 0.0)), 2
+                ),
+                "total_economic_output": round(float(proj.get("total_economic_output", 0.0)), 2),
+                "local_economic_output": round(float(proj.get("local_economic_output", 0.0)), 2),
+                "halo_economic_output": round(float(proj.get("halo_economic_output", 0.0)), 2),
+                "host_tax_federal": int(proj.get("host_tax_federal", 0)),
+                "host_tax_state": int(proj.get("host_tax_state", 0)),
+                "host_tax_county": int(proj.get("host_tax_county", 0)),
+                "host_tax_municipal": int(proj.get("host_tax_municipal", proj["tot_tax"])),
+                "host_tax_total": int(proj.get("host_tax_total", proj["tot_tax"])),
+                "halo_tax_federal": round(float(proj.get("halo_tax_federal", 0.0)), 2),
+                "halo_tax_state": round(float(proj.get("halo_tax_state", 0.0)), 2),
+                "halo_tax_county": round(float(proj.get("halo_tax_county", 0.0)), 2),
+                "halo_tax_municipal": round(
+                    float(proj.get("halo_tax_municipal", proj["halo_tax"])), 2
+                ),
+                "halo_tax_total": round(float(proj.get("halo_tax_total", proj["halo_tax"])), 2),
+                "total_tax_federal": round(float(proj.get("total_tax_federal", 0.0)), 2),
+                "total_tax_state": round(float(proj.get("total_tax_state", 0.0)), 2),
+                "total_tax_county": round(float(proj.get("total_tax_county", 0.0)), 2),
+                "total_tax_municipal": round(
+                    float(proj.get("total_tax_municipal", proj["tot_tax"] + proj["halo_tax"])), 2
+                ),
+                "total_multi_tier_tax_yield": round(
+                    float(proj.get("total_multi_tier_tax", proj["tot_tax"] + proj["halo_tax"])), 2
+                ),
                 "sensitivity_local_jobs_low": band["local_jobs_created"]["low"],
                 "sensitivity_local_jobs_base": band["local_jobs_created"]["base"],
                 "sensitivity_local_jobs_high": band["local_jobs_created"]["high"],
@@ -1675,6 +2179,18 @@ def build_scenario_export_records(
                 "sensitivity_total_tax_low": band["total_annual_tax_lift"]["low"],
                 "sensitivity_total_tax_base": band["total_annual_tax_lift"]["base"],
                 "sensitivity_total_tax_high": band["total_annual_tax_lift"]["high"],
+                "sensitivity_labor_income_low": band["total_labor_income"]["low"],
+                "sensitivity_labor_income_base": band["total_labor_income"]["base"],
+                "sensitivity_labor_income_high": band["total_labor_income"]["high"],
+                "sensitivity_value_added_low": band["total_value_added"]["low"],
+                "sensitivity_value_added_base": band["total_value_added"]["base"],
+                "sensitivity_value_added_high": band["total_value_added"]["high"],
+                "sensitivity_economic_output_low": band["total_economic_output"]["low"],
+                "sensitivity_economic_output_base": band["total_economic_output"]["base"],
+                "sensitivity_economic_output_high": band["total_economic_output"]["high"],
+                "sensitivity_multi_tier_tax_low": band["total_multi_tier_tax_lift"]["low"],
+                "sensitivity_multi_tier_tax_base": band["total_multi_tier_tax_lift"]["base"],
+                "sensitivity_multi_tier_tax_high": band["total_multi_tier_tax_lift"]["high"],
                 "max_build_years": proj["max_build_years"],
                 "job_categories": proj["job_categories"],
             }
@@ -1757,6 +2273,28 @@ def export_scenario_json(
             "total_halo_jobs": round(sum(r["halo_total_jobs"] for r in records), 2),
             "total_stabilized_jobs": int(sum(r["total_stabilized_jobs"] for r in records)),
             "total_annual_tax_yield": round(sum(r["total_annual_tax_yield"] for r in records), 2),
+            "total_labor_income": round(sum(r.get("total_labor_income", 0.0) for r in records), 2),
+            "total_value_added": round(sum(r.get("total_value_added", 0.0) for r in records), 2),
+            "total_economic_output": round(
+                sum(r.get("total_economic_output", 0.0) for r in records), 2
+            ),
+            "total_tax_federal": round(sum(r.get("total_tax_federal", 0.0) for r in records), 2),
+            "total_tax_state": round(sum(r.get("total_tax_state", 0.0) for r in records), 2),
+            "total_tax_county": round(sum(r.get("total_tax_county", 0.0) for r in records), 2),
+            "total_tax_municipal": round(
+                sum(
+                    r.get("total_tax_municipal", r.get("total_annual_tax_yield", 0.0))
+                    for r in records
+                ),
+                2,
+            ),
+            "total_multi_tier_tax_yield": round(
+                sum(
+                    r.get("total_multi_tier_tax_yield", r.get("total_annual_tax_yield", 0.0))
+                    for r in records
+                ),
+                2,
+            ),
             "overrides_active_tract_count": sum(1 for r in records if r.get("overrides_active")),
             "sensitivity_band": {
                 "local_jobs_created": {
@@ -1784,6 +2322,50 @@ def export_scenario_json(
                     ),
                     "high": round(
                         sum(r.get("sensitivity_total_tax_high", 0.0) for r in records), 2
+                    ),
+                },
+                "total_labor_income": {
+                    "low": round(
+                        sum(r.get("sensitivity_labor_income_low", 0.0) for r in records), 2
+                    ),
+                    "base": round(
+                        sum(r.get("sensitivity_labor_income_base", 0.0) for r in records), 2
+                    ),
+                    "high": round(
+                        sum(r.get("sensitivity_labor_income_high", 0.0) for r in records), 2
+                    ),
+                },
+                "total_value_added": {
+                    "low": round(
+                        sum(r.get("sensitivity_value_added_low", 0.0) for r in records), 2
+                    ),
+                    "base": round(
+                        sum(r.get("sensitivity_value_added_base", 0.0) for r in records), 2
+                    ),
+                    "high": round(
+                        sum(r.get("sensitivity_value_added_high", 0.0) for r in records), 2
+                    ),
+                },
+                "total_economic_output": {
+                    "low": round(
+                        sum(r.get("sensitivity_economic_output_low", 0.0) for r in records), 2
+                    ),
+                    "base": round(
+                        sum(r.get("sensitivity_economic_output_base", 0.0) for r in records), 2
+                    ),
+                    "high": round(
+                        sum(r.get("sensitivity_economic_output_high", 0.0) for r in records), 2
+                    ),
+                },
+                "total_multi_tier_tax_lift": {
+                    "low": round(
+                        sum(r.get("sensitivity_multi_tier_tax_low", 0.0) for r in records), 2
+                    ),
+                    "base": round(
+                        sum(r.get("sensitivity_multi_tier_tax_base", 0.0) for r in records), 2
+                    ),
+                    "high": round(
+                        sum(r.get("sensitivity_multi_tier_tax_high", 0.0) for r in records), 2
                     ),
                 },
             },
@@ -1976,7 +2558,24 @@ URL_STATE_PARAM_KEYS: tuple[str, ...] = (
     "metric",
     "anchors",
     "mods",
+    "ovr",
+    "sens",
 )
+
+_OVERRIDE_URL_SHORT_KEYS: dict[str, str] = {
+    "capex": "c",
+    "direct": "d",
+    "multiplier_scale": "m",
+    "local_capture": "l",
+    "halo_tax_ratio": "h",
+}
+_URL_SHORT_TO_OVERRIDE_KEY: dict[str, str] = {v: k for k, v in _OVERRIDE_URL_SHORT_KEYS.items()}
+
+
+def _format_url_float(value: float) -> str:
+    """Format a finite float compactly without trailing zeroes or scientific notation."""
+    formatted = f"{float(value):.4f}".rstrip("0").rstrip(".")
+    return formatted if formatted and formatted != "-0" else "0"
 
 
 def _first_query_value(query_params: Mapping[str, Any], key: str) -> str | None:
@@ -2069,14 +2668,18 @@ def encode_scenario_url_state(
     base_metric: str = BASE_METRIC_OPTIONS[0],
     tract_modifications: dict[str, list[str]] | None = None,
     max_length: int = MAX_URL_QUERY_LENGTH,
+    tract_input_overrides: dict[str, dict[str, Any]] | None = None,
+    show_sensitivity_band: bool = False,
 ) -> dict[str, Any]:
     """Encode active scenario state into compact URL query parameters.
 
     Single-tract modifications on ``selected_geoid`` use ``anchors=1,26``;
     multi-tract portfolios use URL-safe compressed ``mods=z:...``.
+    Sanitized per-tract calibration overrides are encoded in ``ovr`` and
+    ``show_sensitivity_band=True`` is encoded as ``sens=1``.
     If the encoded query string exceeds ``max_length`` (default 1,800 chars),
-    modifications are omitted from the URL and a warning advising JSON export
-    is returned.
+    overrides (and if still over the limit, modifications) are omitted from the
+    URL and a warning advising JSON export is returned.
     """
     params: dict[str, str] = {}
     region_str = str(selected_region).strip()
@@ -2116,6 +2719,36 @@ def encode_scenario_url_state(
             compressed_val if len(compressed_val) <= len(compact_text) else compact_text
         )
 
+    normalized_overrides: dict[str, dict[str, float]] = {}
+    if isinstance(tract_input_overrides, dict):
+        for g in sorted(tract_input_overrides.keys(), key=str):
+            g_str = str(g).strip()
+            if not g_str:
+                continue
+            cleaned_ovr = sanitize_tract_overrides(tract_input_overrides.get(g))
+            if cleaned_ovr:
+                normalized_overrides[g_str] = cleaned_ovr
+
+    if normalized_overrides:
+        ovr_parts: list[str] = []
+        for g, ovr in normalized_overrides.items():
+            kv_pairs = [
+                f"{short_key}={_format_url_float(ovr[field_name])}"
+                for field_name, short_key in _OVERRIDE_URL_SHORT_KEYS.items()
+                if field_name in ovr
+            ]
+            if kv_pairs:
+                ovr_parts.append(f"{g}:{','.join(kv_pairs)}")
+        if ovr_parts:
+            compact_ovr = ";".join(ovr_parts)
+            compressed_ovr = _compress_mods_payload(compact_ovr)
+            params["ovr"] = (
+                compressed_ovr if len(compressed_ovr) <= len(compact_ovr) else compact_ovr
+            )
+
+    if show_sensitivity_band:
+        params["sens"] = "1"
+
     def _build_qs(p: dict[str, str]) -> str:
         encoded = urllib.parse.urlencode(p, safe=",:")
         return f"?{encoded}" if encoded else ""
@@ -2126,13 +2759,30 @@ def encode_scenario_url_state(
 
     if len(query_string) > max_length:
         truncated = True
-        params.pop("mods", None)
-        params.pop("anchors", None)
+        dropped_ovr = params.pop("ovr", None) is not None
         query_string = _build_qs(params)
-        warning = (
-            f"The current multi-tract simulation portfolio exceeds the {max_length:,}-character "
-            "shareable URL limit. Use **Download Scenario JSON** to share the full portfolio."
-        )
+        if len(query_string) > max_length:
+            params.pop("mods", None)
+            params.pop("anchors", None)
+            query_string = _build_qs(params)
+            if dropped_ovr:
+                warning = (
+                    f"The current simulation portfolio and custom calibration overrides exceed the "
+                    f"{max_length:,}-character shareable URL limit. Overrides and portfolio "
+                    "anchors were omitted from the link. Use **Download Scenario JSON** to share "
+                    "the full calibrated scenario."
+                )
+            else:
+                warning = (
+                    f"The current multi-tract simulation portfolio exceeds the {max_length:,}-character "
+                    "shareable URL limit. Use **Download Scenario JSON** to share the full portfolio."
+                )
+        elif dropped_ovr:
+            warning = (
+                f"Custom calibration overrides were omitted because the shareable URL exceeds the "
+                f"{max_length:,}-character limit. Use **Download Scenario JSON** to share the full "
+                "calibrated scenario."
+            )
 
     return {
         "params": params,
@@ -2274,6 +2924,92 @@ def decode_scenario_url_state(
             else:
                 tract_modifications[selected_geoid] = valid_anchors
 
+    # 6. Per-tract calibration overrides (`ovr`)
+    tract_input_overrides: dict[str, dict[str, float]] = {}
+    raw_ovr = _first_query_value(query_params, "ovr")
+    if raw_ovr is not None:
+        decoded_ovr_text: str | None = None
+        if raw_ovr.startswith("z:"):
+            try:
+                decoded_ovr_text = _decompress_mods_payload(raw_ovr)
+            except (binascii.Error, zlib.error, UnicodeDecodeError, ValueError):
+                _add_warning("Ignored malformed or truncated calibration 'ovr' parameter.")
+        elif len(raw_ovr.encode("utf-8")) > MAX_DECOMPRESSED_MODS_BYTES:
+            _add_warning("Ignored oversized calibration 'ovr' parameter.")
+        else:
+            decoded_ovr_text = raw_ovr
+
+        if decoded_ovr_text:
+            ovr_entry_count = 0
+            for raw_entry in decoded_ovr_text.split(";"):
+                entry = raw_entry.strip()
+                if not entry:
+                    continue
+                if ovr_entry_count >= MAX_MODS_ENTRIES:
+                    _add_warning(
+                        f"Ignored remaining override entries beyond the {MAX_MODS_ENTRIES}-entry "
+                        "URL limit."
+                    )
+                    break
+                ovr_entry_count += 1
+                if ":" not in entry:
+                    _add_warning(f"Ignored malformed override entry '{entry}'.")
+                    continue
+                g_part, fields_part = entry.split(":", 1)
+                g_str = g_part.strip()
+                if not g_str:
+                    _add_warning(f"Ignored malformed override entry '{entry}'.")
+                    continue
+                if valid_geoid_set is not None and g_str not in valid_geoid_set:
+                    _add_warning(f"Ignored unknown tract GEOID '{g_str}' in overrides.")
+                    continue
+                raw_fields: dict[str, Any] = {}
+                for raw_pair in fields_part.split(","):
+                    pair = raw_pair.strip()
+                    if not pair:
+                        continue
+                    if "=" not in pair:
+                        _add_warning(
+                            f"Ignored malformed override token '{pair}' for tract '{g_str}'."
+                        )
+                        continue
+                    k_part, v_part = pair.split("=", 1)
+                    k_clean = k_part.strip()
+                    v_clean = v_part.strip()
+                    canonical_key = _URL_SHORT_TO_OVERRIDE_KEY.get(
+                        k_clean,
+                        k_clean if k_clean in _OVERRIDE_URL_SHORT_KEYS else None,
+                    )
+                    if canonical_key is None:
+                        _add_warning(
+                            f"Ignored unrecognized override key '{k_clean}' for tract '{g_str}'."
+                        )
+                        continue
+                    parsed_num = _parse_finite_float(v_clean)
+                    if parsed_num is None:
+                        _add_warning(
+                            f"Ignored non-numeric override value '{v_clean}' for '{canonical_key}' "
+                            f"in tract '{g_str}'."
+                        )
+                        continue
+                    raw_fields[canonical_key] = parsed_num
+
+                sanitized_ovr = sanitize_tract_overrides(raw_fields)
+                if sanitized_ovr:
+                    tract_input_overrides[g_str] = sanitized_ovr
+
+    # 7. Sensitivity band display toggle (`sens`)
+    show_sensitivity_band = False
+    raw_sens = _first_query_value(query_params, "sens")
+    if raw_sens is not None:
+        sens_lower = raw_sens.lower()
+        if sens_lower in ("1", "true", "yes", "on"):
+            show_sensitivity_band = True
+        elif sens_lower in ("0", "false", "no", "off"):
+            show_sensitivity_band = False
+        else:
+            _add_warning(f"Ignored unrecognized sensitivity flag '{raw_sens}'.")
+
     if suppressed_warnings > 0:
         warnings.append(f"Additional URL parameter warnings ({suppressed_warnings}) were omitted.")
 
@@ -2284,6 +3020,8 @@ def decode_scenario_url_state(
         "analysis_mode": analysis_mode,
         "base_metric": base_metric,
         "tract_modifications": tract_modifications,
+        "tract_input_overrides": tract_input_overrides,
+        "show_sensitivity_band": show_sensitivity_band,
         "warnings": warnings,
         "geoid_from_url": geoid_from_url,
     }
@@ -2294,8 +3032,17 @@ def validate_hydrated_geoids(
     tract_modifications: dict[str, list[str]],
     valid_geoids: Iterable[str],
     geoid_from_url: bool = False,
-) -> tuple[str | None, dict[str, list[str]], list[str]]:
-    """Validate hydrated GEOIDs against ``gdf_mapped`` after dataset loading."""
+    tract_input_overrides: dict[str, dict[str, Any]] | None = None,
+) -> (
+    tuple[str | None, dict[str, list[str]], list[str]]
+    | tuple[str | None, dict[str, list[str]], dict[str, dict[str, float]], list[str]]
+):
+    """Validate hydrated GEOIDs against ``gdf_mapped`` after dataset loading.
+
+    When ``tract_input_overrides`` is provided (not ``None``), returns a 4-tuple
+    ``(validated_geoid, validated_mods, validated_overrides, warnings)``.
+    Legacy callers omitting ``tract_input_overrides`` receive the original 3-tuple.
+    """
     valid_set = {str(g) for g in valid_geoids}
     warnings: list[str] = []
 
@@ -2319,7 +3066,21 @@ def validate_hydrated_geoids(
         if cleaned_anchors:
             validated_mods[g_str] = cleaned_anchors
 
-    return validated_geoid, validated_mods, warnings
+    if tract_input_overrides is None:
+        return validated_geoid, validated_mods, warnings
+
+    validated_overrides: dict[str, dict[str, float]] = {}
+    for g, raw_ovr in tract_input_overrides.items():
+        g_str = str(g)
+        if valid_set and g_str not in valid_set:
+            if not (geoid_from_url and g_str == str(selected_geoid)):
+                warnings.append(f"Ignored unknown tract GEOID '{g_str}' in calibration overrides.")
+            continue
+        cleaned_ovr = sanitize_tract_overrides(raw_ovr)
+        if cleaned_ovr:
+            validated_overrides[g_str] = cleaned_ovr
+
+    return validated_geoid, validated_mods, validated_overrides, warnings
 
 
 # ---------------------------------------------------------------------------
@@ -2392,6 +3153,48 @@ def export_scenario_html_brief(
     total_host_tax = sum(float(r.get("host_tax_lift", 0.0)) for r in records)
     total_halo_tax = sum(float(r.get("halo_tax_lift", 0.0)) for r in records)
     total_tax = sum(float(r.get("total_annual_tax_yield", 0.0)) for r in records)
+
+    direct_labor_income = sum(float(r.get("direct_labor_income", 0.0)) for r in records)
+    indirect_labor_income = sum(float(r.get("indirect_labor_income", 0.0)) for r in records)
+    induced_labor_income = sum(float(r.get("induced_labor_income", 0.0)) for r in records)
+    total_labor_income = sum(float(r.get("total_labor_income", 0.0)) for r in records)
+
+    direct_value_added = sum(float(r.get("direct_value_added", 0.0)) for r in records)
+    indirect_value_added = sum(float(r.get("indirect_value_added", 0.0)) for r in records)
+    induced_value_added = sum(float(r.get("induced_value_added", 0.0)) for r in records)
+    total_value_added = sum(float(r.get("total_value_added", 0.0)) for r in records)
+
+    direct_economic_output = sum(float(r.get("direct_economic_output", 0.0)) for r in records)
+    indirect_economic_output = sum(float(r.get("indirect_economic_output", 0.0)) for r in records)
+    induced_economic_output = sum(float(r.get("induced_economic_output", 0.0)) for r in records)
+    total_economic_output = sum(float(r.get("total_economic_output", 0.0)) for r in records)
+
+    host_tax_federal = sum(float(r.get("host_tax_federal", 0.0)) for r in records)
+    host_tax_state = sum(float(r.get("host_tax_state", 0.0)) for r in records)
+    host_tax_county = sum(float(r.get("host_tax_county", 0.0)) for r in records)
+    host_tax_municipal = sum(
+        float(r.get("host_tax_municipal", r.get("host_tax_lift", 0.0))) for r in records
+    )
+    host_tax_all_tiers = host_tax_federal + host_tax_state + host_tax_county + host_tax_municipal
+
+    halo_tax_federal = sum(float(r.get("halo_tax_federal", 0.0)) for r in records)
+    halo_tax_state = sum(float(r.get("halo_tax_state", 0.0)) for r in records)
+    halo_tax_county = sum(float(r.get("halo_tax_county", 0.0)) for r in records)
+    halo_tax_municipal = sum(
+        float(r.get("halo_tax_municipal", r.get("halo_tax_lift", 0.0))) for r in records
+    )
+    halo_tax_all_tiers = halo_tax_federal + halo_tax_state + halo_tax_county + halo_tax_municipal
+
+    total_tax_federal = host_tax_federal + halo_tax_federal
+    total_tax_state = host_tax_state + halo_tax_state
+    total_tax_county = host_tax_county + halo_tax_county
+    total_tax_municipal = host_tax_municipal + halo_tax_municipal
+    total_multi_tier_tax = host_tax_all_tiers + halo_tax_all_tiers
+
+    total_indirect_jobs_all = total_local_indirect + total_halo_indirect
+    total_induced_jobs_all = (
+        total_local_induced + total_local_retail + total_halo_induced + total_halo_retail
+    )
     avg_housing_lift = (
         sum(float(r.get("housing_lift_pct", 0.0)) for r in records) / len(records)
         if records
@@ -2575,6 +3378,207 @@ def export_scenario_html_brief(
             "</section>"
         )
 
+    # Calibration Overrides Disclosure (when any tract has active overrides)
+    override_records = [r for r in records if r.get("overrides_active")]
+    overrides_section_html = ""
+    if override_records:
+        override_rows: list[str] = []
+        for rec in override_records:
+            g = str(rec.get("geoid", ""))
+            t_label = names_lookup.get(g) or f"Census Tract {g}"
+            ovr_capex = rec.get("override_capex_millions")
+            ovr_direct = rec.get("override_direct_jobs")
+            mult_scale = float(rec.get("multiplier_scale", DEFAULT_MULTIPLIER_SCALE))
+            local_cap = float(rec.get("local_capture_share", DEFAULT_LOCAL_CAPTURE))
+            halo_cap = float(rec.get("halo_capture_share", 1.0 - local_cap))
+            halo_tax_ratio = float(rec.get("halo_tax_ratio", DEFAULT_HALO_TAX_RATIO))
+
+            capex_cell = (
+                esc(_format_capex_millions(float(ovr_capex)))
+                if ovr_capex is not None
+                else "Preset default"
+            )
+            direct_cell = (
+                esc(f"{round(float(ovr_direct)):,}") if ovr_direct is not None else "Preset default"
+            )
+            mult_cell = esc(f"{mult_scale:.2f}x")
+            capture_cell = esc(f"{round(local_cap * 100)}% / {round(halo_cap * 100)}%")
+            if abs(halo_tax_ratio - DEFAULT_HALO_TAX_RATIO) > 1e-6:
+                capture_cell += f'<div class="sub-meta">Halo tax ratio: {esc(f"{round(halo_tax_ratio * 100)}%")}</div>'
+
+            override_rows.append(
+                "<tr>"
+                f'<td><strong>{esc(t_label)}</strong><div class="sub-meta">{esc(g)}</div></td>'
+                f'<td class="num">{capex_cell}</td>'
+                f'<td class="num">{direct_cell}</td>'
+                f'<td class="num">{mult_cell}</td>'
+                f'<td class="num">{capture_cell}</td>'
+                "</tr>"
+            )
+        overrides_section_html = (
+            '<section class="brief-section">'
+            "<h3>Calibration Overrides &amp; Assumptions</h3>"
+            '<div class="table-wrap">'
+            "<table>"
+            "<thead><tr>"
+            '<th style="width:34%">Census Tract</th>'
+            '<th class="num" style="width:16%">CapEx Override</th>'
+            '<th class="num" style="width:16%">Direct Jobs</th>'
+            '<th class="num" style="width:16%">Multiplier Scale</th>'
+            '<th class="num" style="width:18%">Local / Halo Capture</th>'
+            "</tr></thead>"
+            f"<tbody>{''.join(override_rows)}</tbody>"
+            "</table>"
+            "</div>"
+            "</section>"
+        )
+
+    # Low / Base / High Sensitivity Range Table (matching export_scenario_json)
+    sens_local_low = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_local_jobs_low",
+                    float(r.get("local_jobs_created", 0.0)) * SENSITIVITY_LOW_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_local_base = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_local_jobs_base",
+                    float(r.get("local_jobs_created", 0.0)) * SENSITIVITY_BASE_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_local_high = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_local_jobs_high",
+                    float(r.get("local_jobs_created", 0.0)) * SENSITIVITY_HIGH_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_halo_low = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_halo_jobs_low",
+                    float(r.get("halo_total_jobs", 0.0)) * SENSITIVITY_LOW_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_halo_base = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_halo_jobs_base",
+                    float(r.get("halo_total_jobs", 0.0)) * SENSITIVITY_BASE_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_halo_high = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_halo_jobs_high",
+                    float(r.get("halo_total_jobs", 0.0)) * SENSITIVITY_HIGH_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_tax_low = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_total_tax_low",
+                    float(r.get("total_annual_tax_yield", 0.0)) * SENSITIVITY_LOW_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_tax_base = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_total_tax_base",
+                    float(r.get("total_annual_tax_yield", 0.0)) * SENSITIVITY_BASE_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    sens_tax_high = round(
+        sum(
+            float(
+                r.get(
+                    "sensitivity_total_tax_high",
+                    float(r.get("total_annual_tax_yield", 0.0)) * SENSITIVITY_HIGH_FACTOR,
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+
+    sensitivity_section_html = (
+        '<section class="brief-section">'
+        "<h3>Sensitivity Range Analysis (Low / Base / High)</h3>"
+        '<div class="table-wrap">'
+        "<table>"
+        "<thead><tr>"
+        '<th style="width:40%">Impact Metric</th>'
+        '<th class="num" style="width:20%">Low (0.8x)</th>'
+        '<th class="num" style="width:20%">Base (1.0x)</th>'
+        '<th class="num" style="width:20%">High (1.2x)</th>'
+        "</tr></thead>"
+        "<tbody>"
+        "<tr>"
+        "<td>Local Net Jobs Created</td>"
+        f'<td class="num">{round(sens_local_low):,}</td>'
+        f'<td class="num strong">{round(sens_local_base):,}</td>'
+        f'<td class="num">{round(sens_local_high):,}</td>'
+        "</tr>"
+        "<tr>"
+        "<td>Regional Spillover Halo Jobs</td>"
+        f'<td class="num">{round(sens_halo_low):,}</td>'
+        f'<td class="num strong">{round(sens_halo_base):,}</td>'
+        f'<td class="num">{round(sens_halo_high):,}</td>'
+        "</tr>"
+        "<tr>"
+        "<td>Total Annual Municipal Tax Lift</td>"
+        f'<td class="num">${round(sens_tax_low):,}</td>'
+        f'<td class="num strong">${round(sens_tax_base):,}</td>'
+        f'<td class="num">${round(sens_tax_high):,}</td>'
+        "</tr>"
+        "</tbody>"
+        "</table>"
+        "</div>"
+        "</section>"
+    )
+
     # Data Provenance details
     lodes_years = esc(prov.get("lodes_years", "2016 & 2021"))
     acs_year = esc(prov.get("acs_year", "2022"))
@@ -2590,6 +3594,12 @@ def export_scenario_html_brief(
     synergy_badge = (
         '<span class="meta-pill meta-pill-synergy">TOD Synergy Active (+25%)</span>'
         if synergy_active_any
+        else ""
+    )
+    override_badge = (
+        f'<span class="meta-pill meta-pill-override">Custom Calibration Active '
+        f"({len(override_records)} Tract{'s' if len(override_records) != 1 else ''})</span>"
+        if override_records
         else ""
     )
 
@@ -2685,6 +3695,11 @@ def export_scenario_html_brief(
       color: var(--primary);
       background: #e6f4f1;
       border-color: #8fd3cc;
+    }}
+    .meta-pill-override {{
+      color: #92400e;
+      background: #fffbeb;
+      border-color: #fde68a;
     }}
     .summary-prose {{
       margin: 0;
@@ -2935,6 +3950,7 @@ def export_scenario_html_brief(
           <span class="meta-pill">Spillover: {zone_summary}</span>
           <span class="meta-pill">Generated: {generated_at}</span>
           {synergy_badge}
+          {override_badge}
         </div>
         <p class="summary-prose">{summary_prose}</p>
       </section>
@@ -2975,8 +3991,24 @@ def export_scenario_html_brief(
                 <td class="num strong">{total_stabilized:,}</td>
               </tr>
               <tr>
+                <td>Total Labor Income (Annual Payroll &amp; Benefits)</td>
+                <td class="num">{_format_currency_compact(total_labor_income)}</td>
+              </tr>
+              <tr>
+                <td>Total Value Added (Regional GDP Contribution)</td>
+                <td class="num">{_format_currency_compact(total_value_added)}</td>
+              </tr>
+              <tr>
+                <td>Total Economic Output</td>
+                <td class="num">{_format_currency_compact(total_economic_output)}</td>
+              </tr>
+              <tr>
                 <td>Annual Municipal Tax Yield (Host + Halo)</td>
                 <td class="num">{_format_currency_compact(total_tax)}</td>
+              </tr>
+              <tr>
+                <td>Total 4-Tier Fiscal Impact (Federal, State, County &amp; Municipal)</td>
+                <td class="num strong">{_format_currency_compact(total_multi_tier_tax)}</td>
               </tr>
               <tr>
                 <td>Housing Value Lift</td>
@@ -2988,9 +4020,108 @@ def export_scenario_html_brief(
       </section>
 
       <section class="brief-section">
+        <h3>Economic Indicator Summary (Direct, Indirect &amp; Induced)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:20%">Impact Type</th>
+                <th class="num" style="width:20%">Employment</th>
+                <th class="num" style="width:20%">Labor Income</th>
+                <th class="num" style="width:20%">Value Added (GDP)</th>
+                <th class="num" style="width:20%">Economic Output</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Direct</td>
+                <td class="num">{total_direct:,}</td>
+                <td class="num">{_format_currency_compact(direct_labor_income)}</td>
+                <td class="num">{_format_currency_compact(direct_value_added)}</td>
+                <td class="num">{_format_currency_compact(direct_economic_output)}</td>
+              </tr>
+              <tr>
+                <td>Indirect</td>
+                <td class="num">{round(total_indirect_jobs_all):,}</td>
+                <td class="num">{_format_currency_compact(indirect_labor_income)}</td>
+                <td class="num">{_format_currency_compact(indirect_value_added)}</td>
+                <td class="num">{_format_currency_compact(indirect_economic_output)}</td>
+              </tr>
+              <tr>
+                <td>Induced</td>
+                <td class="num">{round(total_induced_jobs_all):,}</td>
+                <td class="num">{_format_currency_compact(induced_labor_income)}</td>
+                <td class="num">{_format_currency_compact(induced_value_added)}</td>
+                <td class="num">{_format_currency_compact(induced_economic_output)}</td>
+              </tr>
+              <tr>
+                <td class="strong">Total</td>
+                <td class="num strong">{total_stabilized:,}</td>
+                <td class="num strong">{_format_currency_compact(total_labor_income)}</td>
+                <td class="num strong">{_format_currency_compact(total_value_added)}</td>
+                <td class="num strong">{_format_currency_compact(total_economic_output)}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="brief-section">
+        <h3>4-Tier Fiscal Impact Summary</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:28%">Government Tax Tier</th>
+                <th class="num" style="width:24%">Host Tract</th>
+                <th class="num" style="width:24%">Regional Halo</th>
+                <th class="num" style="width:24%">Combined Total</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Federal</td>
+                <td class="num">{_format_currency_compact(host_tax_federal)}</td>
+                <td class="num">{_format_currency_compact(halo_tax_federal)}</td>
+                <td class="num">{_format_currency_compact(total_tax_federal)}</td>
+              </tr>
+              <tr>
+                <td>State</td>
+                <td class="num">{_format_currency_compact(host_tax_state)}</td>
+                <td class="num">{_format_currency_compact(halo_tax_state)}</td>
+                <td class="num">{_format_currency_compact(total_tax_state)}</td>
+              </tr>
+              <tr>
+                <td>County</td>
+                <td class="num">{_format_currency_compact(host_tax_county)}</td>
+                <td class="num">{_format_currency_compact(halo_tax_county)}</td>
+                <td class="num">{_format_currency_compact(total_tax_county)}</td>
+              </tr>
+              <tr>
+                <td>Municipal</td>
+                <td class="num">{_format_currency_compact(host_tax_municipal)}</td>
+                <td class="num">{_format_currency_compact(halo_tax_municipal)}</td>
+                <td class="num">{_format_currency_compact(total_tax_municipal)}</td>
+              </tr>
+              <tr>
+                <td class="strong">Total (All 4 Tiers)</td>
+                <td class="num strong">{_format_currency_compact(host_tax_all_tiers)}</td>
+                <td class="num strong">{_format_currency_compact(halo_tax_all_tiers)}</td>
+                <td class="num strong">{_format_currency_compact(total_multi_tier_tax)}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="brief-section">
         <h3>Deployed Anchor Portfolio</h3>
         {anchors_section_html}
       </section>
+
+      {overrides_section_html}
+
+      {sensitivity_section_html}
 
       {multi_tract_section_html}
 

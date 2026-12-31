@@ -108,6 +108,64 @@ class TestSnapshotCRUDAndIsolation:
             "42003010301": ["Medium / Regional-Scale Hospital / Medical Center"]
         }
 
+    def test_load_snapshot_restores_overrides_and_handles_legacy_snapshots(self):
+        snapshots = {}
+        saved_mods = {
+            "42003010301": ["Medium / Regional-Scale Hospital / Medical Center"],
+        }
+        saved_overrides = {
+            "42003010301": {
+                "capex": 210.5,
+                "direct": 420.0,
+                "multiplier_scale": 1.35,
+                "local_capture": 0.55,
+            }
+        }
+        ok, _ = save_scenario_snapshot(
+            snapshots,
+            "Calibrated Hospital",
+            saved_mods,
+            tract_input_overrides=saved_overrides,
+        )
+        assert ok is True
+
+        # Default call preserves legacy return type (tract_modifications dict only)
+        legacy_loaded = load_scenario_snapshot(snapshots, "Calibrated Hospital")
+        assert legacy_loaded == saved_mods
+
+        # include_overrides=True returns deep-copied (mods, overrides)
+        loaded_state = load_scenario_snapshot(
+            snapshots, "Calibrated Hospital", include_overrides=True
+        )
+        assert loaded_state is not None
+        loaded_mods, loaded_overrides = loaded_state
+        assert loaded_mods == saved_mods
+        assert loaded_overrides == saved_overrides
+
+        # Mutating returned overrides must not mutate stored snapshot
+        loaded_overrides["42003010301"]["capex"] = 999.0
+        assert (
+            snapshots["Calibrated Hospital"]["tract_input_overrides"]["42003010301"]["capex"]
+            == 210.5
+        )
+
+        # Legacy snapshot without tract_input_overrides loads cleanly with empty overrides dict
+        snapshots["Legacy Snapshot"] = {
+            "name": "Legacy Snapshot",
+            "created_at": "2025-01-01T00:00:00+00:00",
+            "tract_modifications": {
+                "42003010400": ["Small / Community-Scale Bank / Financial Institution"]
+            },
+        }
+        legacy_state = load_scenario_snapshot(snapshots, "Legacy Snapshot", include_overrides=True)
+        assert legacy_state == (
+            {"42003010400": ["Small / Community-Scale Bank / Financial Institution"]},
+            {},
+        )
+
+        # Missing snapshot returns None even with include_overrides=True
+        assert load_scenario_snapshot(snapshots, "Missing", include_overrides=True) is None
+
     def test_delete_snapshot(self):
         snapshots = {}
         save_scenario_snapshot(
@@ -803,3 +861,72 @@ class TestScenarioImportBounds:
         with config_path.open("rb") as fh:
             config = tomllib.load(fh)
         assert config.get("server", {}).get("maxUploadSize") == 2
+
+
+class TestPortfolioIndicatorsAndFourTierFiscal:
+    def test_portfolio_and_comparison_include_indicators_and_4tier_taxes(self):
+        gdf = _make_sample_gdf()
+        snapshots: dict = {}
+        save_scenario_snapshot(
+            snapshots,
+            "Community Retail",
+            {"42003010301": ["Small / Community-Scale Grocery Store / Supermarket"]},
+        )
+        save_scenario_snapshot(
+            snapshots,
+            "Regional Tech & Transit",
+            {
+                "42003010301": [
+                    "Medium / Regional-Scale Tech / R&D Campus",
+                    "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+                ]
+            },
+        )
+
+        comp = build_scenario_comparison(
+            gdf,
+            snapshots,
+            baseline_name="Community Retail",
+            comparison_names=["Regional Tech & Transit"],
+        )
+        base_port = comp["portfolios"]["Community Retail"]
+        tech_port = comp["portfolios"]["Regional Tech & Transit"]
+
+        for port in (base_port, tech_port):
+            assert 0 < port["total_labor_income"] <= port["total_value_added"]
+            assert port["total_value_added"] <= port["total_economic_output"]
+            assert port["host_tax_municipal"] == port["host_tax_lift"]
+            assert port["total_tax_municipal"] == pytest.approx(port["total_tax_lift"])
+            assert port["total_multi_tier_tax_lift"] == pytest.approx(
+                port["total_tax_federal"]
+                + port["total_tax_state"]
+                + port["total_tax_county"]
+                + port["total_tax_municipal"]
+            )
+            for band_key in (
+                "total_labor_income",
+                "total_value_added",
+                "total_economic_output",
+                "total_multi_tier_tax_lift",
+            ):
+                assert band_key in port["sensitivity_band"]
+
+        # Comparison records & CSV export include new deltas
+        comp_rec = comp["comparison_records"][1]
+        assert comp_rec["delta_total_labor_income"] > 0
+        assert comp_rec["delta_total_value_added"] > 0
+        assert comp_rec["delta_total_economic_output"] > 0
+        assert comp_rec["delta_total_multi_tier_tax_lift"] > 0
+
+        csv_text = export_comparison_csv(comp["comparison_records"])
+        rows = list(csv.DictReader(io.StringIO(csv_text)))
+        assert "delta_total_labor_income" in rows[1]
+        assert "delta_total_multi_tier_tax_lift" in rows[1]
+
+        # JSON bundle preserves new portfolio totals
+        json_bundle = json.loads(export_scenarios_json(gdf, snapshots))
+        totals0 = json_bundle["scenarios"][0]["portfolio_totals"]
+        assert totals0["total_labor_income"] == pytest.approx(base_port["total_labor_income"])
+        assert totals0["total_multi_tier_tax_lift"] == pytest.approx(
+            base_port["total_multi_tier_tax_lift"]
+        )
