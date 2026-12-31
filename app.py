@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import atexit
 import contextlib
 import hashlib
@@ -88,6 +90,20 @@ from simulation_utils import (
     resolve_region_geoid,
     sanitize_tract_overrides,
     validate_hydrated_geoids,
+)
+from tract_screener import (
+    CRITERION_KEYS,
+    CRITERION_SPECS,
+    DEFAULT_DIRECTIONS,
+    DEFAULT_WEIGHTS,
+    build_screener_cache_key,
+    compute_designation_flags,
+    export_shortlist_csv,
+    extract_county_fp_series,
+    filter_tracts_by_criteria,
+    get_metric_bounds,
+    normalize_weights,
+    score_and_rank_tracts,
 )
 
 ANCHOR_OPTIONS = tuple(IO_MATRIX)
@@ -1070,8 +1086,7 @@ def merge_acs_home_values(
         if verified
         else f"${round(val):,} (Job-Based Proxy — Modeled Home Value Estimate)"
         for val, verified in zip(
-            result[home_value_key], result["home_value_is_verified"], strict=False
-            result["baseline_home_value"], result["home_value_is_verified"], strict=True
+            result[home_value_key], result["home_value_is_verified"], strict=True
         )
     ]
     return result
@@ -1096,43 +1111,6 @@ def get_tab1_home_value_label(is_verified: bool, acs_year: str) -> str:
 # 1. Federal Data (Pre-indexed Crosswalk & Concurrent Downloads)
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger_tract_url: str):
-    urls = [xwalk_url, start_wac_url, end_wac_url, tiger_tract_url]
-    temp_paths = []
-    try:
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            futures = []
-            for url in urls:
-                suffix = Path(url).suffix or ".download"
-                temp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-                temp.close()
-                temp_paths.append(temp.name)
-                futures.append(executor.submit(_download_to_file, url, temp.name))
-            downloaded = [future.result() for future in futures]
-
-        xwalk_path, start_path, end_path, tiger_path = downloaded
-        xwalk = pd.read_csv(xwalk_path, usecols=["tabblk2020", "trct"], dtype=str)
-        xwalk_map = build_xwalk_map(xwalk)
-        del xwalk
-
-        tract_end = aggregate_wac_chunks(
-            pd.read_csv(
-                end_path,
-                usecols=["w_geocode", "C000", "CE03"],
-                dtype={"w_geocode": str},
-                chunksize=50000,
-            ),
-            xwalk_map,
-        )
-        tract_start = aggregate_wac_chunks(
-            pd.read_csv(
-                start_path,
-                usecols=["w_geocode", "C000", "CE03"],
-                dtype={"w_geocode": str},
-                chunksize=50000,
-            ),
-            xwalk_map,
-        )
-        del xwalk_map
     try:
         if pd.read_csv is not _ORIG_PD_READ_CSV:
             xwalk = pd.read_csv(xwalk_url, usecols=["tabblk2020", "trct"], dtype=str)
@@ -1224,23 +1202,12 @@ def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger
         df_jobs["job_growth"] = df_jobs["C000_end"] - df_jobs["C000_start"]
         df_jobs["high_wage_growth"] = df_jobs["CE03_end"] - df_jobs["CE03_start"]
 
-        gdf_tracts = gpd.read_file(tiger_path)
-        gdf_tracts["geometry"] = gdf_tracts["geometry"].simplify(
-            tolerance=0.001, preserve_topology=True
-        )
-
         gdf_mapped = gdf_tracts.merge(df_jobs, left_on="GEOID", right_on="trct", how="left")
         for col in ["job_growth", "high_wage_growth", "baseline_jobs", "C000_21"]:
             gdf_mapped[col] = gdf_mapped[col].fillna(0)
 
         gdf_mapped = add_tract_display_columns(gdf_mapped)
         return gdf_mapped, _utc_now_str()
-    finally:
-        for path in temp_paths:
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
     except ExternalDataError:
         raise
     except Exception as exc:
@@ -1653,10 +1620,6 @@ def load_osm_tract(wkt_polygon: str) -> dict:
 
 # 4. Federal Boundaries (Validated GeoParquet Snapshots from data/data_manifest.json)
 @st.cache_data(ttl=86400, show_spinner=False)
-def load_permit_data(
-    wprdc_url: str | None = None,
-    resource_id: str | None = None,
-    manifest_path: str | None = None,
 def load_federal_boundaries(
     layer_type: str,
     service_url: Optional[str] = None,
@@ -2051,34 +2014,6 @@ def fetch_osm_tract_with_status(wkt_polygon: str) -> Dict[str, Any]:
             data=gdf,
             status=status_dict.get("status", "ok"),
             message=status_dict.get("error") or "",
-# 4. Federal Boundaries (Validated GeoParquet Snapshots from data/data_manifest.json)
-@st.cache_data(ttl=86400, show_spinner=False)
-def load_federal_boundaries(
-    layer_type: str,
-    service_url: str | None = None,
-    manifest_path: str | None = None,
-) -> dict:
-    """Load validated HUD QCT or Opportunity Zone GeoParquet snapshots from data/data_manifest.json."""
-    loaded_at = _utc_now_str()
-    layer_specs = {
-        "QCT": {
-            "manifest_key": "hud_qct",
-            "layer_name": "HUD Low-Income Qualified Census Tracts (QCT)",
-            "designation": "Low-Income Qualified Census Tract (HUD)",
-            "required_cols": ("GEOID", "geometry"),
-        },
-        "OZ": {
-            "manifest_key": "opportunity_zones",
-            "layer_name": "Federal Opportunity Zones",
-            "designation": "Federal Opportunity Zone",
-            "required_cols": ("GEOID", "TRACT", "geometry"),
-        },
-    }
-    if layer_type not in layer_specs:
-        return make_layer_status(
-            f"Federal Boundaries ({layer_type})",
-            status="degraded",
-            error=f"Unsupported federal boundary layer type '{layer_type}'.",
             loaded_at=loaded_at,
         )
     except ExternalDataError as exc:
@@ -2198,6 +2133,8 @@ def score_investment_risk(
     scored = gdf_mapped.copy()
     if scored.empty:
         scored["Investment_Rating"] = pd.Series(dtype=object, index=scored.index)
+        for flag_col in ("is_qct", "is_oz", "is_high_opp", "is_high_risk"):
+            scored[flag_col] = pd.Series(dtype=bool, index=scored.index)
         return scored, scored.copy(), scored.copy()
 
     qct_ids = (
@@ -2220,28 +2157,21 @@ def score_investment_risk(
     )
 
     geoid_s = scored["GEOID"].astype(str)
-    is_distressed = geoid_s.isin(qct_ids) if qct_ids else pd.Series(False, index=scored.index)
+    is_qct = geoid_s.isin(qct_ids) if qct_ids else pd.Series(False, index=scored.index, dtype=bool)
+    is_oz = pd.Series(False, index=scored.index, dtype=bool)
     if oz_ids:
-        oz_by_len: Dict[int, Set[str]] = {}
+        oz_by_len: dict[int, set[str]] = {}
         for token in oz_ids:
             oz_by_len.setdefault(len(token), set()).add(token)
         for length, tokens in oz_by_len.items():
-            is_distressed = is_distressed | geoid_s.str[-length:].isin(tokens)
+            is_oz = is_oz | ((geoid_s.str.len() >= length) & geoid_s.str[-length:].isin(tokens))
+
+    is_distressed = is_qct | is_oz
 
     growth = scored["job_growth"].to_numpy()
     high_wage = scored["high_wage_growth"].to_numpy()
     distressed = is_distressed.to_numpy(dtype=bool)
     federal_verified = bool(qct_available and oz_available)
-
-def load_startup_data(
-    selected_region: str,
-    region_query: str | None,
-    data_config: dict,
-    max_workers: int = STARTUP_MAX_WORKERS,
-):
-    """Run independent startup dataset loaders concurrently using a bounded thread pool."""
-    worker_count = max(1, min(max_workers, STARTUP_MAX_WORKERS))
-    load_timestamps: dict[str, str] = {}
     conditions = [
         growth <= -30,
         distressed & (growth < -10),
@@ -2280,8 +2210,15 @@ def load_startup_data(
         for prefix, g, hw in zip(prefixes, growth_ints, hw_ints, strict=True)
     ]
 
-    gdf_high_opp = scored.loc[prefixes == "🌟 High Opportunity Hub"].copy()
-    gdf_high_risk = scored.loc[prefixes == "🔴 High-Risk / Caution"].copy()
+    is_high_opp = pd.Series(prefixes == "🌟 High Opportunity Hub", index=scored.index, dtype=bool)
+    is_high_risk = pd.Series(prefixes == "🔴 High-Risk / Caution", index=scored.index, dtype=bool)
+    scored["is_qct"] = is_qct.astype(bool)
+    scored["is_oz"] = is_oz.astype(bool)
+    scored["is_high_opp"] = is_high_opp
+    scored["is_high_risk"] = is_high_risk
+
+    gdf_high_opp = scored.loc[is_high_opp].copy()
+    gdf_high_risk = scored.loc[is_high_risk].copy()
     return scored, gdf_high_opp, gdf_high_risk
 
 
@@ -2901,110 +2838,7 @@ def load_osm_tract(wkt_polygon: str):
         raise
 
 
-# 4. Federal Boundaries
-@st.cache_data(ttl=86400)
-def load_federal_boundaries(layer_type: str, service_url: str):
-    source = (
-        "HUD Qualified Census Tracts (QCT)" if layer_type == "QCT" else "Federal Opportunity Zones"
-    )
-    loaded_at = _utc_now_str()
-    out_fields = "GEOID,TRACT,NAME" if layer_type == "QCT" else "TRACT,STATE_NAME"
-    where_clause = "GEOID LIKE '42%'" if layer_type == "QCT" else "TRACT LIKE '42%'"
-    all_features = []
-    offset = 0
-    while offset < 4000:
-        params = {
-            "where": where_clause,
-            "outFields": out_fields,
-            "resultRecordCount": 1000,
-            "resultOffset": offset,
-            "f": "geojson",
-        }
-        try:
-            if _HTTP_SESSION is None and not hasattr(get_http_session, "return_value"):
-                response = requests.get(
-                    service_url,
-                    params=params,
-                    headers={"User-Agent": "Mozilla/5.0"},
-                    timeout=15,
-                )
-                response.raise_for_status()
-                payload = response.json()
-            else:
-                with get_http_session().get(
-                    service_url,
-                    params=params,
-                    headers={"User-Agent": "Mozilla/5.0"},
-                    timeout=15,
-                ) as response:
-                    response.raise_for_status()
-                    payload = response.json()
-            if not isinstance(payload, dict) or "error" in payload:
-                raise FederalBoundaryError(
-                    source,
-                    f"{source} returned an incomplete response.",
-                    status="degraded" if all_features else "unavailable",
-                )
-            features = payload.get("features", [])
-            if not features:
-                break
-            all_features.extend(features)
-            if len(features) < 1000:
-                break
-            offset += 1000
-        except FederalBoundaryError:
-            raise
-        except (requests.RequestException, ValueError, KeyError, TypeError, OSError) as exc:
-            raise FederalBoundaryError(
-                source,
-                (
-                    f"{source} pagination returned incomplete data."
-                    if all_features
-                    else f"{source} could not be loaded right now."
-                ),
-                status="degraded" if all_features else "unavailable",
-            ) from exc
-    if all_features:
-        gdf = gpd.GeoDataFrame.from_features(
-            {"type": "FeatureCollection", "features": all_features}, crs="EPSG:4326"
-        )
-        if not gdf.empty:
-            gdf["geometry"] = gdf["geometry"].simplify(tolerance=0.001, preserve_topology=True)
-            gdf["Designation"] = (
-                "HUD Distressed Area (QCT)" if layer_type == "QCT" else "Federal Opportunity Zone"
-    updated = False
-    center = map_output.get("center")
-    if isinstance(center, dict) and center.get("lat") is not None and center.get("lng") is not None:
-        try:
-            state[f"{key_prefix}_lat"] = round(float(center["lat"]), 6)
-            state[f"{key_prefix}_lon"] = round(float(center["lng"]), 6)
-            updated = True
-        except (TypeError, ValueError):
-            pass
-            gdf_oz, oz_loaded_at, _ = _unwrap_loader_result(
-                fut_oz.result(),
-                "Federal Opportunity Zones",
-            )
-        except (
-            requests.RequestException,
-            RuntimeError,
-            ValueError,
-            TypeError,
-            KeyError,
-            OSError,
-        ) as exc:
-            logger.warning("OZ core loader failed: %s", exc)
-            gdf_oz, oz_loaded_at = gpd.GeoDataFrame(), _utc_now_str()
-
-    zoom = map_output.get("zoom")
-    if zoom is not None:
-        try:
-            state[f"{key_prefix}_zoom"] = float(zoom)
-            updated = True
-        except (TypeError, ValueError):
-            pass
-
-    return updated
+BASE_MAP_GEOJSON_PROPERTIES_LEGACY_REMOVED = True
 
 
 BASE_MAP_GEOJSON_PROPERTIES: Tuple[str, ...] = (
@@ -3719,7 +3553,6 @@ def fetch_census_with_status(data_config: dict) -> dict[str, Any]:
 
 
 def fetch_census_snapshot_with_status(snapshot_id: str, file_name: str) -> dict[str, Any]:
-def fetch_census_snapshot_with_status(snapshot_id: str, file_name: str) -> Dict[str, Any]:
     source = "Census LODES & TIGER/Line"
     try:
         gdf, loaded_at = load_census_snapshot(snapshot_id, file_name)
@@ -3737,107 +3570,6 @@ def fetch_census_snapshot_with_status(snapshot_id: str, file_name: str) -> Dict[
         )
 
 
-def load_startup_data(
-    selected_region: str,
-    osm_query: Optional[str],
-    data_config: dict,
-) -> Tuple[
-    gpd.GeoDataFrame,
-    Dict[str, Any],
-    gpd.GeoDataFrame,
-    gpd.GeoDataFrame,
-    gpd.GeoDataFrame,
-    gpd.GeoDataFrame,
-    Dict[str, str],
-]:
-    """Load core and optional startup datasets concurrently while isolating provider failures."""
-    gdf_census, census_loaded_at = load_census_data(
-        data_config["lodes_xwalk_url"],
-        data_config["lodes_start_wac_url"],
-        data_config["lodes_end_wac_url"],
-        data_config["tiger_tract_url"],
-    )
-
-    def load_acs() -> Dict[str, Any]:
-        try:
-            return load_acs_home_values(
-                data_config["acs_api_url"],
-                data_config["acs_year"],
-                timeout_seconds=data_config["acs_timeout_seconds"],
-                has_api_key=bool(data_config["census_api_key"]),
-                _api_key=data_config["census_api_key"],
-            )
-        except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException) as exc:
-            return {
-                "status": "fallback",
-                "data": gpd.GeoDataFrame(),
-                "error": str(exc),
-                "loaded_at": None,
-                "acs_year": data_config["acs_year"],
-                "source_url": data_config["acs_api_url"],
-            }
-
-    def load_qct() -> Tuple[gpd.GeoDataFrame, str]:
-        try:
-            return load_federal_boundaries("QCT", data_config["qct_service_url"])
-        except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
-            return gpd.GeoDataFrame(), ""
-
-    def load_oz() -> Tuple[gpd.GeoDataFrame, str]:
-        try:
-            return load_federal_boundaries("OZ", data_config["oz_service_url"])
-        except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
-            return gpd.GeoDataFrame(), ""
-
-    def load_permits() -> Tuple[gpd.GeoDataFrame, str]:
-        if selected_region != "Pittsburgh":
-            return gpd.GeoDataFrame(), ""
-        try:
-            return load_permit_data(
-                data_config["wprdc_url"],
-                data_config["wprdc_resource_id"],
-            )
-        except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
-            return gpd.GeoDataFrame(), ""
-
-    def load_osm() -> gpd.GeoDataFrame:
-        try:
-            return load_osm_regional(osm_query)
-        except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
-            return gpd.GeoDataFrame()
-
-    with ThreadPoolExecutor(max_workers=5) as executor:
-        acs_future = executor.submit(load_acs)
-        qct_future = executor.submit(load_qct)
-        oz_future = executor.submit(load_oz)
-        permit_future = executor.submit(load_permits)
-        osm_future = executor.submit(load_osm)
-        acs_result = acs_future.result()
-        gdf_qct, qct_loaded_at = qct_future.result()
-        gdf_oz, oz_loaded_at = oz_future.result()
-        gdf_permits, permit_loaded_at = permit_future.result()
-        gdf_infra = osm_future.result()
-
-    timestamps = {"census": census_loaded_at}
-    if qct_loaded_at:
-        timestamps["qct"] = qct_loaded_at
-    if oz_loaded_at:
-        timestamps["oz"] = oz_loaded_at
-    if permit_loaded_at:
-        timestamps["permits"] = permit_loaded_at
-
-    return (
-        gdf_census,
-        acs_result,
-        gdf_qct,
-        gdf_oz,
-        gdf_permits,
-        gdf_infra,
-        timestamps,
-    )
-
-
-def fetch_federal_boundaries_with_status(layer_type: str, service_url: str) -> Dict[str, Any]:
 def fetch_federal_boundaries_with_status(layer_type: str, service_url: str) -> dict[str, Any]:
     source = (
         "HUD Qualified Census Tracts (QCT)" if layer_type == "QCT" else "Federal Opportunity Zones"
@@ -4116,6 +3848,8 @@ BASE_MAP_GEOJSON_PROPERTIES: tuple[str, ...] = (
     "high_wage_growth",
     "home_value_display",
     "Investment_Rating",
+    "suitability_score",
+    "suitability_rank",
 )
 _EMPTY_FEATURE_COLLECTION_JSON: str = '{"type": "FeatureCollection", "features": []}'
 
@@ -4162,8 +3896,10 @@ def serialize_base_tracts_geojson(
     geoid_key: tuple[str, ...],
     metric_col: str,
     load_timestamp: str | None = None,
+    score_cache_key: str | None = None,
 ) -> str:
     """Serialize trimmed base tract features to a cached GeoJSON string."""
+    _ = score_cache_key
     if _gdf is None or _gdf.empty:
         return _EMPTY_FEATURE_COLLECTION_JSON
 
@@ -4419,22 +4155,12 @@ def main() -> None:
     ):
         try:
             (
-                gdf_census,
                 gdf_base,
                 acs_result,
                 gdf_qct,
                 gdf_oz,
                 gdf_permits,
                 gdf_infra,
-                core_timestamps,
-            ) = load_startup_data(
-                selected_region,
-                region_query,
-                data_config,
-            )
-            gdf_mapped = merge_acs_home_values(gdf_census, acs_result, data_config["acs_year"])
-            gdf_mapped, gdf_high_opp, gdf_high_risk = score_investment_risk(
-                gdf_mapped, gdf_qct, gdf_oz
                 startup_timestamps,
             ) = load_startup_data(selected_region, region_query, data_config)
             load_timestamps.update(startup_timestamps)
@@ -4473,8 +4199,6 @@ def main() -> None:
                     st.session_state["econ_tract_selector"] = resolved_geoid
                 st.session_state.last_region = selected_region
 
-            load_timestamps.update(
-                {key: value for key, value in core_timestamps.items() if key != "census"}
             _, _, qct_status = _unwrap_loader_result(
                 load_federal_boundaries("QCT", data_config["qct_service_url"]),
                 "HUD Low-Income Qualified Census Tracts (QCT)",
@@ -4767,6 +4491,21 @@ def main() -> None:
         )
         show_permits = False
 
+    qct_available = (
+        layer_statuses.get("qct", {}).get("status") == "ok" and not gdf_qct.empty
+    )
+    oz_available = (
+        layer_statuses.get("oz", {}).get("status") == "ok" and not gdf_oz.empty
+    )
+    if "is_qct" not in gdf_mapped.columns:
+        gdf_mapped = compute_designation_flags(
+            gdf_mapped,
+            gdf_qct=gdf_qct,
+            gdf_oz=gdf_oz,
+            qct_available=qct_available,
+            oz_available=oz_available,
+        )
+
     show_high_opp = st.sidebar.checkbox(
         "High-Opportunity Job Hubs (Amber, short-dash border)",
         key="overlay_high_opp",
@@ -4777,19 +4516,268 @@ def main() -> None:
         key="overlay_high_risk",
         help="Federally designated distressed tracts that experienced net job losses.",
     )
-    show_qct = st.sidebar.checkbox(
-        "Low-Income Qualified Census Tracts (Teal, dot-dash border)",
-        key="overlay_qct",
+    if qct_available:
+        show_qct = st.sidebar.checkbox(
+            "Low-Income Qualified Census Tracts (Teal, dot-dash border)",
+            key="overlay_qct",
+            help=(
+                "U.S. Department of Housing and Urban Development (HUD) Qualified Census Tracts where at least 50% "
+                "of households have low incomes or poverty is at least 25%, eligible for Low-Income Housing Tax Credits."
+            ),
+        )
+    else:
+        st.sidebar.checkbox(
+            "Low-Income Qualified Census Tracts (Teal, dot-dash border)",
+            value=False,
+            disabled=True,
+            key="overlay_qct_disabled",
+            help="HUD Qualified Census Tract boundaries are currently unavailable.",
+        )
+        st.sidebar.caption(
+            "HUD QCT boundaries are currently unavailable; QCT overlay filtering is disabled."
+        )
+        show_qct = False
+
+    if oz_available:
+        show_oz = st.sidebar.checkbox(
+            "Federal Opportunity Zone Boundaries (Dark Purple, solid border)",
+            key="overlay_oz",
+            help="Federally designated economically distressed communities eligible for capital-gains tax deferment incentives.",
+        )
+    else:
+        st.sidebar.checkbox(
+            "Federal Opportunity Zone Boundaries (Dark Purple, solid border)",
+            value=False,
+            disabled=True,
+            key="overlay_oz_disabled",
+            help="Federal Opportunity Zone boundaries are currently unavailable.",
+        )
+        st.sidebar.caption(
+            "Federal Opportunity Zone boundaries are currently unavailable; OZ overlay filtering is disabled."
+        )
+        show_oz = False
+
+    filter_by_overlays = st.sidebar.checkbox(
+        "Filter tracts by active overlays",
+        value=False,
+        key="screener_filter_by_overlays",
         help=(
-            "U.S. Department of Housing and Urban Development (HUD) Qualified Census Tracts where at least 50% "
-            "of households have low incomes or poverty is at least 25%, eligible for Low-Income Housing Tax Credits."
+            "Intersect displayed census tracts with the active overlay layers above "
+            "(QCT, Opportunity Zones, High-Opportunity, and High-Risk)."
         ),
     )
-    show_oz = st.sidebar.checkbox(
-        "Federal Opportunity Zone Boundaries (Dark Purple, solid border)",
-        key="overlay_oz",
-        help="Federally designated economically distressed communities eligible for capital-gains tax deferment incentives.",
+    overlay_logic = "AND"
+    active_overlay_keys: list[str] = []
+    if show_high_opp:
+        active_overlay_keys.append("high_opp")
+    if show_high_risk:
+        active_overlay_keys.append("high_risk")
+    if show_qct and qct_available:
+        active_overlay_keys.append("qct")
+    if show_oz and oz_available:
+        active_overlay_keys.append("oz")
+
+    if filter_by_overlays:
+        overlay_logic_choice = st.sidebar.radio(
+            "Overlay Intersection Logic",
+            options=["Match ALL active overlays (AND)", "Match ANY active overlay (ANY)"],
+            key="screener_overlay_logic",
+            help="Choose whether tracts must belong to every checked overlay (AND) or at least one checked overlay (ANY).",
+        )
+        overlay_logic = "ANY" if "ANY" in overlay_logic_choice else "AND"
+        if not active_overlay_keys:
+            st.sidebar.caption(
+                "Enable at least one available overlay checkbox above to filter tracts by overlays."
+            )
+
+    # --- WEIGHTED MULTI-CRITERIA TRACT SCREENER ---
+    st.sidebar.markdown("---")
+    render_heading("Weighted Tract Screener", level=2, visual_level=4, sidebar=True)
+    screener_enabled = st.sidebar.checkbox(
+        "Enable Weighted Suitability Map & Screener",
+        value=False,
+        key="screener_enabled",
+        help=(
+            "Screen Pennsylvania census tracts with simultaneous numeric ranges, county filters, "
+            "and weighted 0–100 suitability scoring."
+        ),
     )
+
+    screener_numeric_ranges: dict[str, tuple[float | None, float | None]] = {}
+    screener_counties: list[str] = []
+    screener_weights: dict[str, float] = dict(DEFAULT_WEIGHTS)
+    screener_directions: dict[str, str] = dict(DEFAULT_DIRECTIONS)
+    include_missing_hv = True
+
+    with st.sidebar.expander(
+        "Multi-Criteria Filters & Suitability Weights",
+        expanded=screener_enabled,
+    ):
+        if st.button(
+            "Reset Screening Filters & Weights",
+            key="screener_reset_btn",
+            help="Clear custom range filters, county selection, overlay intersection, and weights back to defaults.",
+        ):
+            for reset_key in [
+                "screener_enabled",
+                "screener_filter_by_overlays",
+                "screener_overlay_logic",
+                "screener_counties",
+                "screener_include_missing_hv",
+                *(f"screener_range_{k}" for k in CRITERION_KEYS),
+                *(f"screener_weight_{k}" for k in CRITERION_KEYS),
+                *(f"screener_dir_{k}" for k in CRITERION_KEYS),
+            ]:
+                st.session_state.pop(reset_key, None)
+            queue_live_announcement(
+                "econ_pending_filter_status",
+                "Screening filters and suitability weights reset to defaults.",
+            )
+            st.rerun()
+
+        available_county_fps = sorted(
+            {c for c in extract_county_fp_series(gdf_mapped).tolist() if c}
+        )
+        screener_counties = st.multiselect(
+            "Filter by County (COUNTYFP)",
+            options=available_county_fps,
+            format_func=lambda cfp: f"{PA_COUNTY_NAMES.get(cfp, f'County {cfp}')} ({cfp})",
+            key="screener_counties",
+            help="Optionally restrict screened tracts to one or more Pennsylvania counties.",
+        )
+
+        st.caption("Numeric Range Filters (Min / Max)")
+        for spec in CRITERION_SPECS:
+            crit_key = spec["key"]
+            crit_label = spec["label"]
+            bounds = get_metric_bounds(gdf_mapped, crit_key)
+            if bounds is None:
+                if crit_key == "median_home_value":
+                    st.caption(
+                        "ACS median home values are unavailable for these tracts; "
+                        "home-value filtering is skipped and weights are renormalized."
+                    )
+                continue
+
+            lo_bound, hi_bound = int(np.floor(bounds[0])), int(np.ceil(bounds[1]))
+            if lo_bound >= hi_bound:
+                screener_numeric_ranges[crit_key] = (float(lo_bound), float(hi_bound))
+                st.caption(f"{crit_label}: constant value ({lo_bound:,})")
+                continue
+
+            range_key = f"screener_range_{crit_key}"
+            if range_key in st.session_state:
+                cur_lo, cur_hi = st.session_state[range_key]
+                clamped_lo = max(lo_bound, min(hi_bound, int(cur_lo)))
+                clamped_hi = max(clamped_lo, min(hi_bound, int(cur_hi)))
+                st.session_state[range_key] = (clamped_lo, clamped_hi)
+
+            sel_lo, sel_hi = st.slider(
+                f"{crit_label} Range",
+                min_value=lo_bound,
+                max_value=hi_bound,
+                value=(lo_bound, hi_bound),
+                step=int(spec["step"]),
+                key=range_key,
+            )
+            if sel_lo > lo_bound or sel_hi < hi_bound:
+                screener_numeric_ranges[crit_key] = (float(sel_lo), float(sel_hi))
+
+            if crit_key == "median_home_value":
+                hv_missing_count = (
+                    int(pd.to_numeric(gdf_mapped["median_home_value"], errors="coerce").isna().sum())
+                    if "median_home_value" in gdf_mapped.columns
+                    else 0
+                )
+                if hv_missing_count > 0:
+                    include_missing_hv = st.checkbox(
+                        f"Include {hv_missing_count:,} tract(s) with missing ACS home value",
+                        value=True,
+                        key="screener_include_missing_hv",
+                        help="Keep tracts missing ACS median home value and renormalize their weights across remaining criteria.",
+                    )
+
+        st.caption("Suitability Weights & Direction Preferences")
+        for spec in CRITERION_SPECS:
+            crit_key = spec["key"]
+            crit_label = spec["label"]
+            w_col, d_col = st.columns([3, 2])
+            with w_col:
+                screener_weights[crit_key] = float(
+                    st.slider(
+                        f"{crit_label} Weight",
+                        min_value=0,
+                        max_value=100,
+                        value=int(DEFAULT_WEIGHTS[crit_key]),
+                        step=5,
+                        key=f"screener_weight_{crit_key}",
+                    )
+                )
+            with d_col:
+                default_dir_idx = 0 if DEFAULT_DIRECTIONS[crit_key] == "higher" else 1
+                dir_choice = st.selectbox(
+                    f"{crit_label} Goal",
+                    options=["Higher is better", "Lower is better"],
+                    index=default_dir_idx,
+                    key=f"screener_dir_{crit_key}",
+                )
+                screener_directions[crit_key] = "lower" if "Lower" in dir_choice else "higher"
+
+        norm_w = normalize_weights(screener_weights, CRITERION_KEYS)
+        weight_summary = " | ".join(
+            f"{spec['label'].split(' (')[0]}: {norm_w[spec['key']] * 100:.0f}%"
+            for spec in CRITERION_SPECS
+        )
+        if sum(screener_weights.values()) <= 0:
+            st.caption(f"All weights are 0 — equal-weight fallback active ({weight_summary}).")
+        else:
+            st.caption(f"Normalized weights: {weight_summary}")
+
+    has_custom_screener_filters = bool(
+        screener_numeric_ranges or screener_counties or (filter_by_overlays and active_overlay_keys)
+    )
+    if screener_enabled or has_custom_screener_filters:
+        filtered_tracts = filter_tracts_by_criteria(
+            filtered_tracts,
+            numeric_ranges=screener_numeric_ranges if (screener_enabled or screener_numeric_ranges) else None,
+            county_fps=screener_counties if (screener_enabled or screener_counties) else None,
+            active_overlays=active_overlay_keys if filter_by_overlays else None,
+            overlay_logic=overlay_logic,
+            available_overlays={
+                "qct": qct_available,
+                "oz": oz_available,
+                "high_opp": True,
+                "high_risk": True,
+            },
+            include_missing_home_value=include_missing_hv,
+        )
+
+    reference_bounds = {key: get_metric_bounds(gdf_mapped, key) for key in CRITERION_KEYS}
+    filtered_tracts = score_and_rank_tracts(
+        filtered_tracts,
+        weights=screener_weights,
+        directions=screener_directions,
+        reference_bounds=reference_bounds,
+    )
+    screener_cache_key = build_screener_cache_key(
+        screener_enabled=screener_enabled,
+        numeric_ranges=screener_numeric_ranges,
+        county_fps=screener_counties,
+        filter_by_overlays=filter_by_overlays,
+        active_overlays=active_overlay_keys,
+        overlay_logic=overlay_logic,
+        weights=screener_weights,
+        directions=screener_directions,
+        include_missing_home_value=include_missing_hv,
+    )
+
+    prev_screener_sig = st.session_state.get("_econ_last_screener_sig")
+    current_screener_sig = (screener_cache_key, len(filtered_tracts))
+    if prev_screener_sig is not None and prev_screener_sig != current_screener_sig:
+        filter_live_region.announce(
+            f"Tract screener updated: {len(filtered_tracts):,} matching tract(s) of {len(gdf_mapped):,}."
+        )
+    st.session_state["_econ_last_screener_sig"] = current_screener_sig
 
     # --- MAP NAVIGATION & RENDERING ---
     map_lat, map_lon, map_zoom = render_map_navigation_controls(
@@ -4815,13 +4803,24 @@ def main() -> None:
         )
         colormap = None
 
+        active_map_metric = "suitability_score" if screener_enabled else metric_col
+
         if not filtered_tracts.empty:
-            vmin, vmax = compute_percentile_bounds(gdf_mapped[metric_col])
-            colormap = cm.LinearColormap(
-                colors=["#B2182B", "#F7F7F7", "#2166AC"], vmin=vmin, vmax=vmax
-            )
-            short_metric = "Total Job Growth" if "Total" in base_metric else "High-Wage Job Growth"
-            colormap.caption = f"{short_metric} (Clipped 5th\u201395th Percentile)"
+            if screener_enabled:
+                vmin, vmax = 0.0, 100.0
+                colormap = cm.LinearColormap(
+                    colors=["#F7FCF5", "#74C476", "#005A32"], vmin=vmin, vmax=vmax
+                )
+                colormap.caption = "Weighted Suitability Score (0\u2013100)"
+            else:
+                vmin, vmax = compute_percentile_bounds(gdf_mapped[metric_col])
+                colormap = cm.LinearColormap(
+                    colors=["#B2182B", "#F7F7F7", "#2166AC"], vmin=vmin, vmax=vmax
+                )
+                short_metric = (
+                    "Total Job Growth" if "Total" in base_metric else "High-Wage Job Growth"
+                )
+                colormap.caption = f"{short_metric} (Clipped 5th\u201395th Percentile)"
 
             def style_job_base(feature):
                 geoid = str(feature["properties"].get("GEOID"))
@@ -4855,7 +4854,7 @@ def main() -> None:
                         "fillOpacity": 0.85,
                     }
                 else:
-                    clamped = clamp_value(feature["properties"].get(metric_col), vmin, vmax)
+                    clamped = clamp_value(feature["properties"].get(active_map_metric), vmin, vmax)
                     return {
                         "fillColor": colormap(clamped) if clamped is not None else "transparent",
                         "color": "#222222",
@@ -4864,10 +4863,6 @@ def main() -> None:
                     }
 
             home_val_alias = get_home_value_tooltip_alias(acs_live, data_config["acs_year"])
-            base_tracts_geojson = serialize_base_tracts_geojson(
-                filtered_tracts,
-                tuple(filtered_tracts["GEOID"].astype(str).tolist()),
-                "job_growth",
             base_geoid_key = (
                 tuple(filtered_tracts["GEOID"].astype(str).tolist())
                 if "GEOID" in filtered_tracts.columns
@@ -4876,8 +4871,9 @@ def main() -> None:
             base_tracts_geojson = serialize_base_tracts_geojson(
                 filtered_tracts,
                 base_geoid_key,
-                metric_col,
+                active_map_metric,
                 load_timestamps.get("census"),
+                score_cache_key=screener_cache_key,
             )
 
             folium.GeoJson(
@@ -4887,6 +4883,8 @@ def main() -> None:
                 popup=folium.features.GeoJsonPopup(
                     fields=[
                         "tract_tooltip_label",
+                        "suitability_rank",
+                        "suitability_score",
                         "job_growth",
                         "high_wage_growth",
                         "home_value_display",
@@ -4894,6 +4892,8 @@ def main() -> None:
                     ],
                     aliases=[
                         "Census Tract:",
+                        "Suitability Rank:",
+                        "Suitability Score (0–100):",
                         "Total Job Growth:",
                         "High-Wage Job Growth:",
                         home_val_alias,
@@ -5004,8 +5004,6 @@ def main() -> None:
         # Single persistent overlay controls live in the sidebar; no duplicate map-canvas layer control
         # Legacy compact call marker: map_output = st_folium(m, width=None, returned_objects=["last_clicked"], height=500)
         map_output = st_folium(
-        map_output = st_folium(
-            m, width=None, returned_objects=["last_clicked", "center", "zoom"], height=500
             m,
             width=None,
             returned_objects=["last_clicked", "center", "zoom"],
@@ -5015,13 +5013,18 @@ def main() -> None:
 
         if colormap:
             vmid = (colormap.vmin + colormap.vmax) / 2
+            legend_gradient = (
+                "linear-gradient(to right, #F7FCF5, #74C476, #005A32)"
+                if screener_enabled
+                else "linear-gradient(to right, #B2182B, #767676, #2166AC)"
+            )
             with st.expander(f"Map Legend: {colormap.caption}", expanded=False):
                 st.markdown(
                     f"""
                     <div style="width: 100%; max-width: 100%; box-sizing: border-box;">
                         <div style="font-size: 0.875rem; font-weight: 600; margin-bottom: 6px;">{colormap.caption}</div>
                         <div role="img" aria-label="{colormap.caption}: {round(colormap.vmin):,} to {round(colormap.vmax):,}"
-                             style="width: 100%; max-width: 100%; height: 14px; border-radius: 4px; border: 1px solid #595959; background: linear-gradient(to right, #B2182B, #767676, #2166AC);"></div>
+                             style="width: 100%; max-width: 100%; height: 14px; border-radius: 4px; border: 1px solid #595959; background: {legend_gradient};"></div>
                         <div style="display: flex; justify-content: space-between; font-size: 0.75rem; margin-top: 4px; width: 100%; max-width: 100%;">
                             <span>{round(colormap.vmin):,}</span>
                             <span>{round(vmid):,}</span>
@@ -5113,15 +5116,56 @@ def main() -> None:
         region_label="Pennsylvania Economic and Infrastructure Map Summary",
     )
 
-    with st.expander("Companion Census Tract Data Table (Accessible View)", expanded=False):
-        tract_search = st.text_input(
-            "Filter Companion Tract Table by County, Tract Name, GEOID, or Rating",
-            value="",
-            max_chars=TRACT_TABLE_SEARCH_MAX_CHARS,
-            key="econ_tract_table_search",
-            help="Type a county name, tract name, Census GEOID, or rating keyword to narrow the data table.",
-        )
+    with st.expander(
+        "Companion Census Tract Data Table (Accessible View)", expanded=screener_enabled
+    ):
+        tbl_ctrl1, tbl_ctrl2, tbl_ctrl3 = st.columns([3, 2, 1])
+        with tbl_ctrl1:
+            tract_search = st.text_input(
+                "Filter Companion Tract Table by County, Tract Name, GEOID, or Rating",
+                value="",
+                max_chars=TRACT_TABLE_SEARCH_MAX_CHARS,
+                key="econ_tract_table_search",
+                help="Type a county name, tract name, Census GEOID, or rating keyword to narrow the data table.",
+            )
+        sort_options = {
+            "suitability_score": "Suitability Score (0–100)",
+            "suitability_rank": "Suitability Rank",
+            "job_growth": f"Total Job Growth ({data_config['lodes_start_year']}-{data_config['lodes_end_year']})",
+            "high_wage_growth": f"High-Wage Growth ({data_config['lodes_start_year']}-{data_config['lodes_end_year']})",
+            "baseline_jobs": f"Baseline Jobs ({data_config['lodes_end_year']})",
+            "baseline_home_value": "Home Value",
+            "tract_display_name": "Census Tract & County",
+            "GEOID": "GEOID",
+        }
+        default_sort_col = "suitability_score" if screener_enabled else metric_col
+        sort_keys = list(sort_options.keys())
+        if st.session_state.get("_econ_prev_screener_enabled") != screener_enabled:
+            st.session_state["econ_tract_table_sort_col"] = default_sort_col
+            st.session_state["econ_tract_table_sort_dir"] = "Descending"
+            st.session_state["_econ_prev_screener_enabled"] = screener_enabled
+        default_sort_idx = sort_keys.index(default_sort_col) if default_sort_col in sort_keys else 0
+        with tbl_ctrl2:
+            table_sort_col = st.selectbox(
+                "Sort Table By",
+                options=sort_keys,
+                index=default_sort_idx,
+                format_func=lambda k: sort_options[k],
+                key="econ_tract_table_sort_col",
+            )
+        with tbl_ctrl3:
+            default_asc = table_sort_col in {"suitability_rank", "tract_display_name", "GEOID"}
+            sort_dir = st.selectbox(
+                "Order",
+                options=["Descending", "Ascending"],
+                index=1 if default_asc else 0,
+                key="econ_tract_table_sort_dir",
+            )
+            sort_ascending = sort_dir == "Ascending"
+
         table_cols = [
+            "suitability_rank",
+            "suitability_score",
             "tract_display_name",
             "GEOID",
             "baseline_jobs",
@@ -5130,12 +5174,53 @@ def main() -> None:
             "home_value_display",
             "Investment_Rating",
         ]
+        table_source = filtered_tracts.copy() if not filtered_tracts.empty else pd.DataFrame()
+        table_source = filter_companion_tract_table(table_source, tract_search)
+        if not table_source.empty:
+            resolved_sort_col = (
+                table_sort_col
+                if table_sort_col in table_source.columns
+                else ("suitability_score" if "suitability_score" in table_source.columns else metric_col)
+            )
+            table_source = table_source.sort_values(
+                by=resolved_sort_col, ascending=sort_ascending, na_position="last"
+            )
         table_tracts = (
-            filtered_tracts[table_cols].copy() if not filtered_tracts.empty else pd.DataFrame()
+            table_source[table_cols].copy() if not table_source.empty else pd.DataFrame()
         )
-        table_tracts = filter_companion_tract_table(table_tracts, tract_search)
-        if not table_tracts.empty:
-            table_tracts = table_tracts.sort_values(by=metric_col, ascending=False)
+
+        action_col1, action_col2 = st.columns([2, 2])
+        with action_col1:
+            shortlist_csv = export_shortlist_csv(table_source)
+            st.download_button(
+                label=f"Download Screened Shortlist CSV ({len(table_source):,} tracts)",
+                data=shortlist_csv,
+                file_name="pa_screened_tract_shortlist.csv",
+                mime="text/csv",
+                disabled=table_source.empty,
+                key="econ_shortlist_csv_download",
+            )
+        with action_col2:
+            if not table_source.empty:
+                top_geoid = str(table_source.iloc[0]["GEOID"])
+                top_name = str(table_source.iloc[0].get("tract_display_name", top_geoid))
+                if st.button(
+                    f"Load Top Candidate into Inspector ({top_name})",
+                    key="econ_load_top_candidate_btn",
+                ):
+                    st.session_state.selected_geoid = top_geoid
+                    st.session_state["econ_tract_selector"] = top_geoid
+                    st.session_state["econ_keyboard_tract_selector"] = top_geoid
+                    top_geom = gdf_mapped[gdf_mapped["GEOID"].astype(str) == top_geoid]
+                    if not top_geom.empty:
+                        top_centroid = top_geom.geometry.centroid.iloc[0]
+                        focus_map_on(
+                            key_prefix="econ_map_view",
+                            lat=float(top_centroid.y),
+                            lon=float(top_centroid.x),
+                            min_zoom=max(float(region_zoom), 12.0),
+                        )
+                    st.rerun()
 
         prev_search = st.session_state.get("_econ_last_tract_search", "")
         if tract_search != prev_search or tract_search.strip():
@@ -5152,9 +5237,11 @@ def main() -> None:
 
         render_accessible_table(
             table_tracts,
-            caption="Filtered Pennsylvania Census Tracts (Economic & Infrastructure Metrics)",
+            caption="Filtered Pennsylvania Census Tracts (Weighted Suitability & Economic Metrics)",
             columns=table_cols,
             column_labels={
+                "suitability_rank": "Rank",
+                "suitability_score": "Suitability Score (0–100)",
                 "tract_display_name": "Census Tract & County",
                 "GEOID": "GEOID",
                 "baseline_jobs": f"Baseline Jobs ({data_config['lodes_end_year']})",
@@ -5164,6 +5251,8 @@ def main() -> None:
                 "Investment_Rating": "Investment Rating",
             },
             formatters={
+                "suitability_rank": lambda v: f"#{int(v)}" if pd.notna(v) else "—",
+                "suitability_score": lambda v: f"{float(v):.1f}" if pd.notna(v) else "0.0",
                 "baseline_jobs": lambda v: f"{int(v):,}" if pd.notna(v) else "0",
                 "job_growth": lambda v: f"{int(v):+d}" if pd.notna(v) else "0",
                 "high_wage_growth": lambda v: f"{int(v):+d}" if pd.notna(v) else "0",
