@@ -95,8 +95,8 @@ OSM_TAGS: dict[str, list[str]] = {
     "healthcare": ["hospital", "clinic", "center"],
 }
 OSM_OVERPASS_ENDPOINTS: tuple[str, ...] = (
+    "https://overpass.private.coffee/api/interpreter",
     "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
     "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 )
 PA_OSM_BBOX_TILES: tuple[tuple[float, float, float, float], ...] = (
