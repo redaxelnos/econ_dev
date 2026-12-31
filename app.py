@@ -4303,7 +4303,7 @@ def _render_shareable_link_strip(
         <span id="copy-link-label">Copy Shareable Link</span>
       </button>
     </div>
-    <p class="strip-caption">URL stays synced with your active region, tract, and anchors</p>
+    <p class="strip-caption">URL stays synced with your active region, tract, anchors, calibration overrides, and sensitivity toggle</p>
     <span id="copy-status" class="sr-only" aria-live="polite"></span>
   </div>
   <script>
@@ -4382,6 +4382,8 @@ def main() -> None:
             st.session_state["econ_base_metric"] = hydrated["base_metric"]
             st.session_state["selected_geoid"] = hydrated["selected_geoid"]
             st.session_state["tract_modifications"] = hydrated["tract_modifications"]
+            st.session_state["tract_input_overrides"] = hydrated["tract_input_overrides"]
+            st.session_state["show_sensitivity_band"] = bool(hydrated["show_sensitivity_band"])
             st.session_state["last_region"] = hydrated["selected_region"]
 
     selected_region = st.sidebar.selectbox(
@@ -4448,13 +4450,20 @@ def main() -> None:
             valid_geoids = set(gdf_mapped["GEOID"].astype(str)) if not gdf_mapped.empty else set()
 
             if st.session_state.get("_url_geoid_validation_pending") and valid_geoids:
-                validated_geoid, validated_mods, geoid_warnings = validate_hydrated_geoids(
+                (
+                    validated_geoid,
+                    validated_mods,
+                    validated_overrides,
+                    geoid_warnings,
+                ) = validate_hydrated_geoids(
                     selected_geoid=str(st.session_state.selected_geoid),
                     tract_modifications=st.session_state.tract_modifications,
                     valid_geoids=valid_geoids,
                     geoid_from_url=bool(st.session_state.get("_url_geoid_from_url")),
+                    tract_input_overrides=st.session_state.tract_input_overrides,
                 )
                 st.session_state.tract_modifications = validated_mods
+                st.session_state.tract_input_overrides = validated_overrides
                 if validated_geoid is not None:
                     st.session_state.selected_geoid = validated_geoid
                 if geoid_warnings:
@@ -4658,6 +4667,8 @@ def main() -> None:
         analysis_mode=analysis_mode,
         base_metric=base_metric,
         tract_modifications=st.session_state.tract_modifications,
+        tract_input_overrides=st.session_state.tract_input_overrides,
+        show_sensitivity_band=bool(st.session_state.show_sensitivity_band),
     )
     _sync_scenario_query_params(url_state["params"])
 
@@ -5608,11 +5619,28 @@ def main() -> None:
                     )
 
                 if load_snap_clicked:
-                    loaded_mods = load_scenario_snapshot(
-                        st.session_state.scenario_snapshots, selected_snapshot
+                    loaded_state = load_scenario_snapshot(
+                        st.session_state.scenario_snapshots,
+                        selected_snapshot,
+                        include_overrides=True,
                     )
-                    if loaded_mods is not None:
+                    if loaded_state is not None:
+                        loaded_mods, loaded_overrides = loaded_state
                         st.session_state.tract_modifications = loaded_mods
+                        st.session_state.tract_input_overrides = loaded_overrides
+                        for state_key in list(st.session_state.keys()):
+                            if isinstance(state_key, str) and state_key.startswith(
+                                (
+                                    "cal_capex_",
+                                    "cal_direct_",
+                                    "cal_mult_",
+                                    "cal_local_cap_",
+                                    "cal_sens_toggle_",
+                                    "_sim_anchors_synced_",
+                                    "sim_anchors_",
+                                )
+                            ):
+                                st.session_state.pop(state_key, None)
                         valid_geoids = set(gdf_mapped["GEOID"].astype(str))
                         if primary_geoid not in loaded_mods:
                             for g in sorted(loaded_mods.keys()):
@@ -5956,6 +5984,8 @@ def main() -> None:
             analysis_mode=analysis_mode,
             base_metric=base_metric,
             tract_modifications=st.session_state.tract_modifications,
+            tract_input_overrides=st.session_state.tract_input_overrides,
+            show_sensitivity_band=bool(st.session_state.show_sensitivity_band),
         )
         _sync_scenario_query_params(export_url_state["params"])
         _render_shareable_link_strip(

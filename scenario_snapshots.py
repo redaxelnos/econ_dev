@@ -173,12 +173,23 @@ def save_scenario_snapshot(
 def load_scenario_snapshot(
     snapshots: dict[str, dict[str, Any]],
     name: str,
-) -> dict[str, list[str]] | None:
-    """Return a deep copy of a saved scenario's ``tract_modifications``, or None if missing."""
+    *,
+    include_overrides: bool = False,
+) -> dict[str, list[str]] | tuple[dict[str, list[str]], dict[str, dict[str, float]]] | None:
+    """Return a deep copy of a saved scenario's ``tract_modifications``, or None if missing.
+
+    When ``include_overrides=True``, returns ``(tract_modifications, tract_input_overrides)``
+    with both dicts normalized and deep-copied (or ``None`` if the snapshot is missing).
+    Legacy snapshots without ``tract_input_overrides`` return an empty overrides dict.
+    """
     snapshot = snapshots.get(name)
     if not snapshot:
         return None
-    return normalize_tract_modifications(snapshot.get("tract_modifications", {}))
+    mods = normalize_tract_modifications(snapshot.get("tract_modifications", {}))
+    if include_overrides:
+        overrides = normalize_tract_input_overrides(snapshot.get("tract_input_overrides"))
+        return mods, overrides
+    return mods
 
 
 def delete_scenario_snapshot(
