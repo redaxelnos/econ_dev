@@ -3574,6 +3574,19 @@ def main() -> None:
 
     data_config = build_data_config()
 
+    if st.session_state.pop("_pending_screener_reset", False):
+        for reset_key in [
+            "screener_enabled",
+            "screener_filter_by_overlays",
+            "screener_overlay_logic",
+            "screener_counties",
+            "screener_include_missing_hv",
+            *(f"screener_range_{k}" for k in CRITERION_KEYS),
+            *(f"screener_weight_{k}" for k in CRITERION_KEYS),
+            *(f"screener_dir_{k}" for k in CRITERION_KEYS),
+        ]:
+            st.session_state.pop(reset_key, None)
+
     # --- URL QUERY PARAMETER HYDRATION (BEFORE WIDGET INITIALIZATION) ---
     region_keys = list(REGIONS.keys())
     if "_url_state_hydrated" not in st.session_state:
@@ -3949,6 +3962,7 @@ def main() -> None:
             cleared_count = len(all_simulated_geoids)
             st.session_state.tract_modifications = {}
             st.session_state.tract_input_overrides = {}
+            st.session_state["_cal_global_rev"] = int(st.session_state.get("_cal_global_rev", 0)) + 1
             clear_msg = f"Cleared all simulated anchors across {cleared_count} tract(s)."
             st.session_state.sim_status_message = clear_msg
             queue_live_announcement("econ_pending_sim_status", clear_msg)
@@ -4126,17 +4140,7 @@ def main() -> None:
             key="screener_reset_btn",
             help="Clear custom range filters, county selection, overlay intersection, and weights back to defaults.",
         ):
-            for reset_key in [
-                "screener_enabled",
-                "screener_filter_by_overlays",
-                "screener_overlay_logic",
-                "screener_counties",
-                "screener_include_missing_hv",
-                *(f"screener_range_{k}" for k in CRITERION_KEYS),
-                *(f"screener_weight_{k}" for k in CRITERION_KEYS),
-                *(f"screener_dir_{k}" for k in CRITERION_KEYS),
-            ]:
-                st.session_state.pop(reset_key, None)
+            st.session_state["_pending_screener_reset"] = True
             queue_live_announcement(
                 "econ_pending_filter_status",
                 "Screening filters and suitability weights reset to defaults.",
@@ -4724,7 +4728,7 @@ def main() -> None:
                 ):
                     st.session_state.selected_geoid = top_geoid
                     st.session_state["econ_tract_selector"] = top_geoid
-                    st.session_state["econ_keyboard_tract_selector"] = top_geoid
+                    st.session_state.pop("econ_sidebar_tract_synced_geoid", None)
                     top_geom = gdf_mapped[gdf_mapped["GEOID"].astype(str) == top_geoid]
                     if not top_geom.empty:
                         top_centroid = top_geom.geometry.centroid.iloc[0]
@@ -4857,22 +4861,20 @@ def main() -> None:
         likely_anchor, dream_anchor = recommend_tract_anchors(base_j, detected_features)
         current_mods = list(st.session_state.tract_modifications.get(primary_geoid, []))
         active_overrides = dict(st.session_state.tract_input_overrides.get(primary_geoid, {}))
-        multiselect_key = f"sim_anchors_{primary_geoid}"
-        synced_mods_key = f"_sim_anchors_synced_{primary_geoid}"
-        capex_widget_key = f"cal_capex_{primary_geoid}"
-        direct_widget_key = f"cal_direct_{primary_geoid}"
-        mult_widget_key = f"cal_mult_{primary_geoid}"
-        capture_widget_key = f"cal_local_cap_{primary_geoid}"
-        sens_toggle_key = f"cal_sens_toggle_{primary_geoid}"
+        global_cal_rev = int(st.session_state.get("_cal_global_rev", 0))
+        cal_rev_key = f"_cal_rev_{primary_geoid}"
+        tract_cal_rev = int(st.session_state.get(cal_rev_key, 0))
+        widget_rev_tag = f"{global_cal_rev}_{tract_cal_rev}"
+        form_key = f"sim_form_{primary_geoid}_{widget_rev_tag}"
+        multiselect_key = f"sim_anchors_{primary_geoid}_{widget_rev_tag}"
+        capex_widget_key = f"cal_capex_{primary_geoid}_{widget_rev_tag}"
+        direct_widget_key = f"cal_direct_{primary_geoid}_{widget_rev_tag}"
+        mult_widget_key = f"cal_mult_{primary_geoid}_{widget_rev_tag}"
+        capture_widget_key = f"cal_local_cap_{primary_geoid}_{widget_rev_tag}"
+        sens_toggle_key = f"cal_sens_toggle_{primary_geoid}_{widget_rev_tag}"
 
-        def _clear_tract_calibration_widgets() -> None:
-            for widget_key in (
-                capex_widget_key,
-                direct_widget_key,
-                mult_widget_key,
-                capture_widget_key,
-            ):
-                st.session_state.pop(widget_key, None)
+        def _bump_tract_form_revision() -> None:
+            st.session_state[cal_rev_key] = int(st.session_state.get(cal_rev_key, 0)) + 1
 
         def _reset_capex_direct_overrides_for_tract() -> None:
             if primary_geoid in st.session_state.tract_input_overrides:
@@ -4885,16 +4887,9 @@ def main() -> None:
                     st.session_state.tract_input_overrides[primary_geoid] = preserved
                 else:
                     st.session_state.tract_input_overrides.pop(primary_geoid, None)
-            st.session_state.pop(capex_widget_key, None)
-            st.session_state.pop(direct_widget_key, None)
+            _bump_tract_form_revision()
 
         valid_current_mods = [anchor for anchor in current_mods if anchor in FEATURE_OPTIONS]
-        if (
-            multiselect_key not in st.session_state
-            or st.session_state.get(synced_mods_key) != valid_current_mods
-        ):
-            st.session_state[multiselect_key] = list(valid_current_mods)
-            st.session_state[synced_mods_key] = list(valid_current_mods)
 
         col_info, col_controls = st.columns([1, 1.2])
 
@@ -4975,7 +4970,6 @@ def main() -> None:
                     primary_geoid,
                     likely_anchor,
                 )
-                st.session_state.pop(synced_mods_key, None)
                 _reset_capex_direct_overrides_for_tract()
                 status_msg = (
                     f"Applied '{likely_anchor}' to {selected_display_name} (GEOID {primary_geoid}) "
@@ -4991,7 +4985,6 @@ def main() -> None:
                     primary_geoid,
                     dream_anchor,
                 )
-                st.session_state.pop(synced_mods_key, None)
                 _reset_capex_direct_overrides_for_tract()
                 status_msg = (
                     f"Applied '{dream_anchor}' to {selected_display_name} (GEOID {primary_geoid}) "
@@ -5010,10 +5003,11 @@ def main() -> None:
                 float(active_overrides.get("local_capture", DEFAULT_LOCAL_CAPTURE)) * 100
             )
 
-            with st.form(key=f"sim_form_{primary_geoid}"):
+            with st.form(key=form_key):
                 selected_adds = st.multiselect(
                     "Select Anchors to Deploy:",
                     options=FEATURE_OPTIONS,
+                    default=valid_current_mods,
                     key=multiselect_key,
                     help="Pick one or more civic, commercial, or transit investments to simulate in this tract.",
                 )
@@ -5081,8 +5075,8 @@ def main() -> None:
 
             if reset_defaults:
                 st.session_state.tract_input_overrides.pop(primary_geoid, None)
-                _clear_tract_calibration_widgets()
                 st.session_state.show_sensitivity_band = bool(show_band_input)
+                _bump_tract_form_revision()
                 status_msg = f"Reset calibration inputs to preset defaults for {selected_display_name} (GEOID {primary_geoid})."
                 st.session_state.sim_status_message = status_msg
                 queue_live_announcement("econ_pending_sim_status", status_msg)
@@ -5093,20 +5087,20 @@ def main() -> None:
                 updated_adds = list(selected_adds)
                 if updated_adds:
                     st.session_state.tract_modifications[primary_geoid] = updated_adds
-                    st.session_state[synced_mods_key] = list(updated_adds)
                     new_preset = compute_preset_baseline_totals(updated_adds)
                     anchors_changed = updated_adds != current_mods
                     new_overrides: dict[str, float] = {}
+                    need_form_refresh = False
 
                     capex_untouched = abs(float(capex_input) - init_capex) < 1e-6
                     if anchors_changed and capex_untouched:
-                        st.session_state.pop(capex_widget_key, None)
+                        need_form_refresh = True
                     elif abs(float(capex_input) - float(new_preset["capex"])) > 1e-6:
                         new_overrides["capex"] = float(capex_input)
 
                     direct_untouched = int(direct_input) == int(init_direct)
                     if anchors_changed and direct_untouched:
-                        st.session_state.pop(direct_widget_key, None)
+                        need_form_refresh = True
                     elif int(direct_input) != round(float(new_preset["direct"])):
                         new_overrides["direct"] = float(direct_input)
 
@@ -5121,11 +5115,13 @@ def main() -> None:
                         st.session_state.tract_input_overrides[primary_geoid] = sanitized
                     else:
                         st.session_state.tract_input_overrides.pop(primary_geoid, None)
+
+                    if need_form_refresh:
+                        _bump_tract_form_revision()
                 else:
                     st.session_state.tract_modifications.pop(primary_geoid, None)
                     st.session_state.tract_input_overrides.pop(primary_geoid, None)
-                    st.session_state[synced_mods_key] = []
-                    _clear_tract_calibration_widgets()
+                    _bump_tract_form_revision()
 
                 status_msg = (
                     f"Simulation loaded for {selected_display_name} (GEOID {primary_geoid}) "
@@ -5137,8 +5133,7 @@ def main() -> None:
             if clear_sim:
                 st.session_state.tract_modifications.pop(primary_geoid, None)
                 st.session_state.tract_input_overrides.pop(primary_geoid, None)
-                st.session_state.pop(synced_mods_key, None)
-                _clear_tract_calibration_widgets()
+                _bump_tract_form_revision()
                 status_msg = (
                     f"Simulation cleared for {selected_display_name} (GEOID {primary_geoid})."
                 )
@@ -5220,19 +5215,9 @@ def main() -> None:
                         loaded_mods, loaded_overrides = loaded_state
                         st.session_state.tract_modifications = loaded_mods
                         st.session_state.tract_input_overrides = loaded_overrides
-                        for state_key in list(st.session_state.keys()):
-                            if isinstance(state_key, str) and state_key.startswith(
-                                (
-                                    "cal_capex_",
-                                    "cal_direct_",
-                                    "cal_mult_",
-                                    "cal_local_cap_",
-                                    "cal_sens_toggle_",
-                                    "_sim_anchors_synced_",
-                                    "sim_anchors_",
-                                )
-                            ):
-                                st.session_state.pop(state_key, None)
+                        st.session_state["_cal_global_rev"] = (
+                            int(st.session_state.get("_cal_global_rev", 0)) + 1
+                        )
                         valid_geoids = set(gdf_mapped["GEOID"].astype(str))
                         if primary_geoid not in loaded_mods:
                             for g in sorted(loaded_mods.keys()):
