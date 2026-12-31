@@ -37,6 +37,9 @@ _SHARED_HEADING_SR_CSS = """
         margin-top: 0.65rem;
         margin-bottom: 0.25rem;
     }
+"""
+
+_SR_ONLY_CSS = """
     .a11y-sr-only {
         position: absolute !important;
         width: 1px !important;
@@ -259,12 +262,12 @@ def flush_live_announcement(
 
 
 def get_a11y_css(theme: str = "dark") -> str:
-    """Return CSS for accessible headings, live regions, summaries, and semantic companion tables."""
     """Return CSS for semantic headings, sr-only live regions, visualization summaries, and companion tables."""
     if theme == "light":
         return (
             "<style>\n"
             + _SHARED_HEADING_SR_CSS
+            + _SR_ONLY_CSS
             + """
             .a11y-viz-summary {
                 background-color: #f8f9fa;
@@ -336,6 +339,7 @@ def get_a11y_css(theme: str = "dark") -> str:
     return (
         "<style>\n"
         + _SHARED_HEADING_SR_CSS
+        + _SR_ONLY_CSS
         + """
         .a11y-heading { color: #f0f6fc; }
         .a11y-viz-summary {
