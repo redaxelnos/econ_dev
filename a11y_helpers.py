@@ -31,6 +31,9 @@ _SHARED_HEADING_SR_CSS = """
     .a11y-h4 { font-size: 1.125rem; font-weight: 600; }
     .a11y-h5 { font-size: 1.0rem; font-weight: 600; }
     .a11y-h6 { font-size: 0.9rem; font-weight: 600; }
+"""
+
+_SR_ONLY_CSS = """
     .a11y-h-compact {
         font-size: 0.95rem;
         font-weight: 700;
@@ -107,16 +110,6 @@ def render_heading(
         visual_level=visual_level,
         extra_class=extra_class,
         emoji=emoji,
-    target = (st.sidebar if sidebar else st) if container is None else container
-    target.markdown(
-        build_heading_html(
-            text,
-            level=level,
-            visual_level=visual_level,
-            extra_class=extra_class,
-            emoji=emoji,
-        ),
-        unsafe_allow_html=True,
     )
     target = (st.sidebar if sidebar else st) if container is None else container
     target.markdown(markup, unsafe_allow_html=True)

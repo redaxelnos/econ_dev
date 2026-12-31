@@ -382,9 +382,6 @@ def test_per_loader_caching_across_region_changes():
     app.load_federal_boundaries.clear()
     app.load_permit_data.clear()
 
-    with mock.patch.object(
-        app.gpd, "read_parquet", wraps=app.gpd.read_parquet
-    ) as mock_read_parquet:
     real_read_parquet = app.gpd.read_parquet
     with mock.patch.object(app.gpd, "read_parquet", wraps=real_read_parquet) as mock_read:
         first = app.load_federal_boundaries("QCT", config["qct_service_url"])
@@ -392,11 +389,9 @@ def test_per_loader_caching_across_region_changes():
 
     assert first["status"] == "ok"
     assert second["status"] == "ok"
-    assert len(first["data"]) == len(second["data"])
-    assert len(first["data"]) > 0
-    assert mock_read_parquet.call_count == 1
     assert not first["data"].empty
     assert len(first["data"]) == len(second["data"])
+    assert len(first["data"]) > 0
     assert mock_read.call_count == 1
 
 
