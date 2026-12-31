@@ -872,7 +872,7 @@ def get_memoized_scenario_comparison(
         comparison_names=comparison_names,
         geoid_to_pos=geoid_to_pos,
     )
-    csv_payload = export_comparison_csv(comparison["comparison_records"]).encode("utf-8")
+    csv_payload = export_comparison_csv(comparison["comparison_records"]).encode("utf-8-sig")
     json_payload = export_scenarios_json(
         gdf_mapped=gdf_mapped,
         snapshots=snapshots,

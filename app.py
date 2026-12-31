@@ -10,6 +10,7 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -94,9 +95,15 @@ from tract_screener import (
     CRITERION_SPECS,
     DEFAULT_DIRECTIONS,
     DEFAULT_WEIGHTS,
+    OPENPYXL_AVAILABLE,
+    build_county_summary_dataframe,
     build_screener_cache_key,
     compute_designation_flags,
+    export_county_summary_csv,
+    export_io_scenario_xlsx,
     export_shortlist_csv,
+    export_shortlist_decision_pack_xlsx,
+    export_shortlist_decision_pack_zip,
     extract_county_fp_series,
     filter_tracts_by_criteria,
     get_metric_bounds,
@@ -106,13 +113,19 @@ from tract_screener import (
 
 logger = logging.getLogger(__name__)
 
-# Prevent OpenStreetMap from hanging the cloud server
-ox.settings.timeout = 20
+# Prevent OpenStreetMap from hanging the cloud server (OSMnx 2.x uses requests_timeout & base /api URL)
+OSM_LIVE_TIMEOUT_SECONDS = 8
+OSM_LIVE_TOTAL_BUDGET_SECONDS = 12.0
+ox.settings.requests_timeout = OSM_LIVE_TIMEOUT_SECONDS
+ox.settings.timeout = OSM_LIVE_TIMEOUT_SECONDS
+ox.settings.overpass_rate_limit = False
+ox.settings.overpass_settings = f"[out:json][timeout:{OSM_LIVE_TIMEOUT_SECONDS}]{{maxsize}}"
+ox.settings.use_cache = False
 
+# Base Overpass API URLs WITHOUT '/interpreter' (OSMnx appends '/interpreter' automatically)
 OSM_OVERPASS_ENDPOINTS: tuple[str, ...] = (
-    "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
-    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass.private.coffee/api",
+    "https://overpass-api.de/api",
 )
 _OSM_SETTINGS_LOCK = threading.Lock()
 
@@ -1128,7 +1141,9 @@ def load_permit_data(
 
 # 3. OpenStreetMap Loaders (Snapshot-First from data/data_manifest.json + Live Mirror Fallback)
 @st.cache_data(ttl=86400, show_spinner=False)
-def load_osm_snapshot(manifest_path: str | None = None) -> dict:
+def load_osm_snapshot(
+    manifest_path: str | None = None, manifest_mtime: float | None = None
+) -> dict:
     """Load validated statewide PA OpenStreetMap amenities from data/data_manifest.json."""
     layer_name = "OpenStreetMap Amenities (Pennsylvania Snapshot)"
     loaded_at = _utc_now_str()
@@ -1226,21 +1241,36 @@ def _query_osmnx_with_mirrors(
     layer_name: str,
     context_label: str,
 ) -> gpd.GeoDataFrame:
-    """Execute an OSMnx Overpass query across fallback mirrors and raise OSMDataError on failure.
+    """Execute an OSMnx Overpass query across fallback mirrors with strict fail-fast timeouts.
 
-    Raising on network failure prevents @st.cache_data from negatively caching transient
-    Overpass ConnectionErrors or timeouts for 24 hours.
+    Uses base /api URLs (OSMnx appends /interpreter), disables /status rate-limit sleep loops,
+    caps OSMnx 2.x requests_timeout to OSM_LIVE_TIMEOUT_SECONDS, and raises OSMDataError on
+    failure so @st.cache_data never caches transient network errors for 24 hours.
     """
     last_exc: Exception | None = None
+    started = time.monotonic()
     with _OSM_SETTINGS_LOCK:
         ox_settings = getattr(ox, "settings", None)
         has_overpass_url = ox_settings is not None and hasattr(ox_settings, "overpass_url")
         orig_overpass_url = getattr(ox_settings, "overpass_url", None) if has_overpass_url else None
+        orig_req_timeout = getattr(ox_settings, "requests_timeout", None)
+        orig_timeout = getattr(ox_settings, "timeout", None)
+        orig_rate_limit = getattr(ox_settings, "overpass_rate_limit", None)
+        orig_overpass_settings = getattr(ox_settings, "overpass_settings", None)
         endpoints = OSM_OVERPASS_ENDPOINTS if has_overpass_url else (None,)
         try:
-            for endpoint in endpoints:
+            if ox_settings is not None:
+                ox_settings.requests_timeout = OSM_LIVE_TIMEOUT_SECONDS
+                ox_settings.timeout = OSM_LIVE_TIMEOUT_SECONDS
+                ox_settings.overpass_rate_limit = False
+                ox_settings.overpass_settings = (
+                    f"[out:json][timeout:{OSM_LIVE_TIMEOUT_SECONDS}]{{maxsize}}"
+                )
+            for idx, endpoint in enumerate(endpoints):
+                if idx > 0 and (time.monotonic() - started) >= OSM_LIVE_TOTAL_BUDGET_SECONDS:
+                    break
                 if has_overpass_url and endpoint is not None:
-                    ox_settings.overpass_url = endpoint
+                    ox_settings.overpass_url = endpoint.rstrip("/")
                 try:
                     gdf = fetch_fn()
                     if gdf is not None and not gdf.empty:
@@ -1259,8 +1289,17 @@ def _query_osmnx_with_mirrors(
                     )
                     continue
         finally:
-            if has_overpass_url and orig_overpass_url is not None:
-                ox_settings.overpass_url = orig_overpass_url
+            if ox_settings is not None:
+                if has_overpass_url and orig_overpass_url is not None:
+                    ox_settings.overpass_url = orig_overpass_url
+                if orig_req_timeout is not None:
+                    ox_settings.requests_timeout = orig_req_timeout
+                if orig_timeout is not None:
+                    ox_settings.timeout = orig_timeout
+                if orig_rate_limit is not None:
+                    ox_settings.overpass_rate_limit = orig_rate_limit
+                if orig_overpass_settings is not None:
+                    ox_settings.overpass_settings = orig_overpass_settings
 
     err_type = last_exc.__class__.__name__ if last_exc is not None else "ConnectionError"
     raise OSMDataError(
@@ -1680,26 +1719,37 @@ def score_investment_risk(
         and "GEOID" in gdf_qct.columns
         else set()
     )
-    oz_ids = (
-        {t for t in gdf_oz["TRACT"].dropna().astype(str) if t}
-        if oz_available and gdf_oz is not None and not gdf_oz.empty and "TRACT" in gdf_oz.columns
-        else set()
-    )
+    oz_full_ids: set[str] = set()
+    oz_suffix_ids: set[str] = set()
+    if oz_available and gdf_oz is not None and not gdf_oz.empty:
+        for id_col in ("GEOID", "GEOID10"):
+            if id_col in gdf_oz.columns:
+                oz_full_ids = {
+                    t for t in gdf_oz[id_col].dropna().astype(str).str.strip() if len(t) >= 11
+                }
+                if oz_full_ids:
+                    break
+        if not oz_full_ids and "TRACT" in gdf_oz.columns:
+            oz_suffix_ids = {t for t in gdf_oz["TRACT"].dropna().astype(str).str.strip() if t}
 
     valid_high_wage = scored["high_wage_growth"].dropna()
     high_wage_threshold = (
         np.percentile(valid_high_wage, 75) if not valid_high_wage.empty else np.inf
     )
 
-    geoid_s = scored["GEOID"].astype(str)
+    geoid_s = scored["GEOID"].astype(str).str.strip()
     is_qct = geoid_s.isin(qct_ids) if qct_ids else pd.Series(False, index=scored.index, dtype=bool)
-    is_oz = pd.Series(False, index=scored.index, dtype=bool)
-    if oz_ids:
+    if oz_full_ids:
+        is_oz = geoid_s.isin(oz_full_ids)
+    elif oz_suffix_ids:
+        is_oz = pd.Series(False, index=scored.index, dtype=bool)
         oz_by_len: dict[int, set[str]] = {}
-        for token in oz_ids:
+        for token in oz_suffix_ids:
             oz_by_len.setdefault(len(token), set()).add(token)
         for length, tokens in oz_by_len.items():
             is_oz = is_oz | ((geoid_s.str.len() >= length) & geoid_s.str[-length:].isin(tokens))
+    else:
+        is_oz = pd.Series(False, index=scored.index, dtype=bool)
 
     is_distressed = is_qct | is_oz
 
@@ -2691,6 +2741,147 @@ def render_methodology_expander(
         )
 
 
+def render_data_and_score_guide_tab(
+    *,
+    filtered_tracts: pd.DataFrame,
+    gdf_mapped: pd.DataFrame,
+    data_config: dict,
+    load_timestamps: dict,
+    acs_result: dict,
+    layer_statuses: dict,
+    screener_weights: dict[str, float],
+    screener_directions: dict[str, str],
+) -> None:
+    """Render the human-focused Data Sources, Score Decoder, and County Action Guide tab."""
+    render_heading("Data Sources, Score Decoder & County Action Guide", level=3, emoji="📖")
+    st.markdown(
+        "Use this guide to interpret **Suitability Scores**, **Investment Ratings**, **Federal Designations**, "
+        "and **County Action Profiles** before sharing shortlists or building grant/investment scenarios."
+    )
+
+    # 1. Live Suitability Score Benchmarks
+    render_heading("1. How to Read Your Suitability Score (0-100)", level=3, visual_level=4)
+    scores = (
+        pd.to_numeric(filtered_tracts["suitability_score"], errors="coerce").dropna()
+        if not filtered_tracts.empty and "suitability_score" in filtered_tracts.columns
+        else pd.Series(dtype=float)
+    )
+    if not scores.empty:
+        p25, p50, p75, p95, s_max = (
+            float(scores.quantile(0.25)),
+            float(scores.quantile(0.50)),
+            float(scores.quantile(0.75)),
+            float(scores.quantile(0.95)),
+            float(scores.max()),
+        )
+        b1, b2, b3, b4 = st.columns(4)
+        b1.metric("Typical Cluster (25th-75th)", f"{p25:.1f} - {p75:.1f}")
+        b2.metric("Shortlist Median (50th)", f"{p50:.1f}")
+        b3.metric("Top 5% Standout Cutoff", f"{p95:.1f}+")
+        b4.metric("Highest Tract Score", f"{s_max:.1f}")
+        st.info(
+            f"**Why typical tracts cluster in the 40s:** Linear min-max scaling anchors 0 and 100 on "
+            f"extreme Pennsylvania outliers (like Downtown Pittsburgh or major contraction tracts). "
+            f"In your current view, **{p50:.1f}** is the midpoint and **{p95:.1f}+** marks the top 5% of tracts. "
+            "Tracts with suppressed Census ACS home values are **not** penalized—their weights automatically "
+            "renormalize across the three job metrics."
+        )
+
+    norm_w = normalize_weights(screener_weights, CRITERION_KEYS)
+    weight_rows = [
+        {
+            "Criterion": spec["label"],
+            "Active Weight": f"{norm_w[spec['key']] * 100:.0f}%",
+            "Direction": (
+                "Higher is better"
+                if screener_directions.get(spec["key"], spec["default_direction"]) == "higher"
+                else "Lower is better (affordability)"
+            ),
+            "Primary Data Field": spec["key"],
+        }
+        for spec in CRITERION_SPECS
+    ]
+    st.dataframe(pd.DataFrame(weight_rows), width="stretch", hide_index=True)
+
+    # 2. Investment Rating & Federal Designation Reference
+    render_heading("2. Investment Rating Tiers & Federal Incentives", level=3, visual_level=4)
+    rating_guide_df = pd.DataFrame(
+        [
+            {
+                "Rating / Flag": "High Opportunity Hub",
+                "Qualification Rule": "Top 25% of PA high-wage job growth AND > +10 net jobs (outside QCT/OZ).",
+                "What It Signals for Decision-Makers": "Expanding employment center; prioritize workforce housing, childcare, and transit capacity.",
+            },
+            {
+                "Rating / Flag": "Distressed / High-Growth",
+                "Qualification Rule": "HUD QCT or Federal Opportunity Zone AND >= +20 net jobs.",
+                "What It Signals for Decision-Makers": "Active turnaround momentum eligible for federal tax incentives; high catalytic leverage.",
+            },
+            {
+                "Rating / Flag": "Distressed / Stagnant",
+                "Qualification Rule": "HUD QCT or Federal Opportunity Zone AND net job change between -10 and +19.",
+                "What It Signals for Decision-Makers": "Holding steady with federal eligibility; pair small/medium community anchors with workforce access.",
+            },
+            {
+                "Rating / Flag": "High-Risk / Caution",
+                "Qualification Rule": "HUD QCT or Federal Opportunity Zone AND net job change between -29 and -11.",
+                "What It Signals for Decision-Makers": "Distressed corridor experiencing job erosion; focus on stabilization anchors and site readiness.",
+            },
+            {
+                "Rating / Flag": "Severely Disadvantaged",
+                "Qualification Rule": "Net 5-year job loss <= -30 (regardless of QCT/OZ status).",
+                "What It Signals for Decision-Makers": "Major employer contraction; diagnose anchor loss before deploying large commercial investments.",
+            },
+            {
+                "Rating / Flag": "HUD QCT (is_qct)",
+                "Qualification Rule": ">=50% low-income households or >=25% poverty (HUD designation).",
+                "What It Signals for Decision-Makers": "Eligible for up to a 30% Low-Income Housing Tax Credit (LIHTC) basis boost.",
+            },
+            {
+                "Rating / Flag": "Federal Opportunity Zone (is_oz)",
+                "Qualification Rule": "Exact 11-digit PA GEOID match to HUD/Treasury OZ tracts (300 PA tracts).",
+                "What It Signals for Decision-Makers": "Qualifies private capital gains for federal tax deferral when invested via Qualified Opportunity Funds.",
+            },
+        ]
+    )
+    st.dataframe(rating_guide_df, width="stretch", hide_index=True)
+
+    # 3. Live County Action Summary Preview
+    render_heading(
+        "3. County Action Summary (Live Rollup of Active Shortlist)", level=3, visual_level=4
+    )
+    county_summary_df = build_county_summary_dataframe(filtered_tracts)
+    if not county_summary_df.empty:
+        st.caption(
+            f"Showing **{len(county_summary_df):,} Pennsylvania counties** represented in your current "
+            f"**{len(filtered_tracts):,}-tract** shortlist, grouped into action archetypes."
+        )
+        preview_cols = [
+            "county_rank",
+            "county_name",
+            "county_archetype",
+            "shortlisted_tracts",
+            "net_job_growth",
+            "net_high_wage_growth",
+            "qct_tracts",
+            "oz_tracts",
+            "recommended_strategy",
+        ]
+        st.dataframe(county_summary_df[preview_cols], width="stretch", hide_index=True)
+    else:
+        st.info("No counties match the current filter settings.")
+
+    # 4. Data Sources, Active Vintages & Health
+    render_heading("4. Active Data Sources, Vintages & Health", level=3, visual_level=4)
+    sources_df = build_data_sources_table(
+        config=data_config,
+        load_timestamps=load_timestamps,
+        acs_result=acs_result,
+        layer_statuses=layer_statuses,
+    )
+    st.dataframe(sources_df, width="stretch", hide_index=True)
+
+
 def render_data_load_error_banner(
     title: str,
     summary: str,
@@ -2786,7 +2977,6 @@ def render_scenario_comparison_tab(
             )
 
         # Export controls (CSV comparison table + JSON scenario bundle)
-
         exp_c1, exp_c2 = st.columns(2)
         with exp_c1:
             st.download_button(
@@ -3277,7 +3467,8 @@ def load_startup_data(
         )
 
     def _load_osm() -> Any:
-        snap_status = load_osm_snapshot(manifest_path=manifest_path)
+        m_mtime = resolved_manifest.stat().st_mtime if resolved_manifest.exists() else None
+        snap_status = load_osm_snapshot(manifest_path=manifest_path, manifest_mtime=m_mtime)
         if isinstance(snap_status, dict) and snap_status.get("status") == "ok":
             return snap_status
         return load_osm_regional(osm_query)
@@ -5075,23 +5266,83 @@ def main() -> None:
             )
         table_tracts = table_source[table_cols].copy() if not table_source.empty else pd.DataFrame()
 
-        action_col1, action_col2 = st.columns([2, 2])
+        active_filter_note = (
+            f"Region: {selected_region} | Objective: {analysis_mode} | {len(table_source):,} tracts"
+        )
+        export_vintages = {
+            "lodes8": f"{data_config['lodes_start_year']}-{data_config['lodes_end_year']} (Census LEHD LODES8)",
+            "acs_b25077": f"{data_config['acs_year']} ACS 5-Year (B25077_001E)",
+            "tiger_tracts": f"{data_config['tiger_year']} Census TIGER/Line Tracts",
+            "hud_qct": f"HUD QCT ({data_config['qct_vintage']})",
+            "opportunity_zones": data_config.get("oz_vintage", "2018 Designation"),
+        }
+
+        action_col1, action_col2, action_col3, action_col4 = st.columns([2, 1.6, 1.6, 2])
         with action_col1:
+            if OPENPYXL_AVAILABLE and not table_source.empty:
+                pack_bytes = export_shortlist_decision_pack_xlsx(
+                    table_source,
+                    active_filters_summary=active_filter_note,
+                    data_vintages=export_vintages,
+                )
+                st.download_button(
+                    label=f"📊 Decision Pack (.xlsx — {len(table_source):,} tracts)",
+                    data=pack_bytes,
+                    file_name="pa_county_tract_decision_pack.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    disabled=table_source.empty,
+                    key="econ_shortlist_decision_pack_download",
+                    help="4-tab Excel Decision Pack: Executive Overview, County Action Summary, Clean Screened Tracts, and Score & Data Guide.",
+                )
+            else:
+                pack_zip = (
+                    export_shortlist_decision_pack_zip(
+                        table_source,
+                        active_filters_summary=active_filter_note,
+                        data_vintages=export_vintages,
+                    )
+                    if not table_source.empty
+                    else b""
+                )
+                st.download_button(
+                    label=f"📦 Decision Pack (.zip — {len(table_source):,} tracts)",
+                    data=pack_zip,
+                    file_name="pa_county_tract_decision_pack.zip",
+                    mime="application/zip",
+                    type="primary",
+                    disabled=table_source.empty,
+                    key="econ_shortlist_decision_pack_download",
+                    help="Bundle with clean UTF-8-BOM Tract CSV, County Action Summary CSV, and Score & Data Guide.",
+                )
+        with action_col2:
             shortlist_csv = export_shortlist_csv(table_source)
             st.download_button(
-                label=f"Download Screened Shortlist CSV ({len(table_source):,} tracts)",
-                data=shortlist_csv,
+                label="📄 Clean Tract CSV",
+                data=shortlist_csv.encode("utf-8-sig"),
                 file_name="pa_screened_tract_shortlist.csv",
                 mime="text/csv",
                 disabled=table_source.empty,
                 key="econ_shortlist_csv_download",
+                help="Emoji-free UTF-8-BOM CSV (opens cleanly in Excel without garbled characters).",
             )
-        with action_col2:
+        with action_col3:
+            county_csv = export_county_summary_csv(table_source)
+            st.download_button(
+                label="🏛️ County Summary CSV",
+                data=county_csv.encode("utf-8-sig"),
+                file_name="pa_county_action_summary.csv",
+                mime="text/csv",
+                disabled=table_source.empty,
+                key="econ_county_summary_csv_download",
+                help="County-level rollup with archetypes, recommended strategies, job growth, and federal zone counts.",
+            )
+        with action_col4:
             if not table_source.empty:
                 top_geoid = str(table_source.iloc[0]["GEOID"])
                 top_name = str(table_source.iloc[0].get("tract_display_name", top_geoid))
                 if st.button(
-                    f"Load Top Candidate into Inspector ({top_name})",
+                    f"Load Top Candidate ({top_name})",
                     key="econ_load_top_candidate_btn",
                 ):
                     st.session_state.selected_geoid = top_geoid
@@ -5107,6 +5358,12 @@ def main() -> None:
                             min_zoom=max(float(region_zoom), 12.0),
                         )
                     st.rerun()
+
+        st.caption(
+            "Tip: Typical tracts cluster in the low-to-mid 40s under statewide linear scaling; "
+            "open the **📖 Data & Score Guide** tab below (or the **Decision Pack**) for percentile benchmarks, "
+            "county archetypes, and federal QCT/OZ eligibility definitions."
+        )
 
         prev_search = st.session_state.get("_econ_last_tract_search", "")
         if tract_search != prev_search or tract_search.strip():
@@ -5660,12 +5917,13 @@ def main() -> None:
         )
         show_sensitivity_band = bool(st.session_state.get("show_sensitivity_band", False))
 
-        t1, t2, t3, t4 = st.tabs(
+        t1, t2, t3, t4, t5 = st.tabs(
             [
                 "Local Host Impact",
                 "Regional Halo Impact",
                 "Temporal Impact Horizon",
                 "⚖️ Scenario Comparison",
+                "📖 Data & Score Guide",
             ]
         )
 
@@ -6015,6 +6273,18 @@ def main() -> None:
                 dataset_timestamp=load_timestamps.get("census"),
             )
 
+        with t5:
+            render_data_and_score_guide_tab(
+                filtered_tracts=filtered_tracts,
+                gdf_mapped=gdf_mapped,
+                data_config=data_config,
+                load_timestamps=load_timestamps,
+                acs_result=acs_result,
+                layer_statuses=layer_statuses,
+                screener_weights=screener_weights,
+                screener_directions=screener_directions,
+            )
+
         flush_live_announcement(
             sim_live_region,
             "econ_pending_sim_status",
@@ -6103,32 +6373,81 @@ def main() -> None:
             else f"multi_tract_{len(export_records)}"
         )
 
-        exp_col1, exp_col2, exp_col3 = st.columns(3)
-        with exp_col1:
-            st.download_button(
-                label="Download Executive Brief (HTML)",
-                data=html_payload,
-                file_name=f"pa_economic_brief_{file_suffix}.html",
-                mime="text/html",
-                type="primary",
-                width="stretch",
+        scenario_csv_bytes = (
+            csv_payload.encode("utf-8-sig") if isinstance(csv_payload, str) else csv_payload
+        )
+        if OPENPYXL_AVAILABLE and export_records:
+            io_xlsx_bytes = export_io_scenario_xlsx(
+                export_records,
+                tract_display_names=tract_display_name_map,
+                data_provenance=data_provenance,
+                selected_region=selected_region,
+                scope=export_scope,
             )
-        with exp_col2:
-            st.download_button(
-                label="Download Scenario CSV",
-                data=csv_payload,
-                file_name=f"pa_economic_scenario_{file_suffix}.csv",
-                mime="text/csv",
-                width="stretch",
-            )
-        with exp_col3:
-            st.download_button(
-                label="Download Scenario JSON",
-                data=json_payload,
-                file_name=f"pa_economic_scenario_{file_suffix}.json",
-                mime="application/json",
-                width="stretch",
-            )
+            exp_col1, exp_col2, exp_col3, exp_col4 = st.columns(4)
+            with exp_col1:
+                st.download_button(
+                    label="📊 Scenario Workbook (.xlsx)",
+                    data=io_xlsx_bytes,
+                    file_name=f"pa_economic_scenario_{file_suffix}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    width="stretch",
+                    help="4-tab Excel workbook: Scenario Overview, Tract I-O Impacts, 4-Tier Fiscal Breakdown, and Model Assumptions.",
+                )
+            with exp_col2:
+                st.download_button(
+                    label="📄 Executive Brief (HTML)",
+                    data=html_payload,
+                    file_name=f"pa_economic_brief_{file_suffix}.html",
+                    mime="text/html",
+                    width="stretch",
+                    help="Print-ready HTML executive brief (also previewed below).",
+                )
+            with exp_col3:
+                st.download_button(
+                    label="📥 Scenario CSV",
+                    data=scenario_csv_bytes,
+                    file_name=f"pa_economic_scenario_{file_suffix}.csv",
+                    mime="text/csv",
+                    width="stretch",
+                    help="UTF-8-BOM CSV that opens cleanly in Excel.",
+                )
+            with exp_col4:
+                st.download_button(
+                    label="📦 Scenario JSON",
+                    data=json_payload,
+                    file_name=f"pa_economic_scenario_{file_suffix}.json",
+                    mime="application/json",
+                    width="stretch",
+                )
+        else:
+            exp_col1, exp_col2, exp_col3 = st.columns(3)
+            with exp_col1:
+                st.download_button(
+                    label="Download Executive Brief (HTML)",
+                    data=html_payload,
+                    file_name=f"pa_economic_brief_{file_suffix}.html",
+                    mime="text/html",
+                    type="primary",
+                    width="stretch",
+                )
+            with exp_col2:
+                st.download_button(
+                    label="Download Scenario CSV",
+                    data=scenario_csv_bytes,
+                    file_name=f"pa_economic_scenario_{file_suffix}.csv",
+                    mime="text/csv",
+                    width="stretch",
+                )
+            with exp_col3:
+                st.download_button(
+                    label="Download Scenario JSON",
+                    data=json_payload,
+                    file_name=f"pa_economic_scenario_{file_suffix}.json",
+                    mime="application/json",
+                    width="stretch",
+                )
 
         with st.expander("Preview Executive Brief (Print-Ready)", expanded=False):
             components.html(html_payload, height=720, scrolling=True)
