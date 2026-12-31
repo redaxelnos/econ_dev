@@ -5768,7 +5768,7 @@ def main() -> None:
                         st.dataframe(
                             build_sensitivity_summary_df(projection, focus="local"),
                             hide_index=True,
-                            use_container_width=True,
+                            width="stretch",
                         )
                 else:
                     render_heading(
@@ -5838,7 +5838,7 @@ def main() -> None:
                         st.dataframe(
                             build_sensitivity_summary_df(projection, focus="halo"),
                             hide_index=True,
-                            use_container_width=True,
+                            width="stretch",
                         )
                 else:
                     render_heading("Regional Halo Spillover Breakdown", level=3, visual_level=4)
