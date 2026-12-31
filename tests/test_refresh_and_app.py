@@ -141,6 +141,14 @@ def test_generated_manifest_and_parquet_snapshots_valid():
         gdf_oz, "opportunity_zones", ["GEOID", "TRACT", "STATE_NAME", "Designation", "geometry"]
     )
 
+    if "wprdc_permits" in datasets:
+        gdf_permits = gpd.read_parquet(DATA_DIR / datasets["wprdc_permits"]["file"])
+        refresh_data.validate_permits_snapshot(gdf_permits)
+
+    if "osm_amenities" in datasets:
+        gdf_osm = gpd.read_parquet(DATA_DIR / datasets["osm_amenities"]["file"])
+        refresh_data.validate_osm_snapshot(gdf_osm)
+
 
 def test_app_contracts_no_synthetic_formula_and_bounded_live_caches():
     src = APP_PATH.read_text(encoding="utf-8")
@@ -325,3 +333,116 @@ def test_main_redacts_census_api_key_in_stderr_on_http_500_and_connection_error(
     assert exit_code_conn == 1
     assert marker not in captured_conn.err
     assert "&key=[REDACTED]" in captured_conn.err
+
+
+def test_parse_overpass_elements_dedupes_and_filters_tags_and_bounds():
+    elements = [
+        {
+            "type": "node",
+            "id": 101,
+            "lat": 40.4406,
+            "lon": -79.9959,
+            "tags": {"amenity": "hospital", "healthcare": "hospital"},
+        },
+        # Duplicate of node 101 from adjacent tile
+        {
+            "type": "node",
+            "id": 101,
+            "lat": 40.4406,
+            "lon": -79.9959,
+            "tags": {"amenity": "hospital"},
+        },
+        # Way with center coordinates and shop tag
+        {
+            "type": "way",
+            "id": 202,
+            "center": {"lat": 40.45, "lon": -79.95},
+            "tags": {"shop": "supermarket"},
+        },
+        # Out-of-PA coordinates (NYC) should be excluded
+        {
+            "type": "node",
+            "id": 303,
+            "lat": 40.7128,
+            "lon": -74.0060,
+            "tags": {"amenity": "bank"},
+        },
+        # Unrecognized tag value should be excluded
+        {
+            "type": "node",
+            "id": 404,
+            "lat": 40.44,
+            "lon": -79.99,
+            "tags": {"amenity": "bench"},
+        },
+    ]
+    gdf = refresh_data.parse_overpass_elements(elements)
+    assert len(gdf) == 2
+    assert list(gdf.columns) == ["amenity", "shop", "healthcare", "geometry"]
+    assert set(gdf["amenity"].dropna()) == {"hospital"}
+    assert set(gdf["shop"].dropna()) == {"supermarket"}
+    refresh_data.validate_osm_snapshot(gdf)
+
+
+def test_validate_osm_snapshot_rejects_empty_and_tagless_rows():
+    empty = gpd.GeoDataFrame(
+        columns=["amenity", "shop", "healthcare", "geometry"],
+        geometry="geometry",
+        crs="EPSG:4326",
+    )
+    with pytest.raises(refresh_data.ValidationError, match="empty"):
+        refresh_data.validate_osm_snapshot(empty)
+
+    tagless = gpd.GeoDataFrame(
+        {"amenity": [None], "shop": [None], "healthcare": [None]},
+        geometry=gpd.points_from_xy([-79.99], [40.44]),
+        crs="EPSG:4326",
+    )
+    with pytest.raises(refresh_data.ValidationError, match="non-null amenity"):
+        refresh_data.validate_osm_snapshot(tagless)
+
+
+def test_fetch_pa_osm_amenities_rotates_mirrors_and_clips_to_tracts():
+    gdf_tiger = gpd.GeoDataFrame(
+        {"GEOID": ["42003020100"], "geometry": [_sample_poly()]},
+        crs="EPSG:4326",
+    )
+
+    ok_resp = mock.MagicMock()
+    ok_resp.raise_for_status.return_value = None
+    ok_resp.json.return_value = {
+        "elements": [
+            {
+                "type": "node",
+                "id": 1,
+                "lat": 40.45,
+                "lon": -79.95,
+                "tags": {"amenity": "bank"},
+            },
+            # Inside PA bbox, outside sample tract polygon
+            {
+                "type": "node",
+                "id": 2,
+                "lat": 41.5,
+                "lon": -76.0,
+                "tags": {"shop": "supermarket"},
+            },
+        ]
+    }
+
+    session = mock.MagicMock(spec=requests.Session)
+    session.post.side_effect = [requests.ConnectionError("Primary mirror down"), ok_resp]
+
+    gdf_osm, endpoint, vintage = refresh_data.fetch_pa_osm_amenities(
+        session,
+        gdf_tiger=gdf_tiger,
+        endpoints=("https://mirror1.invalid/api", "https://mirror2.valid/api"),
+        tiles=((39.7, -80.6, 42.3, -74.6),),
+        tile_delay_seconds=0.0,
+    )
+    assert endpoint == "https://mirror2.valid/api"
+    assert "OpenStreetMap Overpass Extract" in vintage
+    assert len(gdf_osm) == 1
+    assert gdf_osm.iloc[0]["GEOID"] == "42003020100"
+    assert gdf_osm.iloc[0]["amenity"] == "bank"
+    refresh_data.validate_osm_snapshot(gdf_osm)
