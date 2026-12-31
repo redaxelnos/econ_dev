@@ -69,6 +69,8 @@ from simulation_utils import (
     OSM_TAGS,
     URL_STATE_PARAM_KEYS,
     apply_recommended_anchor,
+    build_economic_indicator_summary_df,
+    build_fiscal_impact_summary_df,
     build_halo_breakdown_df,
     build_io_breakdown_df,
     build_phase_timeline_df,
@@ -3350,7 +3352,17 @@ def render_methodology_expander(
             f"and `{HALO_HOUSING_FACTOR:.2f}` (35%) of the host housing appreciation percentage.\n"
             "- **Dynamic Spatial Halo Radii:** Base radii (Small: 1 mi / 1,609 m; Medium: 2 mi / 3,218 m; Large: 5 mi / 8,046 m) "
             "are scaled by host tract area topology: Dense Urban (`< 2 km²`, `0.70x`), Suburban (`< 10 km²`, `1.0x`), "
-            "Exurban/Rural (`< 50 km²`, `2.0x`), and Deep Rural (`>= 50 km²`, `4.0x`)."
+            "Exurban/Rural (`< 50 km²`, `2.0x`), and Deep Rural (`>= 50 km²`, `4.0x`).\n"
+            "- **BEA & RIMS-II Calibrated Economic Indicators (`Labor Income`, `Value Added / GDP`, `Economic Output`):** "
+            "Every anchor profile in `IO_MATRIX` carries stylized Pennsylvania BEA / RIMS-II direct annual coefficients "
+            "satisfying the accounting identity `0 < Labor Income <= Value Added (GDP) <= Economic Output`. "
+            "Indirect (supply-chain) and Induced (household-spending & retail/service) dollar impacts apply stylized PA "
+            "RIMS-II per-job rates ($68k / $112k / $205k for Indirect; $48k / $82k / $142k for Induced) scaled consistently "
+            "with overrides (`direct`, `multiplier_scale`, `local_capture`) and TOD synergy.\n"
+            "- **4-Tier Fiscal Coefficients (`Federal`, `State`, `County`, `Municipal`):** "
+            "Each anchor defines stylized Pennsylvania multi-tier government tax shares calibrated to Federal income/payroll/corporate, "
+            "PA State PIT/CNI/sales, County property/local, and Municipal tax bases. Host Municipal tax remains strictly aligned with "
+            "`tot_tax`, and halo tiers scale by `halo_tax_ratio`. These are stylized regional planning coefficients, not live county tax-rate API lookups."
         )
 
         io_rows = [
@@ -3361,6 +3373,13 @@ def render_methodology_expander(
                 "Direct Jobs": vals["direct"],
                 "Indirect Jobs": vals["indirect"],
                 "Induced Jobs": vals["induced"],
+                "Direct Labor Income ($)": vals["labor_income"],
+                "Direct Value Added ($)": vals["value_added"],
+                "Direct Output ($)": vals["economic_output"],
+                "Federal Tax ($)": vals["tax_federal"],
+                "State Tax ($)": vals["tax_state"],
+                "County Tax ($)": vals["tax_county"],
+                "Municipal Tax ($)": vals["tax_municipal"],
                 "Annual Tax Lift ($)": vals["tax"],
                 "Retail Jobs": vals["retail"],
                 "Housing Lift (%)": round(vals["housing"] * 100, 2),
@@ -5786,6 +5805,66 @@ def main() -> None:
                         expander_label="Accessible Job Creation Breakdown Table",
                     )
 
+                # IMPLAN-Style Economic Indicator Summary & 4-Tier Fiscal Impact (Local Host Tab)
+                econ_ind_df = build_economic_indicator_summary_df(projection)
+                fiscal_df = build_fiscal_impact_summary_df(projection)
+                ind_chart_df = econ_ind_df.loc[
+                    ["Direct", "Indirect", "Induced"],
+                    ["Labor Income ($)", "Value Added ($)", "Economic Output ($)"],
+                ]
+                fiscal_chart_df = fiscal_df.loc[
+                    ["Federal", "State", "County", "Municipal"],
+                    ["Host Tract ($)", "Regional Halo ($)"],
+                ]
+                ind_summary = (
+                    f"Economic indicator summary for {selected_display_name}: "
+                    f"Total Labor Income ${projection['total_labor_income']:,.0f}, "
+                    f"Total Value Added (GDP) ${projection['total_value_added']:,.0f}, and "
+                    f"Total Economic Output ${projection['total_economic_output']:,.0f} "
+                    f"across Direct, Indirect, and Induced effects."
+                )
+                fiscal_summary = (
+                    f"4-tier fiscal impact summary for {selected_display_name}: "
+                    f"Federal ${projection['total_tax_federal']:,.0f}, "
+                    f"State ${projection['total_tax_state']:,.0f}, "
+                    f"County ${projection['total_tax_county']:,.0f}, and "
+                    f"Municipal ${projection['total_tax_municipal']:,.0f} "
+                    f"(Total Multi-Tier Tax Lift ${projection['total_multi_tier_tax']:,.0f})."
+                )
+                ind_col, fisc_col = st.columns(2)
+                with ind_col:
+                    render_heading(
+                        "Economic Indicator Summary (Direct, Indirect & Induced)",
+                        level=3,
+                        visual_level=4,
+                    )
+                    render_accessible_chart(
+                        lambda: st.bar_chart(ind_chart_df),
+                        econ_ind_df,
+                        title="Economic Indicator Summary",
+                        summary_text=ind_summary,
+                        table_caption="Economic Indicator Summary (Employment, Labor Income, Value Added & Output)",
+                        key_prefix="econ_indicator_summary_t1",
+                        expander_label="Accessible Economic Indicator Summary Table",
+                    )
+                    st.dataframe(econ_ind_df.reset_index(), hide_index=True, width="stretch")
+                with fisc_col:
+                    render_heading(
+                        "4-Tier Fiscal Impact Summary (Federal, State, County & Municipal)",
+                        level=3,
+                        visual_level=4,
+                    )
+                    render_accessible_chart(
+                        lambda: st.bar_chart(fiscal_chart_df),
+                        fiscal_df,
+                        title="4-Tier Fiscal Impact Summary",
+                        summary_text=fiscal_summary,
+                        table_caption="4-Tier Fiscal Impact Summary (Federal, State, County & Municipal for Host & Halo)",
+                        key_prefix="econ_fiscal_summary_t1",
+                        expander_label="Accessible 4-Tier Fiscal Impact Table",
+                    )
+                    st.dataframe(fiscal_df.reset_index(), hide_index=True, width="stretch")
+
         with t2:
             if current_mods:
                 st.info(
@@ -5851,6 +5930,66 @@ def main() -> None:
                         key_prefix="econ_halo_breakdown_chart",
                         expander_label="Accessible Regional Halo Spillover Table",
                     )
+
+                # Regional Halo Economic Indicators & 4-Tier Fiscal Impact
+                halo_econ_ind_df = build_economic_indicator_summary_df(projection)
+                halo_fiscal_df = build_fiscal_impact_summary_df(projection)
+                halo_fiscal_chart_df = halo_fiscal_df.loc[
+                    ["Federal", "State", "County", "Municipal"],
+                    ["Regional Halo ($)", "Combined Total ($)"],
+                ]
+                halo_ind_summary = (
+                    f"Regional economic indicators for {selected_display_name} spillover trade area: "
+                    f"Halo Labor Income ${projection['halo_labor_income']:,.0f}, "
+                    f"Halo Value Added (GDP) ${projection['halo_value_added']:,.0f}, and "
+                    f"Halo Economic Output ${projection['halo_economic_output']:,.0f}."
+                )
+                halo_fiscal_summary = (
+                    f"Regional Halo 4-tier fiscal impacts: "
+                    f"Federal ${projection['halo_tax_federal']:,.0f}, "
+                    f"State ${projection['halo_tax_state']:,.0f}, "
+                    f"County ${projection['halo_tax_county']:,.0f}, and "
+                    f"Municipal ${projection['halo_tax_municipal']:,.0f} "
+                    f"(Halo 4-Tier Total ${projection['halo_tax_total']:,.0f})."
+                )
+                halo_ind_col, halo_fisc_col = st.columns(2)
+                with halo_ind_col:
+                    render_heading(
+                        "Regional Economic Indicator Summary",
+                        level=3,
+                        visual_level=4,
+                    )
+                    render_accessible_chart(
+                        lambda: st.bar_chart(
+                            halo_econ_ind_df.loc[
+                                ["Indirect", "Induced"],
+                                ["Labor Income ($)", "Value Added ($)", "Economic Output ($)"],
+                            ]
+                        ),
+                        halo_econ_ind_df,
+                        title="Regional Economic Indicator Summary",
+                        summary_text=halo_ind_summary,
+                        table_caption="Regional Economic Indicator Summary (Employment, Labor Income, Value Added & Output)",
+                        key_prefix="econ_indicator_summary_t2",
+                        expander_label="Accessible Regional Economic Indicator Table",
+                    )
+                    st.dataframe(halo_econ_ind_df.reset_index(), hide_index=True, width="stretch")
+                with halo_fisc_col:
+                    render_heading(
+                        "Regional 4-Tier Fiscal Impact Summary",
+                        level=3,
+                        visual_level=4,
+                    )
+                    render_accessible_chart(
+                        lambda: st.bar_chart(halo_fiscal_chart_df),
+                        halo_fiscal_df,
+                        title="Regional 4-Tier Fiscal Impact Summary",
+                        summary_text=halo_fiscal_summary,
+                        table_caption="Regional 4-Tier Fiscal Impact Summary (Federal, State, County & Municipal)",
+                        key_prefix="econ_fiscal_summary_t2",
+                        expander_label="Accessible Regional 4-Tier Fiscal Impact Table",
+                    )
+                    st.dataframe(halo_fiscal_df.reset_index(), hide_index=True, width="stretch")
 
         with t3:
             if current_mods:
@@ -5932,7 +6071,10 @@ def main() -> None:
             f"Impact metrics updated for {selected_display_name} (GEOID {primary_geoid}): "
             f"${tot_capex:,}M capital investment, {int(primary_proj_jobs):,} total local jobs "
             f"(+{int(primary_jobs_created)} net local lift), +{int(halo_total_jobs)} regional spillover jobs, "
-            f"${tot_tax:,.0f} host municipal tax lift."
+            f"${projection['total_labor_income']:,.0f} total labor income, "
+            f"${projection['total_value_added']:,.0f} value added (GDP), "
+            f"${tot_tax:,.0f} host municipal tax lift, and "
+            f"${projection['total_multi_tier_tax']:,.0f} total 4-tier tax lift."
         )
 
         # --- SCENARIO EXPORTS ---

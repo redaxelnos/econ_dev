@@ -803,3 +803,72 @@ class TestScenarioImportBounds:
         with config_path.open("rb") as fh:
             config = tomllib.load(fh)
         assert config.get("server", {}).get("maxUploadSize") == 2
+
+
+class TestPortfolioIndicatorsAndFourTierFiscal:
+    def test_portfolio_and_comparison_include_indicators_and_4tier_taxes(self):
+        gdf = _make_sample_gdf()
+        snapshots: dict = {}
+        save_scenario_snapshot(
+            snapshots,
+            "Community Retail",
+            {"42003010301": ["Small / Community-Scale Grocery Store / Supermarket"]},
+        )
+        save_scenario_snapshot(
+            snapshots,
+            "Regional Tech & Transit",
+            {
+                "42003010301": [
+                    "Medium / Regional-Scale Tech / R&D Campus",
+                    "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+                ]
+            },
+        )
+
+        comp = build_scenario_comparison(
+            gdf,
+            snapshots,
+            baseline_name="Community Retail",
+            comparison_names=["Regional Tech & Transit"],
+        )
+        base_port = comp["portfolios"]["Community Retail"]
+        tech_port = comp["portfolios"]["Regional Tech & Transit"]
+
+        for port in (base_port, tech_port):
+            assert 0 < port["total_labor_income"] <= port["total_value_added"]
+            assert port["total_value_added"] <= port["total_economic_output"]
+            assert port["host_tax_municipal"] == port["host_tax_lift"]
+            assert port["total_tax_municipal"] == pytest.approx(port["total_tax_lift"])
+            assert port["total_multi_tier_tax_lift"] == pytest.approx(
+                port["total_tax_federal"]
+                + port["total_tax_state"]
+                + port["total_tax_county"]
+                + port["total_tax_municipal"]
+            )
+            for band_key in (
+                "total_labor_income",
+                "total_value_added",
+                "total_economic_output",
+                "total_multi_tier_tax_lift",
+            ):
+                assert band_key in port["sensitivity_band"]
+
+        # Comparison records & CSV export include new deltas
+        comp_rec = comp["comparison_records"][1]
+        assert comp_rec["delta_total_labor_income"] > 0
+        assert comp_rec["delta_total_value_added"] > 0
+        assert comp_rec["delta_total_economic_output"] > 0
+        assert comp_rec["delta_total_multi_tier_tax_lift"] > 0
+
+        csv_text = export_comparison_csv(comp["comparison_records"])
+        rows = list(csv.DictReader(io.StringIO(csv_text)))
+        assert "delta_total_labor_income" in rows[1]
+        assert "delta_total_multi_tier_tax_lift" in rows[1]
+
+        # JSON bundle preserves new portfolio totals
+        json_bundle = json.loads(export_scenarios_json(gdf, snapshots))
+        totals0 = json_bundle["scenarios"][0]["portfolio_totals"]
+        assert totals0["total_labor_income"] == pytest.approx(base_port["total_labor_income"])
+        assert totals0["total_multi_tier_tax_lift"] == pytest.approx(
+            base_port["total_multi_tier_tax_lift"]
+        )

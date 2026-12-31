@@ -28,6 +28,8 @@ from simulation_utils import (
     MAX_URL_QUERY_LENGTH,
     _decompress_mods_payload,
     apply_recommended_anchor,
+    build_economic_indicator_summary_df,
+    build_fiscal_impact_summary_df,
     build_halo_breakdown_df,
     build_io_breakdown_df,
     build_phase_timeline_df,
@@ -1547,3 +1549,283 @@ class TestAnchorRecommendations:
         # Reject non-canonical anchor names
         with pytest.raises(ValueError, match="canonical IO_MATRIX"):
             apply_recommended_anchor(mods, "42003020100", "Medium / Regional Hospital")
+
+
+class TestEconomicIndicatorsAndFourTierFiscal:
+    def test_all_29_io_matrix_anchors_define_valid_indicators_and_4tier_taxes(self):
+        assert len(IO_MATRIX) == 29
+        legacy_keys = {
+            "capex",
+            "const",
+            "direct",
+            "indirect",
+            "induced",
+            "tax",
+            "retail",
+            "housing",
+        }
+        new_keys = {
+            "labor_income",
+            "value_added",
+            "economic_output",
+            "tax_federal",
+            "tax_state",
+            "tax_county",
+            "tax_municipal",
+        }
+        for name, entry in IO_MATRIX.items():
+            assert legacy_keys.issubset(entry.keys()), f"Missing legacy keys in {name}"
+            assert new_keys.issubset(entry.keys()), f"Missing new keys in {name}"
+            assert 0 < entry["labor_income"] <= entry["value_added"] <= entry["economic_output"], (
+                f"Economic accounting identity violated for {name}"
+            )
+            assert entry["tax_federal"] > 0
+            assert entry["tax_state"] > 0
+            assert entry["tax_county"] > 0
+            assert entry["tax_municipal"] > 0
+            assert entry["tax_municipal"] == entry["tax"], (
+                f"Municipal tax must stay aligned with legacy tax for {name}"
+            )
+
+    def test_preset_baseline_totals_sums_new_indicators_and_tax_tiers(self):
+        anchors = [
+            "Small / Community-Scale Hospital / Medical Center",
+            "Medium / Regional-Scale Tech / R&D Campus",
+        ]
+        totals = compute_preset_baseline_totals(anchors)
+        e0 = IO_MATRIX[anchors[0]]
+        e1 = IO_MATRIX[anchors[1]]
+        assert totals["labor_income"] == pytest.approx(e0["labor_income"] + e1["labor_income"])
+        assert totals["value_added"] == pytest.approx(e0["value_added"] + e1["value_added"])
+        assert totals["economic_output"] == pytest.approx(
+            e0["economic_output"] + e1["economic_output"]
+        )
+        assert totals["tax_federal"] == pytest.approx(e0["tax_federal"] + e1["tax_federal"])
+        assert totals["tax_state"] == pytest.approx(e0["tax_state"] + e1["tax_state"])
+        assert totals["tax_county"] == pytest.approx(e0["tax_county"] + e1["tax_county"])
+        assert totals["tax_municipal"] == pytest.approx(totals["tax"])
+
+    def test_projection_identities_and_4tier_tax_alignment(self):
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010300"].iloc[0]
+        anchors = ["Medium / Regional-Scale Hospital / Medical Center"]
+        proj = compute_tract_io_projection("42003010300", row, anchors)
+
+        # Direct, Indirect, Induced, and Total accounting identities
+        for prefix in ("direct", "indirect", "induced", "total", "local", "halo"):
+            li = proj[f"{prefix}_labor_income"]
+            va = proj[f"{prefix}_value_added"]
+            out = proj[f"{prefix}_economic_output"]
+            assert 0 < li <= va <= out, f"Identity failed for {prefix}"
+
+        # Component additivity
+        assert proj["total_labor_income"] == pytest.approx(
+            proj["direct_labor_income"]
+            + proj["indirect_labor_income"]
+            + proj["induced_labor_income"]
+        )
+        assert proj["total_value_added"] == pytest.approx(
+            proj["direct_value_added"] + proj["indirect_value_added"] + proj["induced_value_added"]
+        )
+        assert proj["total_economic_output"] == pytest.approx(
+            proj["direct_economic_output"]
+            + proj["indirect_economic_output"]
+            + proj["induced_economic_output"]
+        )
+        assert proj["local_labor_income"] + proj["halo_labor_income"] == pytest.approx(
+            proj["total_labor_income"]
+        )
+        assert proj["local_value_added"] + proj["halo_value_added"] == pytest.approx(
+            proj["total_value_added"]
+        )
+        assert proj["local_economic_output"] + proj["halo_economic_output"] == pytest.approx(
+            proj["total_economic_output"]
+        )
+
+        # 4-tier fiscal alignment with legacy keys
+        assert proj["host_tax_municipal"] == proj["tot_tax"]
+        assert proj["halo_tax_municipal"] == pytest.approx(proj["halo_tax"])
+        assert proj["total_tax_municipal"] == pytest.approx(proj["tot_tax"] + proj["halo_tax"])
+        assert proj["host_tax_total"] == (
+            proj["host_tax_federal"]
+            + proj["host_tax_state"]
+            + proj["host_tax_county"]
+            + proj["host_tax_municipal"]
+        )
+        assert proj["halo_tax_total"] == pytest.approx(
+            proj["halo_tax_federal"]
+            + proj["halo_tax_state"]
+            + proj["halo_tax_county"]
+            + proj["halo_tax_municipal"]
+        )
+        assert proj["total_multi_tier_tax"] == pytest.approx(
+            proj["host_tax_total"] + proj["halo_tax_total"]
+        )
+
+    def test_overrides_and_synergy_scale_indicators_and_4tier_taxes_consistently(self):
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010300"].iloc[0]
+        anchors = [
+            "Medium / Regional-Scale Hospital / Medical Center",
+            "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+        ]
+        base_proj = compute_tract_io_projection("42003010300", row, anchors)
+        assert base_proj["synergy_active"] is True
+        assert base_proj["synergy_multiplier"] == 1.25
+
+        # Double direct jobs, 1.5x multiplier_scale, 0.7 local_capture, 0.5 halo_tax_ratio
+        base_direct_sum = IO_MATRIX[anchors[0]]["direct"] + IO_MATRIX[anchors[1]]["direct"]
+        scaled_proj = compute_tract_io_projection(
+            "42003010300",
+            row,
+            anchors,
+            overrides={
+                "direct": base_direct_sum * 2,
+                "multiplier_scale": 1.5,
+                "local_capture": 0.70,
+                "halo_tax_ratio": 0.50,
+            },
+        )
+        # Direct labor income doubles when direct jobs double
+        assert scaled_proj["direct_labor_income"] == pytest.approx(
+            base_proj["direct_labor_income"] * 2.0
+        )
+        # Host tax tiers scale by direct_ratio (2.0) * multiplier_scale (1.5) = 3.0
+        assert scaled_proj["host_tax_federal"] == int(
+            (IO_MATRIX[anchors[0]]["tax_federal"] + IO_MATRIX[anchors[1]]["tax_federal"])
+            * 3.0
+            * 1.25
+        )
+        assert scaled_proj["host_tax_municipal"] == scaled_proj["tot_tax"]
+        # Halo taxes use overridden halo_tax_ratio (0.50)
+        assert scaled_proj["halo_tax_state"] == pytest.approx(scaled_proj["host_tax_state"] * 0.50)
+        assert scaled_proj["halo_tax_municipal"] == pytest.approx(scaled_proj["halo_tax"])
+        # Local vs Halo indicator split reflects 0.70 / 0.30 capture
+        secondary_li = scaled_proj["indirect_labor_income"] + scaled_proj["induced_labor_income"]
+        assert scaled_proj["halo_labor_income"] == pytest.approx(secondary_li * 0.30)
+
+    def test_sensitivity_band_and_summary_dataframes(self):
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010300"].iloc[0]
+        proj = compute_tract_io_projection(
+            "42003010300", row, ["Medium / Regional-Scale Tech / R&D Campus"]
+        )
+        band = compute_sensitivity_band(proj)
+        for key in (
+            "total_labor_income",
+            "total_value_added",
+            "total_economic_output",
+            "total_multi_tier_tax_lift",
+        ):
+            assert band[key]["low"] == pytest.approx(round(band[key]["base"] * 0.8, 2))
+            assert band[key]["high"] == pytest.approx(round(band[key]["base"] * 1.2, 2))
+            assert band[key]["base"] > 0
+
+        sens_local = build_sensitivity_summary_df(proj, focus="local")
+        sens_halo = build_sensitivity_summary_df(proj, focus="halo")
+        for df in (sens_local, sens_halo):
+            metrics = set(df["Metric"])
+            assert "Total Labor Income" in metrics
+            assert "Total Value Added (GDP)" in metrics
+            assert "Total Economic Output" in metrics
+            assert "Total Multi-Tier Tax Lift" in metrics
+
+        ind_df = build_economic_indicator_summary_df(proj)
+        assert list(ind_df.index) == ["Direct", "Indirect", "Induced", "Total"]
+        assert list(ind_df.columns) == [
+            "Employment",
+            "Labor Income ($)",
+            "Value Added ($)",
+            "Economic Output ($)",
+        ]
+        assert ind_df.loc["Total", "Labor Income ($)"] == pytest.approx(proj["total_labor_income"])
+        assert ind_df.loc["Total", "Value Added ($)"] == pytest.approx(proj["total_value_added"])
+        assert ind_df.loc["Total", "Economic Output ($)"] == pytest.approx(
+            proj["total_economic_output"]
+        )
+
+        fiscal_df = build_fiscal_impact_summary_df(proj)
+        assert list(fiscal_df.index) == ["Federal", "State", "County", "Municipal", "Total"]
+        assert list(fiscal_df.columns) == [
+            "Host Tract ($)",
+            "Regional Halo ($)",
+            "Combined Total ($)",
+        ]
+        assert fiscal_df.loc["Municipal", "Host Tract ($)"] == pytest.approx(proj["tot_tax"])
+        assert fiscal_df.loc["Total", "Combined Total ($)"] == pytest.approx(
+            proj["total_multi_tier_tax"]
+        )
+
+    def test_exports_and_memoization_include_indicators_and_4tier_taxes(self):
+        gdf = _make_sample_gdf()
+        mods = {
+            "42003010300": ["Medium / Regional-Scale Hospital / Medical Center"],
+            "42101000100": ["Small / Community-Scale Tech / R&D Campus"],
+        }
+        session_state: dict = {}
+        records, csv_text, json_text, html_text = get_memoized_scenario_exports(
+            session_state=session_state,
+            gdf_mapped=gdf,
+            tract_modifications=mods,
+            selected_geoid="42003010300",
+            selected_region="Pittsburgh <Test>",
+            scope="all",
+            include_html=True,
+        )
+        assert len(records) == 2
+
+        # CSV includes new columns and legacy columns
+        csv_rows = list(csv.DictReader(io.StringIO(csv_text)))
+        assert len(csv_rows) == 2
+        for col in (
+            "total_labor_income",
+            "total_value_added",
+            "total_economic_output",
+            "host_tax_federal",
+            "host_tax_state",
+            "host_tax_county",
+            "host_tax_municipal",
+            "total_multi_tier_tax_yield",
+            "host_tax_lift",
+            "total_annual_tax_yield",
+        ):
+            assert col in csv_rows[0]
+
+        # JSON summary includes new totals and sensitivity bands
+        parsed = json.loads(json_text)
+        summary = parsed["summary"]
+        assert summary["total_labor_income"] > 0
+        assert summary["total_value_added"] >= summary["total_labor_income"]
+        assert summary["total_economic_output"] >= summary["total_value_added"]
+        assert summary["total_tax_federal"] > 0
+        assert summary["total_tax_state"] > 0
+        assert summary["total_tax_county"] > 0
+        assert summary["total_tax_municipal"] == pytest.approx(summary["total_annual_tax_yield"])
+        assert summary["total_multi_tier_tax_yield"] > summary["total_tax_municipal"]
+        assert "total_labor_income" in summary["sensitivity_band"]
+        assert "total_multi_tier_tax_lift" in summary["sensitivity_band"]
+
+        # HTML brief includes indicator & 4-tier fiscal tables and escapes dynamic labels
+        assert "Economic Indicator Summary (Direct, Indirect &amp; Induced)" in html_text
+        assert "4-Tier Fiscal Impact Summary" in html_text
+        assert "Federal" in html_text and "State" in html_text and "County" in html_text
+        assert "Pittsburgh &lt;Test&gt;" in html_text
+        assert "Pittsburgh <Test>" not in html_text
+
+        # Memoization updates when overrides change
+        records2, _, json_text2, html_text2 = get_memoized_scenario_exports(
+            session_state=session_state,
+            gdf_mapped=gdf,
+            tract_modifications=mods,
+            selected_geoid="42003010300",
+            selected_region="Pittsburgh <Test>",
+            scope="all",
+            tract_input_overrides={"42003010300": {"multiplier_scale": 1.5}},
+            include_html=True,
+        )
+        assert (
+            json.loads(json_text2)["summary"]["total_multi_tier_tax_yield"]
+            > summary["total_multi_tier_tax_yield"]
+        )
+        assert html_text2 != html_text
+        assert records2 != records
