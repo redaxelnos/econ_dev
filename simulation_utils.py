@@ -2398,17 +2398,18 @@ def export_scenario_html_brief(
             )
         multi_tract_section_html = (
             '<section class="brief-section">'
-            "<h3>Simulated Tracts Breakdown</h3>"
+            "<h2>Simulated Tracts Breakdown</h2>"
             '<div class="table-wrap">'
             "<table>"
+            "<caption>Simulated Tracts Breakdown</caption>"
             "<thead><tr>"
-            '<th style="width:28%">Census Tract</th>'
-            '<th class="num" style="width:10%">Anchors</th>'
-            '<th class="num" style="width:12%">CapEx</th>'
-            '<th class="num" style="width:13%">Const. Jobs</th>'
-            '<th class="num" style="width:13%">Stab. Jobs</th>'
-            '<th class="num" style="width:13%">Annual Tax</th>'
-            '<th class="num" style="width:11%">Home Lift</th>'
+            '<th scope="col" style="width:28%">Census Tract</th>'
+            '<th scope="col" class="num" style="width:10%">Anchors</th>'
+            '<th scope="col" class="num" style="width:12%">CapEx</th>'
+            '<th scope="col" class="num" style="width:13%">Const. Jobs</th>'
+            '<th scope="col" class="num" style="width:13%">Stab. Jobs</th>'
+            '<th scope="col" class="num" style="width:13%">Annual Tax</th>'
+            '<th scope="col" class="num" style="width:11%">Home Lift</th>'
             "</tr></thead>"
             f"<tbody>{''.join(tract_rows)}</tbody>"
             "</table>"
@@ -2538,7 +2539,7 @@ def export_scenario_html_brief(
       break-inside: avoid;
       page-break-inside: avoid;
     }}
-    h3 {{
+    h2 {{
       margin: 0 0 8px 0;
       font-size: 11px;
       font-weight: 700;
@@ -2556,6 +2557,16 @@ def export_scenario_html_brief(
       border-collapse: collapse;
       table-layout: fixed;
       word-wrap: break-word;
+    }}
+    caption {{
+      caption-side: top;
+      text-align: left;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface-tint);
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border);
     }}
     thead {{
       display: table-header-group;
@@ -2684,7 +2695,7 @@ def export_scenario_html_brief(
       break-inside: avoid;
       page-break-inside: avoid;
     }}
-    .phase-card h4 {{
+    .phase-card h3 {{
       margin: 0 0 6px 0;
       font-size: 13px;
       color: var(--primary);
@@ -2781,13 +2792,14 @@ def export_scenario_html_brief(
       </section>
 
       <section class="brief-section">
-        <h3>Projected Economic &amp; Fiscal Impact</h3>
+        <h2>Projected Economic &amp; Fiscal Impact</h2>
         <div class="table-wrap">
           <table>
+            <caption>Projected Economic &amp; Fiscal Impact</caption>
             <thead>
               <tr>
-                <th style="width:65%">Impact Metric</th>
-                <th class="num" style="width:35%">Simulated Value</th>
+                <th scope="col" style="width:65%">Impact Metric</th>
+                <th scope="col" class="num" style="width:35%">Simulated Value</th>
               </tr>
             </thead>
             <tbody>
@@ -2829,20 +2841,21 @@ def export_scenario_html_brief(
       </section>
 
       <section class="brief-section">
-        <h3>Deployed Anchor Portfolio</h3>
+        <h2>Deployed Anchor Portfolio</h2>
         {anchors_section_html}
       </section>
 
       {multi_tract_section_html}
 
       <section class="brief-section">
-        <h3>Regional Spillover Impact</h3>
+        <h2>Regional Spillover Impact</h2>
         <div class="table-wrap">
           <table>
+            <caption>Regional Spillover Impact</caption>
             <thead>
               <tr>
-                <th style="width:65%">Spillover Component</th>
-                <th class="num" style="width:35%">Projected Value</th>
+                <th scope="col" style="width:65%">Spillover Component</th>
+                <th scope="col" class="num" style="width:35%">Projected Value</th>
               </tr>
             </thead>
             <tbody>
@@ -2880,34 +2893,35 @@ def export_scenario_html_brief(
       </section>
 
       <section class="brief-section">
-        <h3>Phased Workforce Milestones</h3>
+        <h2>Phased Workforce Milestones</h2>
         <div class="phase-grid">
           <div class="phase-card">
-            <h4>Phase 1: Years 0&ndash;{max_build_years} (Development)</h4>
+            <h3>Phase 1: Years 0&ndash;{max_build_years} (Development)</h3>
             <p><strong>Peak Construction:</strong> {total_const:,} temporary jobs</p>
             <p><strong>CapEx Deployed:</strong> {_format_capex_millions(total_capex)}</p>
           </div>
           <div class="phase-card">
-            <h4>Phase 2: Years {max_build_years + 1}&ndash;{max_build_years + 3} (Ramp-Up)</h4>
+            <h3>Phase 2: Years {max_build_years + 1}&ndash;{max_build_years + 3} (Ramp-Up)</h3>
             <p><strong>Direct Hiring:</strong> {total_direct:,} permanent jobs</p>
             <p><strong>Core Sectors:</strong> {core_sectors_safe}</p>
             <p><strong>Host Tax Base (50%):</strong> ${total_host_tax * 0.5:,.0f}</p>
           </div>
           <div class="phase-card">
-            <h4>Phase 3: Years {max_build_years + 4}+ (Maturation)</h4>
+            <h3>Phase 3: Years {max_build_years + 4}+ (Maturation)</h3>
             <p><strong>Full Stabilization:</strong> {total_stabilized:,} total jobs</p>
             <p><strong>Full Annual Tax Yield:</strong> ${total_tax:,.0f}</p>
           </div>
         </div>
         <div class="table-wrap">
           <table>
+            <caption>Phased Workforce Milestones</caption>
             <thead>
               <tr>
-                <th style="width:20%">Milestone</th>
-                <th class="num" style="width:20%">Construction (Temp)</th>
-                <th class="num" style="width:20%">Direct Permanent</th>
-                <th class="num" style="width:20%">Indirect, Induced &amp; Halo</th>
-                <th class="num" style="width:20%">Combined Jobs</th>
+                <th scope="col" style="width:20%">Milestone</th>
+                <th scope="col" class="num" style="width:20%">Construction (Temp)</th>
+                <th scope="col" class="num" style="width:20%">Direct Permanent</th>
+                <th scope="col" class="num" style="width:20%">Indirect, Induced &amp; Halo</th>
+                <th scope="col" class="num" style="width:20%">Combined Jobs</th>
               </tr>
             </thead>
             <tbody>

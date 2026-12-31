@@ -346,3 +346,125 @@ def test_econ_dev_contrast_tokens_and_click_popup_compliance():
     rendered = m._repr_html_()
     assert "bindPopup" in rendered
     assert "font-size: 0.75rem" in rendered
+
+
+def test_sensitivity_tables_have_accessible_companions():
+    import simulation_utils
+
+    source = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+    assert 'key_prefix="econ_local_sensitivity_table"' in source
+    assert 'key_prefix="econ_halo_sensitivity_table"' in source
+
+    sample_projection = {
+        "local_jobs_created": 240.0,
+        "halo_total_jobs": 115.0,
+        "host_tax_lift": 1_800_000.0,
+        "halo_tax_lift": 620_000.0,
+    }
+    for focus, caption in (
+        ("local", "Local Host Impact Sensitivity Band (0.8x / 1.0x / 1.2x)"),
+        ("halo", "Regional Halo Impact Sensitivity Band (0.8x / 1.0x / 1.2x)"),
+    ):
+        df = simulation_utils.build_sensitivity_summary_df(sample_projection, focus=focus)
+        markup = a11y_helpers.build_accessible_table_html(df, caption=caption)
+        assert f"<caption>{caption}</caption>" in markup
+        for col in ("Metric", "Low (0.8x)", "Base (1.0x)", "High (1.2x)"):
+            assert f'<th scope="col">{col}</th>' in markup
+
+
+def _extract_top_level_def(source: str, func_name: str) -> str:
+    lines = source.splitlines(keepends=True)
+    start_idx = next(i for i, line in enumerate(lines) if line.startswith(f"def {func_name}("))
+    end_idx = len(lines)
+    for i in range(start_idx + 1, len(lines)):
+        line = lines[i]
+        if line.startswith(("def ", "class ", "@", "if __name__")):
+            end_idx = i
+            break
+    return "".join(lines[start_idx:end_idx])
+
+
+def test_phase_timeline_chart_labels_meet_wcag_aa_contrast():
+    import altair as alt
+
+    source = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+    fn_src = _extract_top_level_def(source, "build_phase_timeline_chart")
+    ns = {"alt": alt, "pd": pd}
+    exec(compile(ast.parse(fn_src), "<app.py>", "exec"), ns)
+
+    tl_df = pd.DataFrame(
+        {
+            "Year": ["Year 1", "Year 2", "Year 3"],
+            "Construction Jobs (Temporary)": [400, 200, 0],
+            "Direct Permanent Jobs": [0, 150, 300],
+            "Indirect, Induced & Halo Jobs": [0, 90, 210],
+        }
+    )
+    spec = ns["build_phase_timeline_chart"](tl_df).to_dict()
+    text_layer = next(
+        layer
+        for layer in spec["layer"]
+        if (layer["mark"] if isinstance(layer["mark"], str) else layer["mark"]["type"]) == "text"
+    )
+    line_layer = next(
+        layer
+        for layer in spec["layer"]
+        if (layer["mark"] if isinstance(layer["mark"], str) else layer["mark"]["type"]) == "line"
+    )
+    point_layer = next(
+        layer
+        for layer in spec["layer"]
+        if (layer["mark"] if isinstance(layer["mark"], str) else layer["mark"]["type"]) == "point"
+    )
+    assert "strokeDash" in line_layer["encoding"]
+    assert "shape" in point_layer["encoding"]
+    color_range = text_layer["encoding"]["color"]["scale"]["range"]
+    assert color_range == ["#0072B2", "#007556", "#B34700"]
+    for color in color_range:
+        assert _contrast_ratio(color, "#ffffff") >= 4.5
+
+
+def test_shareable_link_strip_uses_native_responsive_layout_and_high_contrast_border():
+    source = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+    build_src = _extract_top_level_def(source, "_build_shareable_url")
+    render_src = _extract_top_level_def(source, "_render_shareable_link_strip")
+    assert "components.html" not in render_src
+    assert "height=96" not in render_src
+    assert "#bec9c7" not in render_src
+    assert 'st.container(key="shareable_link_strip")' in render_src
+    assert "wrap_lines=True" in render_src
+    assert "mount_live_region(" in render_src
+
+    light_css = a11y_helpers.get_a11y_css(theme="light")
+    assert ".st-key-shareable_link_strip" in light_css
+    assert _contrast_ratio("#6c757d", "#ffffff") >= 3.0
+    assert _contrast_ratio("#6c757d", "#f9f9ff") >= 3.0
+
+    # Execute _build_shareable_url and _render_shareable_link_strip with mocked st
+    fake_st = MagicMock()
+    fake_st.context.headers = {"Host": "econ.example.com", "X-Forwarded-Proto": "https"}
+    fake_container = MagicMock()
+    fake_st.container.return_value.__enter__.return_value = fake_container
+    fake_region = MagicMock()
+    fake_mount = MagicMock(return_value=fake_region)
+
+    ns = {
+        "st": fake_st,
+        "logger": MagicMock(),
+        "mount_live_region": fake_mount,
+    }
+    exec(compile(ast.parse(build_src + "\n" + render_src), "<app.py>", "exec"), ns)
+
+    ns["_render_shareable_link_strip"]("?region=Pittsburgh&tract=42003010300", None)
+    fake_st.container.assert_called_once_with(key="shareable_link_strip")
+    fake_st.code.assert_called_once_with(
+        "https://econ.example.com/?region=Pittsburgh&tract=42003010300",
+        language=None,
+        wrap_lines=True,
+    )
+    fake_mount.assert_called_once_with("econ-share-link-status", politeness="polite")
+    fake_region.announce.assert_called_once()
+
+    # Fallback when headers are unavailable
+    fake_st.context.headers = {}
+    assert ns["_build_shareable_url"]("?region=Pittsburgh") == "?region=Pittsburgh"

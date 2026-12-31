@@ -1328,6 +1328,46 @@ class TestExecutiveHtmlBriefAndMemoization:
         assert "B25077_001E" in brief_html
         assert "OpenStreetMap" in brief_html
 
+    def test_export_scenario_html_brief_semantic_headings_and_table_markup(self):
+        import itertools
+        import re
+
+        gdf = _make_sample_gdf()
+        mods = {
+            "42003010300": [FEATURE_OPTIONS[1]],
+            "42101000100": [FEATURE_OPTIONS[22]],
+        }
+        records = build_scenario_export_records(gdf, mods, "42003010300", "Pittsburgh", scope="all")
+        brief_html = export_scenario_html_brief(
+            records,
+            selected_region="Pittsburgh",
+            scope="all",
+            tract_display_names={
+                "42003010300": "Allegheny County Tract 103",
+                "42101000100": "Philadelphia County Tract 1",
+            },
+        )
+        # Verify heading sequence: h1 -> h2 -> h3 with no skipped levels or h4+
+        body_html = brief_html.split("<body>", 1)[1]
+        heading_levels = [int(m) for m in re.findall(r"<h([1-6])\b", body_html)]
+        assert heading_levels[0] == 1
+        assert 2 in heading_levels
+        assert 3 in heading_levels
+        assert all(level <= 3 for level in heading_levels)
+        for prev, curr in itertools.pairwise(heading_levels):
+            assert curr <= prev + 1, f"Skipped heading level: h{prev} -> h{curr}"
+
+        # Verify all 4 tables have <caption> and every <th> has scope="col"
+        tables = re.findall(r"<table>(.*?)</table>", body_html, flags=re.DOTALL)
+        assert len(tables) == 4
+        for table_inner in tables:
+            captions = re.findall(r"<caption>([^<]+)</caption>", table_inner)
+            assert len(captions) == 1 and captions[0].strip()
+            th_tags = re.findall(r"<th\b[^>]*>", table_inner)
+            assert len(th_tags) >= 2
+            for th in th_tags:
+                assert 'scope="col"' in th
+
     def test_export_scenario_html_brief_escapes_html_injection(self):
         records = [
             {

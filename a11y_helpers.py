@@ -107,16 +107,6 @@ def render_heading(
         visual_level=visual_level,
         extra_class=extra_class,
         emoji=emoji,
-    target = (st.sidebar if sidebar else st) if container is None else container
-    target.markdown(
-        build_heading_html(
-            text,
-            level=level,
-            visual_level=visual_level,
-            extra_class=extra_class,
-            emoji=emoji,
-        ),
-        unsafe_allow_html=True,
     )
     target = (st.sidebar if sidebar else st) if container is None else container
     target.markdown(markup, unsafe_allow_html=True)
@@ -269,13 +259,11 @@ def flush_live_announcement(
 
 
 def get_a11y_css(theme: str = "dark") -> str:
-    """Return CSS for accessible headings, live regions, summaries, and semantic companion tables."""
     """Return CSS for semantic headings, sr-only live regions, visualization summaries, and companion tables."""
     if theme == "light":
         return (
             "<style>\n"
             + _SHARED_HEADING_SR_CSS
-            + _SR_ONLY_CSS
             + """
             .a11y-viz-summary {
                 background-color: #f8f9fa;
@@ -340,6 +328,24 @@ def get_a11y_css(theme: str = "dark") -> str:
             table.a11y-data-table tbody tr:nth-child(even) {
                 background-color: #f9fafb;
             }
+            .st-key-shareable_link_strip {
+                background-color: #ffffff;
+                border: 1px solid #6c757d;
+                border-radius: 8px;
+                padding: 12px 14px;
+                margin: 8px 0 12px 0;
+            }
+            .st-key-shareable_link_strip [data-testid="stCode"] {
+                background-color: #f9f9ff;
+                border: 1px solid #6c757d;
+                border-radius: 6px;
+            }
+            .st-key-shareable_link_strip pre {
+                background-color: #f9f9ff;
+                border: none;
+                overflow-wrap: anywhere;
+                word-break: break-word;
+            }
         </style>
         """
         )
@@ -347,7 +353,6 @@ def get_a11y_css(theme: str = "dark") -> str:
     return (
         "<style>\n"
         + _SHARED_HEADING_SR_CSS
-        + _SR_ONLY_CSS
         + """
         .a11y-heading { color: #f0f6fc; }
         .a11y-viz-summary {
