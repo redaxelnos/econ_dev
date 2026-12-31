@@ -2752,7 +2752,7 @@ class StartupDataResult(tuple):
         gdf_infra: gpd.GeoDataFrame,
         load_timestamps: dict[str, str],
         layer_statuses: dict[str, dict[str, Any]] | None = None,
-    ) -> "StartupDataResult":
+    ) -> StartupDataResult:
         instance = super().__new__(
             cls,
             (
@@ -2850,7 +2850,7 @@ def load_startup_data(
     data_config: dict,
     max_workers: int = STARTUP_MAX_WORKERS,
     manifest_path: str | None = None,
-) -> "StartupDataResult":
+) -> StartupDataResult:
     """Load core and optional startup datasets concurrently, preferring local GeoParquet snapshots."""
     worker_count = max(1, min(max_workers, STARTUP_MAX_WORKERS))
     resolved_manifest = Path(manifest_path) if manifest_path else MANIFEST_PATH
