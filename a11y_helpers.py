@@ -107,16 +107,6 @@ def render_heading(
         visual_level=visual_level,
         extra_class=extra_class,
         emoji=emoji,
-    target = (st.sidebar if sidebar else st) if container is None else container
-    target.markdown(
-        build_heading_html(
-            text,
-            level=level,
-            visual_level=visual_level,
-            extra_class=extra_class,
-            emoji=emoji,
-        ),
-        unsafe_allow_html=True,
     )
     target = (st.sidebar if sidebar else st) if container is None else container
     target.markdown(markup, unsafe_allow_html=True)
@@ -275,7 +265,6 @@ def get_a11y_css(theme: str = "dark") -> str:
         return (
             "<style>\n"
             + _SHARED_HEADING_SR_CSS
-            + _SR_ONLY_CSS
             + """
             .a11y-viz-summary {
                 background-color: #f8f9fa;
@@ -347,7 +336,6 @@ def get_a11y_css(theme: str = "dark") -> str:
     return (
         "<style>\n"
         + _SHARED_HEADING_SR_CSS
-        + _SR_ONLY_CSS
         + """
         .a11y-heading { color: #f0f6fc; }
         .a11y-viz-summary {

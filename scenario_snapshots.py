@@ -5,11 +5,12 @@ side-by-side comparison deltas, and CSV/JSON serialization for PA Economic Gap A
 from __future__ import annotations
 
 import copy
+import hashlib
 import html
 import itertools
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, MutableMapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -208,6 +209,7 @@ def compute_scenario_portfolio(
     gdf_mapped: gpd.GeoDataFrame,
     tract_modifications: dict[str, Iterable[str]] | None,
     tract_input_overrides: dict[str, dict[str, Any]] | None = None,
+    geoid_to_pos: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Aggregate tract-level and multi-tract portfolio I-O totals for a scenario.
 
@@ -249,8 +251,9 @@ def compute_scenario_portfolio(
         totals["missing_geoids"] = sorted(mods.keys()) if mods else []
         return totals
 
-    spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
-    geoid_to_pos: dict[str, int] = spatial_lookup["geoid_to_pos"]
+    if geoid_to_pos is None:
+        spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
+        geoid_to_pos = spatial_lookup["geoid_to_pos"]
     housing_pcts: list[float] = []
 
     for geoid in sorted(mods.keys()):
@@ -362,6 +365,7 @@ def build_scenario_comparison(
     snapshots: dict[str, dict[str, Any]],
     baseline_name: str,
     comparison_names: list[str] | None = None,
+    geoid_to_pos: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Build side-by-side comparison records, display DataFrame, and per-tract breakdowns."""
     if baseline_name not in snapshots:
@@ -372,6 +376,12 @@ def build_scenario_comparison(
         if name in snapshots and name != baseline_name and name not in ordered_names:
             ordered_names.append(name)
 
+    resolved_geoid_to_pos = geoid_to_pos
+    if resolved_geoid_to_pos is None and gdf_mapped is not None and not gdf_mapped.empty:
+        resolved_geoid_to_pos = {}
+        for pos, geoid_val in enumerate(gdf_mapped["GEOID"].tolist()):
+            resolved_geoid_to_pos.setdefault(str(geoid_val), pos)
+
     portfolios: dict[str, dict[str, Any]] = {}
     for name in ordered_names:
         snap = snapshots[name]
@@ -379,6 +389,7 @@ def build_scenario_comparison(
             gdf_mapped,
             snap.get("tract_modifications", {}),
             tract_input_overrides=snap.get("tract_input_overrides"),
+            geoid_to_pos=resolved_geoid_to_pos,
         )
 
     base_port = portfolios[baseline_name]
@@ -669,3 +680,77 @@ def import_scenarios_json(
             warnings.append(msg)
 
     return updated, imported_names, warnings
+
+
+def _snapshot_content_fingerprint(
+    snapshots: dict[str, dict[str, Any]],
+    ordered_names: list[str],
+) -> str:
+    """Return a deterministic SHA-256 fingerprint for the selected scenario snapshots."""
+    payload = [
+        {
+            "name": name,
+            "created_at": snapshots[name].get("created_at", ""),
+            "tract_modifications": normalize_tract_modifications(
+                snapshots[name].get("tract_modifications", {})
+            ),
+            "tract_input_overrides": normalize_tract_input_overrides(
+                snapshots[name].get("tract_input_overrides")
+            ),
+        }
+        for name in ordered_names
+        if name in snapshots
+    ]
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def get_memoized_scenario_comparison(
+    session_state: MutableMapping[str, Any],
+    gdf_mapped: gpd.GeoDataFrame,
+    snapshots: dict[str, dict[str, Any]],
+    baseline_name: str,
+    comparison_names: list[str] | None = None,
+    geoid_to_pos: dict[str, int] | None = None,
+    dataset_timestamp: str | None = None,
+) -> tuple[dict[str, Any], bytes, bytes]:
+    """Memoize scenario comparison tables and CSV/JSON export bytes in session_state."""
+    ordered_names: list[str] = [baseline_name]
+    for name in comparison_names or []:
+        if name in snapshots and name != baseline_name and name not in ordered_names:
+            ordered_names.append(name)
+
+    fingerprint = _snapshot_content_fingerprint(snapshots, ordered_names)
+    memo_key = (
+        dataset_timestamp,
+        baseline_name,
+        tuple(ordered_names[1:]),
+        fingerprint,
+    )
+
+    if (
+        session_state.get("_scenario_comparison_memo_key") == memo_key
+        and "_scenario_comparison_memo_value" in session_state
+    ):
+        return session_state["_scenario_comparison_memo_value"]
+
+    comparison = build_scenario_comparison(
+        gdf_mapped=gdf_mapped,
+        snapshots=snapshots,
+        baseline_name=baseline_name,
+        comparison_names=comparison_names,
+        geoid_to_pos=geoid_to_pos,
+    )
+    csv_payload = export_comparison_csv(comparison["comparison_records"]).encode("utf-8")
+    json_payload = export_scenarios_json(
+        gdf_mapped=gdf_mapped,
+        snapshots=snapshots,
+        selected_names=comparison["scenario_names"],
+        portfolios=comparison["portfolios"],
+    ).encode("utf-8")
+    result = (comparison, csv_payload, json_payload)
+    session_state["_scenario_comparison_memo_key"] = memo_key
+    session_state["_scenario_comparison_memo_value"] = result
+    return result
