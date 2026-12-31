@@ -113,10 +113,34 @@ def test_load_acs_home_values_success_and_sentinel_filtering():
     mock_resp.__exit__.return_value = False
     mock_resp.raise_for_status.return_value = None
     mock_resp.json.return_value = [
-        ["NAME", "B25077_001E", "state", "county", "tract"],
-        ["Census Tract 103, Allegheny County, PA", "285000", "42", "003", "010300"],
-        ["Census Tract 9800, Allegheny County, PA", "-666666666", "42", "003", "980000"],
-        ["Census Tract 104, Allegheny County, PA", None, "42", "003", "010400"],
+        ["NAME", "B25077_001E", "B19013_001E", "B01003_001E", "state", "county", "tract"],
+        [
+            "Census Tract 103, Allegheny County, PA",
+            "285000",
+            "74200",
+            "3450",
+            "42",
+            "003",
+            "010300",
+        ],
+        [
+            "Census Tract 9800, Allegheny County, PA",
+            "-666666666",
+            "-666666666",
+            "0",
+            "42",
+            "003",
+            "980000",
+        ],
+        [
+            "Census Tract 104, Allegheny County, PA",
+            None,
+            "-999999999",
+            "-666666666",
+            "42",
+            "003",
+            "010400",
+        ],
     ]
     mock_session = MagicMock()
     mock_session.get.return_value = mock_resp
@@ -138,14 +162,20 @@ def test_load_acs_home_values_success_and_sentinel_filtering():
     row_sentinel = df[df["GEOID"] == "42003980000"].iloc[0]
     row_null = df[df["GEOID"] == "42003010400"].iloc[0]
     assert row_valid["acs_home_value"] == 285000.0
+    assert row_valid["acs_median_household_income"] == 74200.0
+    assert row_valid["acs_total_population"] == 3450.0
     assert pd.isna(row_sentinel["acs_home_value"])
+    assert pd.isna(row_sentinel["acs_median_household_income"])
+    assert row_sentinel["acs_total_population"] == 0.0
     assert pd.isna(row_null["acs_home_value"])
+    assert pd.isna(row_null["acs_median_household_income"])
+    assert pd.isna(row_null["acs_total_population"])
 
     _, kwargs = mock_session.get.call_args
     assert kwargs["timeout"] == 12
     assert kwargs["params"]["key"] == "my-key"
     assert kwargs["params"]["in"] == "state:42"
-    assert kwargs["params"]["get"] == "NAME,B25077_001E"
+    assert kwargs["params"]["get"] == "NAME,B25077_001E,B19013_001E,B01003_001E"
     mock_resp.__exit__.assert_called_once()
 
 
@@ -429,3 +459,143 @@ def test_single_layer_control_and_plain_language_ui_guardrails():
     assert "disabled=True" in source
     assert "Pittsburgh (Allegheny County) only" in source
     assert "Data Sources and Assumptions" in source
+
+
+def test_merge_acs_home_values_preserves_income_population_without_synthetic_proxies():
+    base_gdf = gpd.GeoDataFrame(
+        {
+            "GEOID": ["42003010300", "42003980000"],
+            "high_wage_growth": [15.0, 5.0],
+            "baseline_jobs": [900.0, 100.0],
+        },
+        geometry=[Point(-79.99, 40.44), Point(-79.98, 40.45)],
+        crs="EPSG:4326",
+    )
+    live_acs = {
+        "status": "live",
+        "data": pd.DataFrame(
+            {
+                "GEOID": ["42003010300", "42003980000"],
+                "acs_home_value": [310000.0, np.nan],
+                "acs_median_household_income": [82500.0, -666666666.0],
+                "acs_total_population": [3800.0, np.nan],
+            }
+        ),
+    }
+    merged = app.merge_acs_home_values(base_gdf, live_acs, "2024")
+    r0 = merged[merged["GEOID"] == "42003010300"].iloc[0]
+    r1 = merged[merged["GEOID"] == "42003980000"].iloc[0]
+
+    assert r0["median_household_income"] == 82500.0
+    assert r0["total_population"] == 3800.0
+    assert pd.isna(r1["median_household_income"])
+    assert pd.isna(r1["total_population"])
+
+
+def test_load_census_snapshot_supports_expanded_and_legacy_schemas(tmp_path):
+    # Legacy snapshot without NAICS/earnings/education/income/population
+    legacy_gdf = gpd.GeoDataFrame(
+        {
+            "GEOID": ["42003010300"],
+            "baseline_jobs": [500],
+            "job_growth": [25],
+            "high_wage_growth": [10],
+            "median_home_value": [250000.0],
+        },
+        geometry=[Point(-79.99, 40.44)],
+        crs="EPSG:4326",
+    )
+    legacy_file = tmp_path / "legacy.parquet"
+    legacy_gdf.to_parquet(legacy_file, index=False)
+
+    # Expanded snapshot with LODES8 and ACS income/population
+    expanded_gdf = gpd.GeoDataFrame(
+        {
+            "GEOID": ["42003010300"],
+            "baseline_jobs": [500],
+            "job_growth": [25],
+            "high_wage_growth": [10],
+            "median_home_value": [250000.0],
+            "median_household_income": [76000.0],
+            "total_population": [3200.0],
+            "CNS16": [180],
+            "CNS16_change": [30],
+            "CE01": [100],
+            "CE02": [150],
+            "CE03": [250],
+            "CD04": [220],
+        },
+        geometry=[Point(-79.99, 40.44)],
+        crs="EPSG:4326",
+    )
+    expanded_file = tmp_path / "expanded.parquet"
+    expanded_gdf.to_parquet(expanded_file, index=False)
+
+    with patch.object(app, "DATA_DIR", tmp_path):
+        app.load_census_snapshot.clear()
+        loaded_legacy, _ = app.load_census_snapshot("snap-legacy", "legacy.parquet")
+        assert pd.isna(loaded_legacy["median_household_income"].iloc[0])
+        assert pd.isna(loaded_legacy["total_population"].iloc[0])
+        assert "CNS16" not in loaded_legacy.columns
+
+        app.load_census_snapshot.clear()
+        loaded_expanded, _ = app.load_census_snapshot("snap-expanded", "expanded.parquet")
+        assert loaded_expanded["median_household_income"].iloc[0] == 76000.0
+        assert loaded_expanded["total_population"].iloc[0] == 3200.0
+        assert loaded_expanded["CNS16"].iloc[0] == 180
+        assert loaded_expanded["CNS16_change"].iloc[0] == 30
+
+
+def test_render_tract_industry_workforce_profile_renders_tables_and_empty_states():
+    config = {"lodes_start_year": "2019", "lodes_end_year": "2024", "acs_year": "2024"}
+    valid_row = {
+        "baseline_jobs": 600,
+        "median_household_income": 81000.0,
+        "total_population": 2950.0,
+        "CNS16": 240,
+        "CNS16_change": 40,
+        "CNS12": 180,
+        "CNS12_change": -10,
+        "CE01": 100,
+        "CE02": 200,
+        "CE03": 300,
+        "CD01": 40,
+        "CD02": 120,
+        "CD03": 140,
+        "CD04": 300,
+    }
+    with (
+        patch.object(app, "render_heading") as mock_heading,
+        patch.object(app, "render_semantic_list") as mock_list,
+        patch.object(app, "render_accessible_table") as mock_table,
+        patch.object(app.st, "caption") as mock_caption,
+        patch.object(app.st, "info") as mock_info,
+    ):
+        profile = app.render_tract_industry_workforce_profile(valid_row, config, "42003010300")
+        assert profile["median_household_income_display"] == "$81,000"
+        assert profile["total_population_display"] == "2,950"
+        assert mock_heading.call_count == 4
+        assert mock_table.call_count == 3
+        mock_list.assert_called_once()
+        mock_caption.assert_called_once()
+        mock_info.assert_not_called()
+
+    zero_row = {
+        "baseline_jobs": 0,
+        "median_household_income": np.nan,
+        "total_population": np.nan,
+        "CNS16": 0,
+        "CE01": 0,
+        "CD01": 0,
+    }
+    with (
+        patch.object(app, "render_heading"),
+        patch.object(app, "render_semantic_list"),
+        patch.object(app, "render_accessible_table") as mock_table_empty,
+        patch.object(app.st, "caption"),
+        patch.object(app.st, "info") as mock_info_empty,
+    ):
+        empty_profile = app.render_tract_industry_workforce_profile(zero_row, config, "42003980000")
+        assert empty_profile["top_sectors"] == []
+        mock_table_empty.assert_not_called()
+        assert mock_info_empty.call_count == 3

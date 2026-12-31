@@ -325,3 +325,168 @@ def test_main_redacts_census_api_key_in_stderr_on_http_500_and_connection_error(
     assert exit_code_conn == 1
     assert marker not in captured_conn.err
     assert "&key=[REDACTED]" in captured_conn.err
+
+
+def test_fetch_acs_b25077_api_and_summary_file_parse_income_and_population():
+    # API mode
+    api_resp = mock.MagicMock()
+    api_resp.raise_for_status.return_value = None
+    api_resp.json.return_value = [
+        ["B25077_001E", "B19013_001E", "B01003_001E", "state", "county", "tract"],
+        ["265000", "71500", "4120", "42", "003", "010300"],
+        ["-666666666", "-666666666", "0", "42", "003", "980000"],
+        ["190000", "-", "-999999999", "42", "003", "010400"],
+    ]
+    api_session = mock.MagicMock(spec=requests.Session)
+    api_session.get.return_value = api_resp
+
+    df_api, endpoint_api = refresh_data.fetch_acs_b25077(api_session, 2024, "api")
+    assert "B19013_001E" in endpoint_api
+    assert "B01003_001E" in endpoint_api
+    r0 = df_api[df_api["GEOID"] == "42003010300"].iloc[0]
+    r1 = df_api[df_api["GEOID"] == "42003980000"].iloc[0]
+    r2 = df_api[df_api["GEOID"] == "42003010400"].iloc[0]
+    assert r0["median_home_value"] == 265000.0
+    assert r0["median_household_income"] == 71500.0
+    assert r0["total_population"] == 4120.0
+    assert pd.isna(r1["median_home_value"])
+    assert pd.isna(r1["median_household_income"])
+    assert r1["total_population"] == 0.0
+    assert r2["median_home_value"] == 190000.0
+    assert pd.isna(r2["median_household_income"])
+    assert pd.isna(r2["total_population"])
+
+    # Summary file mode
+    b25077_text = (
+        "GEO_ID|B25077_E001\n1400000US42003010300|265000\n1400000US42003980000|-666666666\n"
+    )
+    b19013_text = (
+        "GEO_ID|B19013_E001\n1400000US42003010300|71500\n1400000US42003980000|-666666666\n"
+    )
+    b01003_text = "GEO_ID|B01003_E001\n1400000US42003010300|4120\n1400000US42003980000|0\n"
+
+    def _fake_sf_get(url, timeout=None):
+        resp = mock.MagicMock()
+        resp.raise_for_status.return_value = None
+        if "b25077" in url:
+            resp.text = b25077_text
+        elif "b19013" in url:
+            resp.text = b19013_text
+        elif "b01003" in url:
+            resp.text = b01003_text
+        else:
+            raise AssertionError(f"Unexpected summary file URL: {url}")
+        return resp
+
+    sf_session = mock.MagicMock(spec=requests.Session)
+    sf_session.get.side_effect = _fake_sf_get
+    df_sf, _ = refresh_data.fetch_acs_b25077(sf_session, 2024, "summary_file")
+    sf0 = df_sf[df_sf["GEOID"] == "42003010300"].iloc[0]
+    sf1 = df_sf[df_sf["GEOID"] == "42003980000"].iloc[0]
+    assert sf0["median_home_value"] == 265000.0
+    assert sf0["median_household_income"] == 71500.0
+    assert sf0["total_population"] == 4120.0
+    assert pd.isna(sf1["median_household_income"])
+    assert sf1["total_population"] == 0.0
+
+
+def test_fetch_lodes8_aggregates_expanded_naics_and_workforce_columns():
+    xwalk_df = pd.DataFrame(
+        {
+            "tabblk2020": ["420030103001000", "420030103001001"],
+            "trct": ["42003010300", "42003010300"],
+        }
+    )
+    end_wac = pd.DataFrame(
+        {
+            "w_geocode": ["420030103001000", "420030103001001"],
+            "C000": [100, 50],
+            "CE01": [20, 10],
+            "CE02": [30, 20],
+            "CE03": [50, 20],
+            "CA01": [25, 10],
+            "CA02": [55, 25],
+            "CA03": [20, 15],
+            "CD01": [5, 5],
+            "CD02": [20, 10],
+            "CD03": [25, 10],
+            "CD04": [50, 25],
+            "CNS05": [40, 10],
+            "CNS16": [60, 40],
+        }
+    )
+    start_wac = pd.DataFrame(
+        {
+            "w_geocode": ["420030103001000"],
+            "C000": [110],
+            "CE01": [25],
+            "CE02": [35],
+            "CE03": [50],
+            "CA01": [30],
+            "CA02": [60],
+            "CA03": [20],
+            "CD01": [10],
+            "CD02": [20],
+            "CD03": [30],
+            "CD04": [50],
+            "CNS05": [60],
+            "CNS16": [50],
+        }
+    )
+
+    def _fake_read_csv(url, **kwargs):
+        if "xwalk" in str(url):
+            return xwalk_df
+        if "2024" in str(url):
+            return [end_wac]
+        if "2019" in str(url):
+            return [start_wac]
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    with mock.patch.object(refresh_data.pd, "read_csv", side_effect=_fake_read_csv):
+        df_jobs, _ = refresh_data.fetch_lodes8(2019, 2024)
+
+    row = df_jobs.loc[df_jobs["GEOID"] == "42003010300"].iloc[0]
+    assert row["baseline_jobs"] == 150
+    assert row["job_growth"] == 40
+    assert row["high_wage_growth"] == 20
+    assert row["CNS16"] == 100
+    assert row["CNS16_change"] == 50
+    assert row["CNS05"] == 50
+    assert row["CNS05_change"] == -10
+    assert row["CE01"] == 30
+    assert row["CE02"] == 50
+    assert row["CE03"] == 70
+    assert row["CD04"] == 75
+    assert row["CNS01"] == 0
+
+
+def test_validate_tracts_snapshot_checks_expanded_acs_and_lodes_columns():
+    base = {
+        "GEOID": ["42003010301"],
+        "baseline_jobs": [100],
+        "start_jobs": [80],
+        "baseline_high_wage_jobs": [40],
+        "job_growth": [20],
+        "high_wage_growth": [10],
+        "median_home_value": [240000.0],
+        "median_household_income": [72000.0],
+        "total_population": [3100.0],
+        "CNS16": [45],
+        "CE01": [20],
+        "CD04": [50],
+        "geometry": [_sample_poly()],
+    }
+    refresh_data.validate_tracts_snapshot(gpd.GeoDataFrame(base, crs="EPSG:4326"))
+
+    bad_income = dict(base, median_household_income=[-666666666.0])
+    with pytest.raises(refresh_data.ValidationError, match="B19013_001E"):
+        refresh_data.validate_tracts_snapshot(gpd.GeoDataFrame(bad_income, crs="EPSG:4326"))
+
+    bad_pop = dict(base, total_population=[-666666666.0])
+    with pytest.raises(refresh_data.ValidationError, match="B01003_001E"):
+        refresh_data.validate_tracts_snapshot(gpd.GeoDataFrame(bad_pop, crs="EPSG:4326"))
+
+    bad_lodes = dict(base, CNS16=[-5])
+    with pytest.raises(refresh_data.ValidationError, match="CNS16"):
+        refresh_data.validate_tracts_snapshot(gpd.GeoDataFrame(bad_lodes, crs="EPSG:4326"))
