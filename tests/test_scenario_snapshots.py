@@ -108,6 +108,64 @@ class TestSnapshotCRUDAndIsolation:
             "42003010301": ["Medium / Regional-Scale Hospital / Medical Center"]
         }
 
+    def test_load_snapshot_restores_overrides_and_handles_legacy_snapshots(self):
+        snapshots = {}
+        saved_mods = {
+            "42003010301": ["Medium / Regional-Scale Hospital / Medical Center"],
+        }
+        saved_overrides = {
+            "42003010301": {
+                "capex": 210.5,
+                "direct": 420.0,
+                "multiplier_scale": 1.35,
+                "local_capture": 0.55,
+            }
+        }
+        ok, _ = save_scenario_snapshot(
+            snapshots,
+            "Calibrated Hospital",
+            saved_mods,
+            tract_input_overrides=saved_overrides,
+        )
+        assert ok is True
+
+        # Default call preserves legacy return type (tract_modifications dict only)
+        legacy_loaded = load_scenario_snapshot(snapshots, "Calibrated Hospital")
+        assert legacy_loaded == saved_mods
+
+        # include_overrides=True returns deep-copied (mods, overrides)
+        loaded_state = load_scenario_snapshot(
+            snapshots, "Calibrated Hospital", include_overrides=True
+        )
+        assert loaded_state is not None
+        loaded_mods, loaded_overrides = loaded_state
+        assert loaded_mods == saved_mods
+        assert loaded_overrides == saved_overrides
+
+        # Mutating returned overrides must not mutate stored snapshot
+        loaded_overrides["42003010301"]["capex"] = 999.0
+        assert (
+            snapshots["Calibrated Hospital"]["tract_input_overrides"]["42003010301"]["capex"]
+            == 210.5
+        )
+
+        # Legacy snapshot without tract_input_overrides loads cleanly with empty overrides dict
+        snapshots["Legacy Snapshot"] = {
+            "name": "Legacy Snapshot",
+            "created_at": "2025-01-01T00:00:00+00:00",
+            "tract_modifications": {
+                "42003010400": ["Small / Community-Scale Bank / Financial Institution"]
+            },
+        }
+        legacy_state = load_scenario_snapshot(snapshots, "Legacy Snapshot", include_overrides=True)
+        assert legacy_state == (
+            {"42003010400": ["Small / Community-Scale Bank / Financial Institution"]},
+            {},
+        )
+
+        # Missing snapshot returns None even with include_overrides=True
+        assert load_scenario_snapshot(snapshots, "Missing", include_overrides=True) is None
+
     def test_delete_snapshot(self):
         snapshots = {}
         save_scenario_snapshot(
