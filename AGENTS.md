@@ -81,7 +81,9 @@ for rel in ["app.py", "a11y_helpers.py", "a11y_controls.py"]:
     p = pathlib.Path(rel)
     if not p.exists():
         continue
-    tree = ast.parse(p.read_text(encoding="utf-8"), filename=rel)
+    src = p.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=rel)
+
     seen = set()
     duplicates = []
     for node in tree.body:
@@ -91,6 +93,60 @@ for rel in ["app.py", "a11y_helpers.py", "a11y_controls.py"]:
             seen.add(node.name)
     if duplicates:
         errors.append(f"Duplicate top-level definitions in {rel}: {duplicates}")
+
+    if rel == "app.py":
+        main_defs = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "main"
+        ]
+        if len(main_defs) != 1:
+            errors.append(
+                f"Expected exactly 1 top-level main() definition in app.py, found {len(main_defs)}"
+            )
+
+        main_guards = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "__name__"
+            and len(node.test.ops) == 1
+            and isinstance(node.test.ops[0], ast.Eq)
+            and len(node.test.comparators) == 1
+            and isinstance(node.test.comparators[0], ast.Constant)
+            and node.test.comparators[0].value == "__main__"
+        ]
+        if len(main_guards) != 1:
+            errors.append(
+                f"Expected exactly 1 if __name__ == '__main__' guard in app.py, found {len(main_guards)}"
+            )
+
+        set_page_config_calls = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "set_page_config"
+        ]
+        if len(set_page_config_calls) != 1:
+            errors.append(
+                f"Expected exactly 1 st.set_page_config call in app.py, found {len(set_page_config_calls)} at lines {set_page_config_calls}"
+            )
+        elif len(main_defs) == 1:
+            main_page_config_calls = [
+                node
+                for node in ast.walk(main_defs[0])
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "set_page_config"
+            ]
+            if len(main_page_config_calls) != 1:
+                errors.append(
+                    "st.set_page_config() must be called inside main(), not at module top level"
+                )
+
 if errors:
     raise SystemExit("\n".join(errors))
 print("AST integrity check passed for app and accessibility modules.")
