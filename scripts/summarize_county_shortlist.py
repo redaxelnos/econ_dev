@@ -75,9 +75,7 @@ def process_shortlist_csv(
 
     if OPENPYXL_AVAILABLE:
         xlsx_path = target_dir / f"{stem}_decision_pack.xlsx"
-        xlsx_bytes = export_shortlist_decision_pack_xlsx(
-            df, active_filters_summary=filter_summary
-        )
+        xlsx_bytes = export_shortlist_decision_pack_xlsx(df, active_filters_summary=filter_summary)
         xlsx_path.write_bytes(xlsx_bytes)
         outputs["decision_pack_xlsx"] = xlsx_path
 
