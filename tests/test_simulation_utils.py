@@ -1289,6 +1289,156 @@ class TestScenarioUrlStateCodec:
         assert "40" in decoded["warnings"][-1]
         assert "omitted" in decoded["warnings"][-1].lower()
 
+    def test_single_and_multi_tract_overrides_and_sensitivity_round_trip(self):
+        single_mods = {"42003020100": [FEATURE_OPTIONS[1], FEATURE_OPTIONS[26]]}
+        single_ovr = {
+            "42003020100": {
+                "capex": 310.5,
+                "direct": 625.0,
+                "multiplier_scale": 1.35,
+                "local_capture": 0.55,
+                "halo_tax_ratio": 0.4,
+            }
+        }
+        encoded_single = encode_scenario_url_state(
+            selected_region="Pittsburgh",
+            selected_geoid="42003020100",
+            tract_modifications=single_mods,
+            tract_input_overrides=single_ovr,
+            show_sensitivity_band=True,
+        )
+        assert encoded_single["truncated"] is False
+        assert encoded_single["warning"] is None
+        assert "ovr" in encoded_single["params"]
+        assert encoded_single["params"]["sens"] == "1"
+
+        decoded_single = decode_scenario_url_state(
+            encoded_single["params"],
+            valid_regions=["Pittsburgh", "Philadelphia"],
+            valid_geoids={"42003020100"},
+        )
+        assert decoded_single["warnings"] == []
+        assert decoded_single["tract_modifications"] == single_mods
+        assert decoded_single["tract_input_overrides"] == single_ovr
+        assert decoded_single["show_sensitivity_band"] is True
+
+        # Multi-tract portfolio with overrides on multiple tracts
+        multi_mods = {
+            "42003010300": [FEATURE_OPTIONS[1]],
+            "42003010400": [FEATURE_OPTIONS[5], FEATURE_OPTIONS[26]],
+            "42101000100": [FEATURE_OPTIONS[22]],
+        }
+        multi_ovr = {
+            "42003010300": {"capex": 200.0, "multiplier_scale": 1.5},
+            "42101000100": {"direct": 850.0, "local_capture": 0.65},
+        }
+        encoded_multi = encode_scenario_url_state(
+            selected_region="Philadelphia",
+            selected_geoid="42101000100",
+            tract_modifications=multi_mods,
+            tract_input_overrides=multi_ovr,
+            show_sensitivity_band=True,
+        )
+        assert encoded_multi["truncated"] is False
+        assert len(encoded_multi["query_string"]) <= MAX_URL_QUERY_LENGTH
+
+        decoded_multi = decode_scenario_url_state(
+            encoded_multi["params"],
+            valid_regions=["Pittsburgh", "Philadelphia"],
+            valid_geoids=set(multi_mods.keys()),
+        )
+        assert decoded_multi["warnings"] == []
+        assert decoded_multi["tract_modifications"] == multi_mods
+        assert decoded_multi["tract_input_overrides"] == multi_ovr
+        assert decoded_multi["show_sensitivity_band"] is True
+
+    def test_malformed_and_out_of_range_ovr_and_sens_clamp_safely(self):
+        decoded = decode_scenario_url_state(
+            {
+                "region": "Pittsburgh",
+                "tract": "42003020100",
+                "ovr": "42003020100:c=-50,d=nan,m=9.9,l=0.01,h=5.0,badkey=12,notapair;99999999999:c=100",
+                "sens": "maybe",
+            },
+            valid_regions=["Pittsburgh"],
+            valid_geoids={"42003020100"},
+        )
+        # Out-of-range values clamped via sanitize_tract_overrides without raising
+        assert decoded["tract_input_overrides"] == {
+            "42003020100": {
+                "capex": 0.0,
+                "multiplier_scale": 2.0,
+                "local_capture": 0.1,
+                "halo_tax_ratio": 1.0,
+            }
+        }
+        assert decoded["show_sensitivity_band"] is False
+        joined = " ".join(decoded["warnings"])
+        assert "badkey" in joined
+        assert "notapair" in joined
+        assert "99999999999" in joined
+        assert "maybe" in joined
+
+    def test_validate_hydrated_geoids_filters_and_sanitizes_overrides(self):
+        geoid, mods, overrides, warnings = validate_hydrated_geoids(
+            selected_geoid="42003010300",
+            tract_modifications={"42003010300": [FEATURE_OPTIONS[1]]},
+            valid_geoids={"42003010300", "42003010400"},
+            geoid_from_url=True,
+            tract_input_overrides={
+                "42003010300": {"capex": 180.0, "multiplier_scale": 5.0},
+                "88888888888": {"capex": 99.0},
+            },
+        )
+        assert geoid == "42003010300"
+        assert mods == {"42003010300": [FEATURE_OPTIONS[1]]}
+        assert overrides == {"42003010300": {"capex": 180.0, "multiplier_scale": 2.0}}
+        assert any("88888888888" in w for w in warnings)
+
+    def test_url_length_cap_drops_overrides_first_and_warns_explicitly(self):
+        mods = {f"4200301{i:04d}": [FEATURE_OPTIONS[1], FEATURE_OPTIONS[26]] for i in range(4)}
+        overrides = {
+            f"4200301{i:04d}": {
+                "capex": 150.0 + i * 10,
+                "direct": 300.0 + i * 25,
+                "multiplier_scale": 1.25,
+                "local_capture": 0.55,
+            }
+            for i in range(4)
+        }
+        # Pick a max_length that fits mods alone, but not mods + ovr
+        mods_only = encode_scenario_url_state(
+            selected_region="Pittsburgh",
+            selected_geoid="42003010000",
+            tract_modifications=mods,
+            show_sensitivity_band=True,
+        )
+        with_ovr = encode_scenario_url_state(
+            selected_region="Pittsburgh",
+            selected_geoid="42003010000",
+            tract_modifications=mods,
+            tract_input_overrides=overrides,
+            show_sensitivity_band=True,
+        )
+        tight_limit = len(mods_only["query_string"]) + 5
+        assert len(with_ovr["query_string"]) > tight_limit
+
+        truncated_res = encode_scenario_url_state(
+            selected_region="Pittsburgh",
+            selected_geoid="42003010000",
+            tract_modifications=mods,
+            tract_input_overrides=overrides,
+            show_sensitivity_band=True,
+            max_length=tight_limit,
+        )
+        assert truncated_res["truncated"] is True
+        assert "ovr" not in truncated_res["params"]
+        assert "mods" in truncated_res["params"]
+        assert len(truncated_res["query_string"]) <= tight_limit
+        assert truncated_res["warning"] is not None
+        assert "overrides" in truncated_res["warning"].lower()
+        assert "JSON" in truncated_res["warning"]
+
 
 class TestExecutiveHtmlBriefAndMemoization:
     def test_export_scenario_html_brief_contains_all_sections_and_print_css(self):
@@ -1429,6 +1579,77 @@ class TestExecutiveHtmlBriefAndMemoization:
                 include_html=True,
             )
             assert wrapped_html.call_count == 2
+
+    def test_export_scenario_html_brief_renders_overrides_and_sensitivity_matching_json(self):
+        gdf = _make_sample_gdf()
+        mods = {
+            "42003010300": [FEATURE_OPTIONS[1], FEATURE_OPTIONS[26]],
+        }
+        overrides = {
+            "42003010300": {
+                "capex": 325.5,
+                "direct": 640.0,
+                "multiplier_scale": 1.4,
+                "local_capture": 0.6,
+                "halo_tax_ratio": 0.45,
+            }
+        }
+        records = build_scenario_export_records(
+            gdf,
+            mods,
+            "42003010300",
+            "Pittsburgh",
+            scope="active",
+            tract_input_overrides=overrides,
+        )
+        json_data = json.loads(
+            export_scenario_json(records, selected_region="Pittsburgh", scope="active")
+        )
+        brief_html = export_scenario_html_brief(
+            records,
+            selected_region="Pittsburgh",
+            scope="active",
+            tract_display_names={"42003010300": "Allegheny County Tract 103"},
+        )
+
+        # Calibration overrides disclosure
+        assert "Custom Calibration Active (1 Tract)" in brief_html
+        assert "Calibration Overrides &amp; Assumptions" in brief_html
+        assert "$325.5M" in brief_html
+        assert "640" in brief_html
+        assert "1.40x" in brief_html
+        assert "60% / 40%" in brief_html
+        assert "Halo tax ratio: 45%" in brief_html
+
+        # Low / Base / High sensitivity table matches export_scenario_json summary
+        assert "Sensitivity Range Analysis (Low / Base / High)" in brief_html
+        band = json_data["summary"]["sensitivity_band"]
+        for metric_key in ("local_jobs_created", "halo_jobs"):
+            for bound in ("low", "base", "high"):
+                assert f"{round(band[metric_key][bound]):,}" in brief_html
+        for bound in ("low", "base", "high"):
+            assert f"${round(band['total_annual_tax_lift'][bound]):,}" in brief_html
+
+    def test_export_scenario_html_brief_escapes_override_tract_metadata(self):
+        gdf = _make_sample_gdf()
+        mods = {"42003010300": [FEATURE_OPTIONS[1]]}
+        overrides = {"42003010300": {"capex": 200.0, "multiplier_scale": 1.25}}
+        records = build_scenario_export_records(
+            gdf,
+            mods,
+            "42003010300",
+            "Pittsburgh",
+            scope="active",
+            tract_input_overrides=overrides,
+        )
+        brief_html = export_scenario_html_brief(
+            records,
+            selected_region="Pittsburgh",
+            scope="active",
+            tract_display_names={"42003010300": '<script>alert("ovr")</script>'},
+        )
+        assert "<script>" not in brief_html
+        assert "&lt;script&gt;alert(&quot;ovr&quot;)&lt;/script&gt;" in brief_html
 
 
 class TestAnchorRecommendations:

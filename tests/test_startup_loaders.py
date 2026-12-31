@@ -383,7 +383,7 @@ def test_per_loader_caching_across_region_changes():
     app.load_permit_data.clear()
 
     real_read_parquet = app.gpd.read_parquet
-    with mock.patch.object(app.gpd, "read_parquet", wraps=real_read_parquet) as mock_read:
+    with mock.patch.object(app.gpd, "read_parquet", wraps=real_read_parquet) as mock_read_parquet:
         first = app.load_federal_boundaries("QCT", config["qct_service_url"])
         second = app.load_federal_boundaries("QCT", config["qct_service_url"])
 
@@ -391,7 +391,7 @@ def test_per_loader_caching_across_region_changes():
     assert second["status"] == "ok"
     assert not first["data"].empty
     assert len(first["data"]) == len(second["data"])
-    assert mock_read.call_count == 1
+    assert mock_read_parquet.call_count == 1
 
 
 def test_end_to_end_app_renders_on_provider_timeouts_and_region_switch():
