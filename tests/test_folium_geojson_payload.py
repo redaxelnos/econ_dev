@@ -68,6 +68,8 @@ def _make_sample_tracts(count: int = 4, include_all_base_cols: bool = True) -> g
         "Investment_Rating": [
             "⚪ Stable | Net job change: +15 | High-Wage change: +8." for _ in range(count)
         ],
+        "suitability_score": [50.0 + i * 10.0 for i in range(count)],
+        "suitability_rank": [count - i for i in range(count)],
         # Extra columns that should be stripped from GeoJSON output
         "NAME": [str(i) for i in range(count)],
         "NAMELSAD": [f"Census Tract {i}" for i in range(count)],
@@ -92,6 +94,8 @@ def test_base_properties_constant_has_exact_six_fields():
         "high_wage_growth",
         "home_value_display",
         "Investment_Rating",
+        "suitability_score",
+        "suitability_rank",
     )
 
 
