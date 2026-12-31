@@ -1233,11 +1233,14 @@ def _query_osmnx_with_mirrors(
     """
     last_exc: Exception | None = None
     with _OSM_SETTINGS_LOCK:
-        orig_overpass_url = getattr(ox.settings, "overpass_url", None)
+        ox_settings = getattr(ox, "settings", None)
+        has_overpass_url = ox_settings is not None and hasattr(ox_settings, "overpass_url")
+        orig_overpass_url = getattr(ox_settings, "overpass_url", None) if has_overpass_url else None
+        endpoints = OSM_OVERPASS_ENDPOINTS if has_overpass_url else (None,)
         try:
-            for endpoint in OSM_OVERPASS_ENDPOINTS:
-                if hasattr(ox.settings, "overpass_url"):
-                    ox.settings.overpass_url = endpoint
+            for endpoint in endpoints:
+                if has_overpass_url and endpoint is not None:
+                    ox_settings.overpass_url = endpoint
                 try:
                     gdf = fetch_fn()
                     if gdf is not None and not gdf.empty:
@@ -1250,14 +1253,14 @@ def _query_osmnx_with_mirrors(
                     logger.warning(
                         "%s query failed on %s (%s): %s",
                         layer_name,
-                        endpoint,
+                        endpoint or "default",
                         context_label,
                         exc,
                     )
                     continue
         finally:
-            if orig_overpass_url is not None and hasattr(ox.settings, "overpass_url"):
-                ox.settings.overpass_url = orig_overpass_url
+            if has_overpass_url and orig_overpass_url is not None:
+                ox_settings.overpass_url = orig_overpass_url
 
     err_type = last_exc.__class__.__name__ if last_exc is not None else "ConnectionError"
     raise OSMDataError(
