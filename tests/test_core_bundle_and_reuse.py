@@ -30,8 +30,9 @@ def _make_tracts_gdf() -> gpd.GeoDataFrame:
     )
 
 
-def test_load_scored_core_bundle_caches_scoring_and_reuses_same_sindex():
+def test_load_scored_core_bundle_caches_scoring_and_reuses_same_sindex(tmp_path):
     app.load_scored_core_bundle.clear()
+    missing_manifest = str(tmp_path / "missing_manifest.json")
     sample_tracts = _make_tracts_gdf()
     sample_acs = {
         "status": "live",
@@ -49,7 +50,11 @@ def test_load_scored_core_bundle_caches_scoring_and_reuses_same_sindex():
         geometry=[sample_tracts.geometry.iloc[0]],
         crs="EPSG:4326",
     )
-    sample_oz = gpd.GeoDataFrame()
+    sample_oz = gpd.GeoDataFrame(
+        {"TRACT": ["42003000400"]},
+        geometry=[sample_tracts.geometry.iloc[3]],
+        crs="EPSG:4326",
+    )
 
     args = (
         "https://example.org/xwalk",
@@ -72,7 +77,7 @@ def test_load_scored_core_bundle_caches_scoring_and_reuses_same_sindex():
         mock.patch.object(
             app,
             "load_federal_boundaries",
-            side_effect=lambda layer_type, _url: (
+            side_effect=lambda layer_type, _url, **_kwargs: (
                 (sample_qct, "2026-12-30 18:01 UTC")
                 if layer_type == "QCT"
                 else (sample_oz, "2026-12-30 18:02 UTC")
@@ -90,8 +95,12 @@ def test_load_scored_core_bundle_caches_scoring_and_reuses_same_sindex():
             wraps=simulation_utils.build_spillover_spatial_lookup,
         ) as spy_lookup,
     ):
-        first = app.load_scored_core_bundle(*args, _api_key="secret")
-        second = app.load_scored_core_bundle(*args, _api_key="secret")
+        first = app.load_scored_core_bundle(
+            *args, _api_key="secret", manifest_path=missing_manifest
+        )
+        second = app.load_scored_core_bundle(
+            *args, _api_key="secret", manifest_path=missing_manifest
+        )
 
     assert spy_merge.call_count == 1
     assert spy_score.call_count == 1
@@ -116,6 +125,48 @@ def test_load_scored_core_bundle_caches_scoring_and_reuses_same_sindex():
     )
     assert first["gdf_high_opp"]["GEOID"].tolist() == expected_opp["GEOID"].tolist()
     assert first["gdf_high_risk"]["GEOID"].tolist() == expected_risk["GEOID"].tolist()
+    app.load_scored_core_bundle.clear()
+
+
+def test_load_scored_core_bundle_uses_local_snapshots_with_zero_http_calls():
+    app.load_scored_core_bundle.clear()
+    app.load_census_snapshot.clear()
+    app.load_federal_boundaries.clear()
+    app.load_federal_boundaries_snapshot.clear()
+    config = app.build_data_config()
+
+    with (
+        mock.patch.object(
+            app, "load_census_data", side_effect=AssertionError("Live Census must not be called")
+        ),
+        mock.patch.object(
+            app, "load_acs_home_values", side_effect=AssertionError("Live ACS must not be called")
+        ),
+        mock.patch.object(
+            app, "get_http_session", side_effect=AssertionError("HTTP session must not be called")
+        ),
+        mock.patch.object(
+            app.requests, "get", side_effect=AssertionError("requests.get must not be called")
+        ),
+    ):
+        bundle = app.load_scored_core_bundle(
+            config["lodes_xwalk_url"],
+            config["lodes_start_wac_url"],
+            config["lodes_end_wac_url"],
+            config["tiger_tract_url"],
+            config["acs_api_url"],
+            config["acs_year"],
+            config["acs_timeout_seconds"],
+            bool(config["census_api_key"]),
+            config["qct_service_url"],
+            config["oz_service_url"],
+            _api_key=config["census_api_key"],
+        )
+
+    assert len(bundle["gdf_mapped"]) == 3446
+    assert bundle["qct_status"]["status"] == "ok"
+    assert bundle["oz_status"]["status"] == "ok"
+    assert bundle["spatial_lookup"]["sindex"] is not None
     app.load_scored_core_bundle.clear()
 
 
