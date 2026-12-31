@@ -3073,7 +3073,7 @@ def fetch_federal_boundaries_with_status(layer_type: str, service_url: str) -> d
             status=exc.status,
             message=exc.user_message,
         )
-    except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
+    except (requests.RequestException, RuntimeError, OSError, ValueError, TypeError, KeyError):
         return make_fetch_status(
             source=source,
             data=gpd.GeoDataFrame(),
@@ -3127,7 +3127,7 @@ def fetch_permit_data_with_status(wprdc_url: str, resource_id: str) -> dict[str,
             status=exc.status,
             message=exc.user_message,
         )
-    except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
+    except (requests.RequestException, RuntimeError, OSError, ValueError, TypeError, KeyError):
         return make_fetch_status(
             source=source,
             data=gpd.GeoDataFrame(),
@@ -3216,15 +3216,16 @@ def format_data_health_banner(statuses: list[dict[str, Any]]) -> str | None:
     return "\n".join(lines)
 
 
-def recommend_anchors(base_jobs: float, detected_features: list[str]) -> tuple[str, str]:
-    """Recommend a likely near-term anchor and a long-term catalyst."""
-    features = set(detected_features)
-    has_med = "Hospital" in features
-    has_edu = "University" in features
-    has_food = "Supermarket" in features
-    has_fin = "Bank" in features
+def recommend_anchors(base_j: float, detected_features: list[str]) -> tuple[str, str]:
+    """Return canonical (likely_anchor, dream_anchor) labels from IO_MATRIX based on tract jobs & OSM gaps."""
+    has_med = any(
+        x in detected_features for x in ["Hospital", "Clinic", "Dentist", "Doctors", "Pharmacy"]
+    )
+    has_food = any(x in detected_features for x in ["Supermarket", "Convenience", "Mall"])
+    has_edu = any(x in detected_features for x in ["University", "College"])
+    has_fin = "Bank" in detected_features
 
-    if base_jobs > 3000:
+    if base_j > 3000:
         if has_med and not has_edu:
             return (
                 "Medium / Regional-Scale College / University",
@@ -3239,7 +3240,7 @@ def recommend_anchors(base_jobs: float, detected_features: list[str]) -> tuple[s
             "Medium / Regional Bus Rapid Transit (BRT) Corridor",
             "Large / Enterprise Smart Freight Corridor",
         )
-    if base_jobs > 800:
+    if base_j > 800:
         if has_food and has_fin:
             return (
                 "Small / Community-Scale Childcare Facility",
