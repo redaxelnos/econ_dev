@@ -36,3 +36,36 @@ def test_app_has_single_sim_form_and_calibration_controls():
     # Unreachable tract_input_overrides session-state init outside active main() must not exist
     before_main = source[:main_idx]
     assert "st.session_state.tract_input_overrides = {}" not in before_main
+
+
+def test_app_preserves_overrides_across_snapshot_load_and_url_sync():
+    source = APP_PATH.read_text(encoding="utf-8")
+    main_idx = source.rindex("def main() -> None:")
+    main_src = source[main_idx:]
+
+    # Snapshot load restores overrides and clears cached calibration & anchor widget keys
+    assert "include_overrides=True" in main_src
+    assert "st.session_state.tract_input_overrides = loaded_overrides" in main_src
+    for prefix in (
+        '"cal_capex_"',
+        '"cal_direct_"',
+        '"cal_mult_"',
+        '"cal_local_cap_"',
+        '"cal_sens_toggle_"',
+        '"_sim_anchors_synced_"',
+        '"sim_anchors_"',
+    ):
+        assert prefix in main_src
+
+    # URL hydration & GEOID validation restore overrides and sensitivity toggle
+    assert (
+        'st.session_state["tract_input_overrides"] = hydrated["tract_input_overrides"]' in main_src
+    )
+    assert (
+        'st.session_state["show_sensitivity_band"] = bool(hydrated["show_sensitivity_band"])'
+        in main_src
+    )
+    assert "st.session_state.tract_input_overrides = validated_overrides" in main_src
+
+    # Both encode_scenario_url_state calls pass overrides and show_sensitivity_band
+    assert main_src.count("show_sensitivity_band=bool(st.session_state.show_sensitivity_band)") >= 2
