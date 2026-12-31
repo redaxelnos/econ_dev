@@ -119,13 +119,20 @@ def test_osm_loaders_distinguish_outage_from_empty_with_structured_status():
         crs="EPSG:4326",
     )
 
+    mirror_count = len(app.OSM_OVERPASS_ENDPOINTS)
     fake_ox = SimpleNamespace(
         _errors=SimpleNamespace(InsufficientResponseError=InsufficientResponseError),
         features_from_place=MagicMock(
-            side_effect=[requests.ConnectionError("Overpass 504"), sample_osm]
+            side_effect=[
+                *[requests.ConnectionError("Overpass 504")] * mirror_count,
+                sample_osm,
+            ]
         ),
         features_from_polygon=MagicMock(
-            side_effect=[TimeoutError("Overpass timeout"), InsufficientResponseError("No features")]
+            side_effect=[
+                *[TimeoutError("Overpass timeout")] * mirror_count,
+                InsufficientResponseError("No features"),
+            ]
         ),
     )
 
@@ -138,7 +145,7 @@ def test_osm_loaders_distinguish_outage_from_empty_with_structured_status():
         res_ok = app.fetch_osm_regional_with_status("Allegheny County, Pennsylvania, USA")
         assert res_ok["status"] == "ok"
         assert len(res_ok["data"]) == 1
-        assert fake_ox.features_from_place.call_count == 2
+        assert fake_ox.features_from_place.call_count == mirror_count + 1
 
         poly_wkt = (
             "POLYGON ((-80.02 40.42, -79.97 40.42, -79.97 40.46, -80.02 40.46, -80.02 40.42))"
@@ -150,7 +157,7 @@ def test_osm_loaders_distinguish_outage_from_empty_with_structured_status():
         tract_empty = app.fetch_osm_tract_with_status(poly_wkt)
         assert tract_empty["status"] == "ok"
         assert tract_empty["data"].empty
-        assert fake_ox.features_from_polygon.call_count == 2
+        assert fake_ox.features_from_polygon.call_count == mirror_count + 1
 
 
 def test_census_loader_raises_plain_language_error_without_urls():

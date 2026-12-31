@@ -1238,11 +1238,12 @@ def _query_osmnx_with_mirrors(
     """
     last_exc: Exception | None = None
     with _OSM_SETTINGS_LOCK:
-        orig_overpass_url = getattr(ox.settings, "overpass_url", None)
+        ox_settings = getattr(ox, "settings", None)
+        orig_overpass_url = getattr(ox_settings, "overpass_url", None)
         try:
             for endpoint in OSM_OVERPASS_ENDPOINTS:
-                if hasattr(ox.settings, "overpass_url"):
-                    ox.settings.overpass_url = endpoint
+                if ox_settings is not None and hasattr(ox_settings, "overpass_url"):
+                    ox_settings.overpass_url = endpoint
                 try:
                     gdf = fetch_fn()
                     if gdf is not None and not gdf.empty:
@@ -1261,8 +1262,12 @@ def _query_osmnx_with_mirrors(
                     )
                     continue
         finally:
-            if orig_overpass_url is not None and hasattr(ox.settings, "overpass_url"):
-                ox.settings.overpass_url = orig_overpass_url
+            if (
+                orig_overpass_url is not None
+                and ox_settings is not None
+                and hasattr(ox_settings, "overpass_url")
+            ):
+                ox_settings.overpass_url = orig_overpass_url
 
     err_type = last_exc.__class__.__name__ if last_exc is not None else "ConnectionError"
     raise OSMDataError(
