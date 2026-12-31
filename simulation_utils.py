@@ -1455,7 +1455,6 @@ def compute_tract_io_projection(
         else row_data.get("baseline_home_value", 0.0)
     )
     base_val = float(raw_home_val) if pd.notna(raw_home_val) and float(raw_home_val) > 0 else 0.0
-    base_val = float(row_data["baseline_home_value"])
     job_growth = int(row_data["job_growth"])
     high_wage_growth = int(row_data["high_wage_growth"])
 

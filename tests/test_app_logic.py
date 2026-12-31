@@ -308,7 +308,7 @@ class TestSpatialIndexAndVectorizedMapHelpers:
         assert app.find_clicked_tract_geoid(gdf, 39.96, -75.18) == "42101000100"
         assert app.find_clicked_tract_geoid(gdf, 42.00, -78.00) is None
 
-    def test_extract_tract_osm_amenities_filters_by_spatial_index(self):
+    def test_detect_tract_osm_features_filters_by_spatial_index(self):
         gdf = _make_sample_tracts()
         pgh_geom = gdf.loc[gdf["GEOID"] == "42003010300", "geometry"].iloc[0]
         infra = gpd.GeoDataFrame(
@@ -324,7 +324,7 @@ class TestSpatialIndexAndVectorizedMapHelpers:
             ],
             crs="EPSG:4326",
         )
-        assert app.extract_tract_osm_amenities(infra, pgh_geom) == ["Clinic", "Hospital"]
+        assert app.detect_tract_osm_features(infra, pgh_geom) == ["Clinic", "Hospital"]
 
     def test_build_permit_heatmap_points_returns_lat_lng_cost_rows(self):
         permits = gpd.GeoDataFrame(
