@@ -9,6 +9,7 @@ Fetches the latest available federal datasets for Pennsylvania:
   - HUD Qualified Census Tracts (QCT) boundaries
   - HUD Federal Opportunity Zones (OZ) boundaries
   - WPRDC Pittsburgh commercial building permits (validated coordinates & positive cost)
+  - OpenStreetMap Pennsylvania commercial & civic amenities (Overpass API centers)
 
 Validates schemas, non-empty row counts, positive permit costs, coordinate bounds,
 and Pennsylvania GEOID prefixes ('42') in a staging directory before atomically
@@ -26,6 +27,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, quote_plus
@@ -77,6 +79,32 @@ PA_LAT_MIN = 39.7
 PA_LAT_MAX = 42.3
 PA_LON_MIN = -80.6
 PA_LON_MAX = -74.6
+
+OSM_TAGS: dict[str, list[str]] = {
+    "amenity": [
+        "bank",
+        "hospital",
+        "childcare",
+        "university",
+        "college",
+        "clinic",
+        "dentist",
+        "pharmacy",
+    ],
+    "shop": ["supermarket", "mall", "wholesale"],
+    "healthcare": ["hospital", "clinic", "center"],
+}
+OSM_OVERPASS_ENDPOINTS: tuple[str, ...] = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+)
+PA_OSM_BBOX_TILES: tuple[tuple[float, float, float, float], ...] = (
+    (PA_LAT_MIN, PA_LON_MIN, 41.0, -77.6),
+    (PA_LAT_MIN, -77.6, 41.0, PA_LON_MAX),
+    (41.0, PA_LON_MIN, PA_LAT_MAX, -77.6),
+    (41.0, -77.6, PA_LAT_MAX, PA_LON_MAX),
+)
 
 
 class ValidationError(RuntimeError):
@@ -641,6 +669,143 @@ def fetch_wprdc_commercial_permits(
     return gdf, endpoint_url, vintage, resource_id
 
 
+def build_overpass_bbox_query(
+    south: float,
+    west: float,
+    north: float,
+    east: float,
+    timeout: int = 90,
+) -> str:
+    """Build a compact Overpass QL query returning tag-filtered POI centers within a bbox."""
+    clauses = []
+    for tag_key, allowed_values in OSM_TAGS.items():
+        pattern = "|".join(re.escape(val) for val in allowed_values)
+        clauses.append(f'  nwr["{tag_key}"~"^({pattern})$"]({south},{west},{north},{east});')
+    body = "\n".join(clauses)
+    return f"[out:json][timeout:{int(timeout)}];\n(\n{body}\n);\nout center tags;"
+
+
+def parse_overpass_elements(elements: list[dict[str, Any]]) -> gpd.GeoDataFrame:
+    """Normalize raw Overpass JSON elements into a deduplicated PA GeoDataFrame."""
+    allowed_sets = {k: set(v) for k, v in OSM_TAGS.items()}
+    seen_ids: set[tuple[str, str]] = set()
+    rows: list[dict[str, Any]] = []
+
+    for el in elements or []:
+        if not isinstance(el, dict):
+            continue
+        el_type = str(el.get("type") or "")
+        el_id = str(el.get("id") or "")
+        if el_type and el_id:
+            key = (el_type, el_id)
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+
+        center = el.get("center") if isinstance(el.get("center"), dict) else {}
+        raw_lat = el.get("lat") if el.get("lat") is not None else center.get("lat")
+        raw_lon = el.get("lon") if el.get("lon") is not None else center.get("lon")
+        try:
+            lat = float(raw_lat)
+            lon = float(raw_lon)
+        except (TypeError, ValueError):
+            continue
+        if not (PA_LAT_MIN <= lat <= PA_LAT_MAX and PA_LON_MIN <= lon <= PA_LON_MAX):
+            continue
+
+        tags = el.get("tags") if isinstance(el.get("tags"), dict) else {}
+        record: dict[str, Any] = {"latitude": lat, "longitude": lon}
+        matched_any = False
+        for tag_key, allowed in allowed_sets.items():
+            raw_val = tags.get(tag_key)
+            val_str = str(raw_val).strip().lower() if raw_val is not None else ""
+            if val_str in allowed:
+                record[tag_key] = val_str
+                matched_any = True
+            else:
+                record[tag_key] = None
+
+        if matched_any:
+            rows.append(record)
+
+    if not rows:
+        return gpd.GeoDataFrame(
+            columns=["amenity", "shop", "healthcare", "geometry"],
+            geometry="geometry",
+            crs="EPSG:4326",
+        )
+
+    df = pd.DataFrame(rows)
+    gdf = gpd.GeoDataFrame(
+        df[["amenity", "shop", "healthcare"]],
+        geometry=gpd.points_from_xy(df["longitude"], df["latitude"]),
+        crs="EPSG:4326",
+    )
+    return gdf
+
+
+def fetch_pa_osm_amenities(
+    session: requests.Session,
+    gdf_tiger: gpd.GeoDataFrame | None = None,
+    endpoints: tuple[str, ...] = OSM_OVERPASS_ENDPOINTS,
+    tiles: tuple[tuple[float, float, float, float], ...] = PA_OSM_BBOX_TILES,
+    timeout: int = 90,
+    tile_delay_seconds: float = 1.0,
+) -> tuple[gpd.GeoDataFrame, str, str]:
+    """Fetch PA OpenStreetMap amenities in 4 bbox tiles with Overpass mirror rotation."""
+    all_elements: list[dict[str, Any]] = []
+    used_endpoints: list[str] = []
+
+    for tile_idx, (south, west, north, east) in enumerate(tiles):
+        query = build_overpass_bbox_query(south, west, north, east, timeout=timeout)
+        tile_elements: list[dict[str, Any]] | None = None
+        last_error: Exception | None = None
+
+        for endpoint in endpoints:
+            try:
+                resp = session.post(endpoint, data={"data": query}, timeout=timeout + 15)
+                resp.raise_for_status()
+                payload = resp.json()
+                if not isinstance(payload, dict) or "elements" not in payload:
+                    raise RuntimeError(f"Malformed Overpass JSON payload from {endpoint}.")
+                tile_elements = payload["elements"]
+                if endpoint not in used_endpoints:
+                    used_endpoints.append(endpoint)
+                break
+            except (requests.RequestException, ValueError, RuntimeError) as exc:
+                last_error = exc
+                continue
+
+        if tile_elements is None:
+            raise RuntimeError(
+                f"All Overpass endpoints failed for PA tile {tile_idx + 1}/{len(tiles)} "
+                f"({last_error.__class__.__name__ if last_error else 'unknown error'})."
+            )
+        all_elements.extend(tile_elements)
+        if tile_delay_seconds > 0 and tile_idx < len(tiles) - 1:
+            time.sleep(tile_delay_seconds)
+
+    gdf_osm = parse_overpass_elements(all_elements)
+    if gdf_osm.empty:
+        raise ValidationError("osm_amenities: Overpass returned 0 matching PA amenities.")
+
+    if gdf_tiger is not None and not gdf_tiger.empty and "GEOID" in gdf_tiger.columns:
+        tracts_for_join = gdf_tiger[["GEOID", "geometry"]].copy()
+        if tracts_for_join.crs is None:
+            tracts_for_join = tracts_for_join.set_crs("EPSG:4326")
+        elif tracts_for_join.crs.to_epsg() != 4326:
+            tracts_for_join = tracts_for_join.to_crs("EPSG:4326")
+        joined = gpd.sjoin(gdf_osm, tracts_for_join, how="inner", predicate="intersects")
+        joined = joined[~joined.index.duplicated(keep="first")].reset_index(drop=True)
+        gdf_osm = joined[["GEOID", "amenity", "shop", "healthcare", "geometry"]].copy()
+        gdf_osm["GEOID"] = gdf_osm["GEOID"].astype(str).str.strip()
+
+    today_str = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d")
+    vintage = f"OpenStreetMap Overpass Extract ({today_str})"
+    endpoint_label = used_endpoints[0] if used_endpoints else endpoints[0]
+    return gdf_osm, endpoint_label, vintage
+
+
 def validate_geodataframe(
     gdf: gpd.GeoDataFrame,
     dataset_name: str,
@@ -746,6 +911,30 @@ def validate_permits_snapshot(gdf_permits: gpd.GeoDataFrame) -> None:
         )
 
 
+def validate_osm_snapshot(gdf_osm: gpd.GeoDataFrame) -> None:
+    """Validate Pennsylvania OpenStreetMap amenities GeoDataFrame."""
+    required = ["amenity", "shop", "healthcare", "geometry"]
+    require_pa_geoid = "GEOID" in gdf_osm.columns
+    validate_geodataframe(
+        gdf_osm,
+        "osm_amenities",
+        required,
+        require_pa_geoid=require_pa_geoid,
+    )
+    has_tag = gdf_osm["amenity"].notna() | gdf_osm["shop"].notna() | gdf_osm["healthcare"].notna()
+    if not has_tag.all():
+        raise ValidationError(
+            "osm_amenities: every row must have at least one non-null amenity, shop, or healthcare tag."
+        )
+    ys = gdf_osm.geometry.y
+    xs = gdf_osm.geometry.x
+    if not ys.between(PA_LAT_MIN, PA_LAT_MAX).all() or not xs.between(PA_LON_MIN, PA_LON_MAX).all():
+        raise ValidationError(
+            f"osm_amenities: coordinates out of Pennsylvania bounds "
+            f"(lat [{PA_LAT_MIN}, {PA_LAT_MAX}], lon [{PA_LON_MIN}, {PA_LON_MAX}])."
+        )
+
+
 def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> dict[str, Any]:
     """Fetch, validate, stage, and atomically publish all versioned snapshots and manifest."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -782,6 +971,44 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
         fetch_wprdc_commercial_permits(session)
     )
 
+    print("Fetching OpenStreetMap Pennsylvania commercial & civic amenities...")
+    osm_refreshed_at_utc = refreshed_at_utc
+    try:
+        gdf_osm, osm_endpoint, osm_vintage = fetch_pa_osm_amenities(session, gdf_tiger=gdf_tiger)
+    except (ValidationError, RuntimeError, requests.RequestException) as osm_exc:
+        # Preserve prior validated OSM snapshot if Overpass is temporarily unreachable
+        existing_manifest_path = output_dir / "data_manifest.json"
+        carried_forward = False
+        if existing_manifest_path.exists():
+            try:
+                prev_manifest = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
+                prev_osm_meta = prev_manifest.get("datasets", {}).get("osm_amenities")
+                if isinstance(prev_osm_meta, dict) and prev_osm_meta.get("file"):
+                    prev_osm_path = output_dir / str(prev_osm_meta["file"])
+                    if prev_osm_path.exists():
+                        prev_gdf = gpd.read_parquet(prev_osm_path)
+                        validate_osm_snapshot(prev_gdf)
+                        gdf_osm = prev_gdf
+                        osm_endpoint = str(
+                            prev_osm_meta.get("upstream_endpoint") or OSM_OVERPASS_ENDPOINTS[0]
+                        )
+                        osm_vintage = str(
+                            prev_osm_meta.get("vintage") or "Carried-Forward Snapshot"
+                        )
+                        osm_refreshed_at_utc = str(
+                            prev_osm_meta.get("refreshed_at_utc") or refreshed_at_utc
+                        )
+                        carried_forward = True
+                        print(
+                            f"WARNING: Overpass refresh failed ({osm_exc}); "
+                            f"carrying forward validated OSM snapshot ({len(gdf_osm):,} records).",
+                            file=sys.stderr,
+                        )
+            except (OSError, ValueError, ValidationError):
+                carried_forward = False
+        if not carried_forward:
+            raise
+
     # Merge TIGER + LODES8 + ACS on 11-digit PA GEOID
     gdf_tracts = gdf_tiger.merge(df_jobs, on="GEOID", how="left")
     int_fill_cols = [
@@ -811,11 +1038,13 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
         gdf_oz, "opportunity_zones", ["GEOID", "TRACT", "STATE_NAME", "Designation", "geometry"]
     )
     validate_permits_snapshot(gdf_permits)
+    validate_osm_snapshot(gdf_osm)
 
     tracts_filename = f"pa_tracts_lodes8_acs_{snapshot_id}.parquet"
     qct_filename = f"pa_qct_{snapshot_id}.parquet"
     oz_filename = f"pa_oz_{snapshot_id}.parquet"
     permits_filename = f"pa_permits_{snapshot_id}.parquet"
+    osm_filename = f"pa_osm_amenities_{snapshot_id}.parquet"
 
     acs_valid_count = int(gdf_tracts["median_home_value"].notna().sum())
     acs_suppressed_count = int(gdf_tracts["median_home_value"].isna().sum())
@@ -886,6 +1115,15 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
                 "refreshed_at_utc": refreshed_at_utc,
                 "file": permits_filename,
             },
+            "osm_amenities": {
+                "name": "OpenStreetMap Pennsylvania Commercial & Civic Amenities",
+                "vintage": osm_vintage,
+                "source_agency": "OpenStreetMap Contributors (Overpass API)",
+                "upstream_endpoint": osm_endpoint,
+                "record_count": len(gdf_osm),
+                "refreshed_at_utc": osm_refreshed_at_utc,
+                "file": osm_filename,
+            },
         },
     }
 
@@ -896,12 +1134,14 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
         staged_qct = staging_dir / qct_filename
         staged_oz = staging_dir / oz_filename
         staged_permits = staging_dir / permits_filename
+        staged_osm = staging_dir / osm_filename
         staged_manifest = staging_dir / "data_manifest.json"
 
         gdf_tracts.to_parquet(staged_tracts, index=False, compression="snappy")
         gdf_qct.to_parquet(staged_qct, index=False, compression="snappy")
         gdf_oz.to_parquet(staged_oz, index=False, compression="snappy")
         gdf_permits.to_parquet(staged_permits, index=False, compression="snappy")
+        gdf_osm.to_parquet(staged_osm, index=False, compression="snappy")
         staged_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
         # Verify read-back of staged Parquet files
@@ -917,9 +1157,10 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
             ["GEOID", "TRACT", "STATE_NAME", "Designation", "geometry"],
         )
         validate_permits_snapshot(gpd.read_parquet(staged_permits))
+        validate_osm_snapshot(gpd.read_parquet(staged_osm))
 
         # Promote new Parquet files, then atomically replace data_manifest.json
-        new_files = {tracts_filename, qct_filename, oz_filename, permits_filename}
+        new_files = {tracts_filename, qct_filename, oz_filename, permits_filename, osm_filename}
         for fname in new_files:
             os.replace(staging_dir / fname, output_dir / fname)
         os.replace(staged_manifest, output_dir / "data_manifest.json")

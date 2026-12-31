@@ -250,16 +250,19 @@ def test_osm_loaders_return_structured_status_on_failure_and_empty():
         assert skipped["status"] == "skipped"
         assert skipped["data"].empty
 
-        reg_fail = app.load_osm_regional("Allegheny County, Pennsylvania, USA")
+        with pytest.raises(app.OSMDataError, match="Timeout"):
+            app.load_osm_regional("Allegheny County, Pennsylvania, USA")
+
+        reg_fail = app.fetch_osm_regional_with_status("Allegheny County, Pennsylvania, USA")
         assert reg_fail["status"] == "degraded"
         assert reg_fail["data"].empty
-        assert "Timeout" in reg_fail["error"]
+        assert "Timeout" in reg_fail["message"]
 
         poly_wkt = _sample_poly().wkt
-        tract_fail = app.load_osm_tract(poly_wkt)
+        tract_fail = app.fetch_osm_tract_with_status(poly_wkt)
         assert tract_fail["status"] == "degraded"
         assert tract_fail["data"].empty
-        assert "RuntimeError" in tract_fail["error"]
+        assert "RuntimeError" in tract_fail["message"]
 
         app.load_osm_tract.clear()
         tract_empty = app.load_osm_tract(poly_wkt)

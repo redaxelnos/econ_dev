@@ -67,17 +67,21 @@ for wf in workflow_files:
 PY
 ```
 
-### 5. Check AST Integrity in App and Accessibility Modules
+### 5. Check AST Integrity Across All Tracked Python Files
 
-Ensure `app.py`, `a11y_helpers.py`, and `a11y_controls.py` have no duplicate top-level function/class definitions and that `app.py` defines a single `main()`, a single `if __name__ == "__main__":` guard, and a single `st.set_page_config()` call inside `main()`:
+Ensure all tracked `.py` files have no duplicate top-level function/class definitions and that `app.py` defines a single `main()`, a single `if __name__ == "__main__":` guard, and a single `st.set_page_config()` call inside `main()`:
 
 ```bash
 python - <<'PY'
 import ast
 import pathlib
+import subprocess
+
+tracked_py = subprocess.check_output(["git", "ls-files", "*.py"], text=True).splitlines()
+assert tracked_py, "No tracked Python files found"
 
 errors = []
-for rel in ["app.py", "a11y_helpers.py", "a11y_controls.py"]:
+for rel in tracked_py:
     p = pathlib.Path(rel)
     if not p.exists():
         continue
@@ -93,7 +97,7 @@ for rel in ["app.py", "a11y_helpers.py", "a11y_controls.py"]:
         errors.append(f"Duplicate top-level definitions in {rel}: {duplicates}")
 if errors:
     raise SystemExit("\n".join(errors))
-print("AST integrity check passed for app and accessibility modules.")
+print(f"AST integrity check passed for all {len(tracked_py)} tracked Python files.")
 PY
 ```
 
