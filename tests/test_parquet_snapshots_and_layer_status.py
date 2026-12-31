@@ -190,6 +190,43 @@ def test_simulated_snapshot_failures_surface_degraded_status(tmp_path: Path):
     assert "positive-cost" in permits_bad["error"]
 
 
+def test_federal_boundaries_live_arcgis_fallback_on_missing_or_invalid_manifest(tmp_path: Path):
+    app.load_federal_boundaries.clear()
+    app.load_federal_boundaries_snapshot.clear()
+    missing_manifest = tmp_path / "missing_manifest.json"
+    arcgis_url = "https://services.arcgis.com/example/FeatureServer/0/query"
+
+    fake_feature = {
+        "type": "Feature",
+        "properties": {"GEOID": "42003010300", "TRACT": "010300", "NAME": "103"},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [
+                [[-80.0, 40.4], [-79.99, 40.4], [-79.99, 40.41], [-80.0, 40.41], [-80.0, 40.4]]
+            ],
+        },
+    }
+    fake_resp = mock.MagicMock()
+    fake_resp.__enter__.return_value = fake_resp
+    fake_resp.__exit__.return_value = False
+    fake_resp.raise_for_status.return_value = None
+    fake_resp.json.return_value = {"type": "FeatureCollection", "features": [fake_feature]}
+
+    fake_session = mock.MagicMock()
+    fake_session.get.return_value = fake_resp
+
+    with mock.patch.object(app, "get_http_session", return_value=fake_session):
+        res_live = app.load_federal_boundaries(
+            "QCT", service_url=arcgis_url, manifest_path=str(missing_manifest)
+        )
+
+    assert res_live["status"] == "ok"
+    assert len(res_live["data"]) == 1
+    assert res_live["data"]["GEOID"].iloc[0] == "42003010300"
+    assert "Fallback" in res_live["source"]
+    assert fake_session.get.call_count == 1
+
+
 def test_osm_loaders_return_structured_status_on_failure_and_empty():
     app.load_osm_regional.clear()
     app.load_osm_tract.clear()
