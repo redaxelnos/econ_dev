@@ -90,10 +90,6 @@ from simulation_utils import (
 
 logger = logging.getLogger(__name__)
 
-# Backwards-compatible canonical catalog aliases
-ANCHOR_OPTIONS = FEATURE_OPTIONS
-recommend_anchors = recommend_tract_anchors
-
 # Prevent OpenStreetMap from hanging the cloud server
 ox.settings.timeout = 20
 
@@ -108,7 +104,6 @@ CACHE_TTL_SECONDS = 86400
 # Bounded concurrency limits for startup and Census downloads
 STARTUP_MAX_WORKERS = 6
 CENSUS_MAX_WORKERS = 4
-_HTTP_SESSION: requests.Session | None = None
 
 # Fixed Input-Output (I-O) simulation model factors (disclosed in Data Sources and Assumptions)
 TOD_SYNERGY_MULTIPLIER = 1.25
@@ -117,6 +112,10 @@ HALO_CAPTURE_SHARE = 0.60
 HALO_TAX_FACTOR = 0.35
 HALO_HOUSING_FACTOR = 0.35
 
+# Canonical anchor catalog shared by recommendations, selector, and I-O model
+ANCHOR_OPTIONS: list[str] = list(IO_MATRIX.keys())
+
+_HTTP_SESSION: requests.Session | None = None
 _HTTP_SESSION_LOCK = threading.Lock()
 _ORIG_REQUESTS_GET = requests.get
 _ORIG_PD_READ_CSV = pd.read_csv
@@ -740,7 +739,7 @@ def merge_acs_home_values(
         if verified
         else f"${round(val):,} (Job-Based Proxy — Modeled Home Value Estimate)"
         for val, verified in zip(
-            result["baseline_home_value"], result["home_value_is_verified"], strict=True
+            result[home_value_key], result["home_value_is_verified"], strict=True
         )
     ]
     return result
@@ -992,7 +991,7 @@ def load_acs_home_values(
     }
 
 
-# 2. Commercial Permit Data (Validated GeoParquet Snapshot from data/data_manifest.json)
+# 2. Commercial Permit Data (Pittsburgh / Allegheny County)
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_permit_data(
     wprdc_url: str | None = None,
@@ -2678,14 +2677,17 @@ def fetch_federal_boundaries_with_status(layer_type: str, service_url: str) -> d
         )
     except ExternalDataError as exc:
         return make_fetch_status(
-            source=exc.source, data=None, status=exc.status, message=exc.user_message
+            source=exc.source,
+            data=gpd.GeoDataFrame(),
+            status=exc.status,
+            message=exc.user_message,
         )
     except (OSError, ValueError, KeyError, RuntimeError, requests.RequestException):
         return make_fetch_status(
             source=source,
-            data=None,
+            data=gpd.GeoDataFrame(),
             status="unavailable",
-            message="Core Pennsylvania Census tract and employment snapshot could not be loaded right now.",
+            message=f"{source} could not be loaded right now.",
         )
 
 
@@ -2821,6 +2823,55 @@ def format_data_health_banner(statuses: list[dict[str, Any]]) -> str | None:
         detail = item.get("message") or "Service temporarily unreachable."
         lines.append(f"- **{item.get('source', 'External Source')} ({badge}):** {detail}")
     return "\n".join(lines)
+
+
+def recommend_anchors(base_jobs: float, detected_features: list[str]) -> tuple[str, str]:
+    """Recommend a likely near-term anchor and a long-term catalyst."""
+    features = set(detected_features)
+    has_med = "Hospital" in features
+    has_edu = "University" in features
+    has_food = "Supermarket" in features
+    has_fin = "Bank" in features
+
+    if base_jobs > 3000:
+        if has_med and not has_edu:
+            return (
+                "Medium / Regional-Scale College / University",
+                "Large / Enterprise Mega-Scale Tech / R&D Campus",
+            )
+        if has_edu and not has_med:
+            return (
+                "Medium / Regional-Scale Hospital / Medical Center",
+                "Large / Enterprise Mega-Scale Advanced Manufacturing",
+            )
+        return (
+            "Medium / Regional Bus Rapid Transit (BRT) Corridor",
+            "Large / Enterprise Smart Freight Corridor",
+        )
+    if base_jobs > 800:
+        if has_food and has_fin:
+            return (
+                "Small / Community-Scale Childcare Facility",
+                "Medium / Regional-Scale Hospital / Medical Center",
+            )
+        if has_food and not has_fin:
+            return (
+                "Small / Community-Scale Bank / Financial Institution",
+                "Medium / Regional-Scale Tech / R&D Campus",
+            )
+        return (
+            "Small / Community-Scale Grocery Store / Supermarket",
+            "Large / Enterprise Mega-Scale Hospital / Medical Center",
+        )
+    if has_food:
+        return (
+            "Small / Community EV Charging & Micro-Grid Hub",
+            "Medium / Regional-Scale Advanced Manufacturing",
+        )
+    return (
+        "Small / Community-Scale Childcare Facility",
+        "Small / Community-Scale Bank / Financial Institution",
+    )
 
 
 def apply_anchor_to_tract(
@@ -3068,7 +3119,7 @@ def _render_shareable_link_strip(
         <span id="copy-link-label">Copy Shareable Link</span>
       </button>
     </div>
-    <p class="strip-caption">URL stays synced with your active region, tract, and anchors</p>
+    <p class="strip-caption">URL stays synced with your active region, tract, anchors, calibration overrides, and sensitivity toggle</p>
     <span id="copy-status" class="sr-only" aria-live="polite"></span>
   </div>
   <script>
@@ -3147,6 +3198,8 @@ def main() -> None:
             st.session_state["econ_base_metric"] = hydrated["base_metric"]
             st.session_state["selected_geoid"] = hydrated["selected_geoid"]
             st.session_state["tract_modifications"] = hydrated["tract_modifications"]
+            st.session_state["tract_input_overrides"] = hydrated["tract_input_overrides"]
+            st.session_state["show_sensitivity_band"] = bool(hydrated["show_sensitivity_band"])
             st.session_state["last_region"] = hydrated["selected_region"]
 
     selected_region = st.sidebar.selectbox(
@@ -3203,13 +3256,20 @@ def main() -> None:
             valid_geoids = set(gdf_mapped["GEOID"].astype(str)) if not gdf_mapped.empty else set()
 
             if st.session_state.get("_url_geoid_validation_pending") and valid_geoids:
-                validated_geoid, validated_mods, geoid_warnings = validate_hydrated_geoids(
+                (
+                    validated_geoid,
+                    validated_mods,
+                    validated_overrides,
+                    geoid_warnings,
+                ) = validate_hydrated_geoids(
                     selected_geoid=str(st.session_state.selected_geoid),
                     tract_modifications=st.session_state.tract_modifications,
                     valid_geoids=valid_geoids,
                     geoid_from_url=bool(st.session_state.get("_url_geoid_from_url")),
+                    tract_input_overrides=st.session_state.tract_input_overrides,
                 )
                 st.session_state.tract_modifications = validated_mods
+                st.session_state.tract_input_overrides = validated_overrides
                 if validated_geoid is not None:
                     st.session_state.selected_geoid = validated_geoid
                 if geoid_warnings:
@@ -3411,6 +3471,8 @@ def main() -> None:
         analysis_mode=analysis_mode,
         base_metric=base_metric,
         tract_modifications=st.session_state.tract_modifications,
+        tract_input_overrides=st.session_state.tract_input_overrides,
+        show_sensitivity_band=bool(st.session_state.show_sensitivity_band),
     )
     _sync_scenario_query_params(url_state["params"])
 
@@ -4355,11 +4417,28 @@ def main() -> None:
                     )
 
                 if load_snap_clicked:
-                    loaded_mods = load_scenario_snapshot(
-                        st.session_state.scenario_snapshots, selected_snapshot
+                    loaded_state = load_scenario_snapshot(
+                        st.session_state.scenario_snapshots,
+                        selected_snapshot,
+                        include_overrides=True,
                     )
-                    if loaded_mods is not None:
+                    if loaded_state is not None:
+                        loaded_mods, loaded_overrides = loaded_state
                         st.session_state.tract_modifications = loaded_mods
+                        st.session_state.tract_input_overrides = loaded_overrides
+                        for state_key in list(st.session_state.keys()):
+                            if isinstance(state_key, str) and state_key.startswith(
+                                (
+                                    "cal_capex_",
+                                    "cal_direct_",
+                                    "cal_mult_",
+                                    "cal_local_cap_",
+                                    "cal_sens_toggle_",
+                                    "_sim_anchors_synced_",
+                                    "sim_anchors_",
+                                )
+                            ):
+                                st.session_state.pop(state_key, None)
                         valid_geoids = set(gdf_mapped["GEOID"].astype(str))
                         if primary_geoid not in loaded_mods:
                             for g in sorted(loaded_mods.keys()):
@@ -4515,7 +4594,7 @@ def main() -> None:
                         st.dataframe(
                             build_sensitivity_summary_df(projection, focus="local"),
                             hide_index=True,
-                            use_container_width=True,
+                            width="stretch",
                         )
                 else:
                     render_heading(
@@ -4585,7 +4664,7 @@ def main() -> None:
                         st.dataframe(
                             build_sensitivity_summary_df(projection, focus="halo"),
                             hide_index=True,
-                            use_container_width=True,
+                            width="stretch",
                         )
                 else:
                     render_heading("Regional Halo Spillover Breakdown", level=3, visual_level=4)
@@ -4703,6 +4782,8 @@ def main() -> None:
             analysis_mode=analysis_mode,
             base_metric=base_metric,
             tract_modifications=st.session_state.tract_modifications,
+            tract_input_overrides=st.session_state.tract_input_overrides,
+            show_sensitivity_band=bool(st.session_state.show_sensitivity_band),
         )
         _sync_scenario_query_params(export_url_state["params"])
         _render_shareable_link_strip(

@@ -39,8 +39,10 @@ jobs:
           pip install -r requirements.txt
           pip install ruff==0.17.6 pytest==9.2.0 pyyaml
 
-      - name: Compile all Python files
-        run: python -m compileall -q .
+      - name: Compile all tracked Python files
+        run: |
+          python -m py_compile $(git ls-files '*.py')
+          python -m compileall -q .
 
       - name: Validate TOML and GitHub workflow YAML files (no syntax errors or duplicate keys)
         run: |
@@ -161,6 +163,10 @@ jobs:
               raise SystemExit("\n".join(errors))
           print("AST integrity check passed for app and accessibility modules.")
           PY
+
+      - name: Startup import and accessibility CSS smoke check
+        run: |
+          python -c "import a11y_helpers, app; assert '.a11y-sr-only' in a11y_helpers.get_a11y_css('light'); assert '.a11y-sr-only' in a11y_helpers.get_a11y_css('dark'); print('Startup import and a11y CSS smoke check passed')"
 
       - name: Lint and format check with Ruff
         run: |

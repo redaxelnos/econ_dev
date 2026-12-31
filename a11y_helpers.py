@@ -31,15 +31,15 @@ _SHARED_HEADING_SR_CSS = """
     .a11y-h4 { font-size: 1.125rem; font-weight: 600; }
     .a11y-h5 { font-size: 1.0rem; font-weight: 600; }
     .a11y-h6 { font-size: 0.9rem; font-weight: 600; }
-"""
-
-_SR_ONLY_CSS = """
     .a11y-h-compact {
         font-size: 0.95rem;
         font-weight: 700;
         margin-top: 0.65rem;
         margin-bottom: 0.25rem;
     }
+"""
+
+_SR_ONLY_CSS = """
     .a11y-sr-only {
         position: absolute !important;
         width: 1px !important;
@@ -262,7 +262,6 @@ def flush_live_announcement(
 
 
 def get_a11y_css(theme: str = "dark") -> str:
-    """Return CSS for accessible headings, live regions, summaries, and semantic companion tables."""
     """Return CSS for semantic headings, sr-only live regions, visualization summaries, and companion tables."""
     if theme == "light":
         return (
