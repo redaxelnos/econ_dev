@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 import requests
 from shapely.errors import GEOSException
-from shapely.geometry import Polygon
+from shapely.geometry import Point, Polygon
 
 from scenario_snapshots import compute_scenario_portfolio
 from simulation_utils import (
@@ -32,8 +32,10 @@ from simulation_utils import (
     build_fiscal_impact_summary_df,
     build_halo_breakdown_df,
     build_io_breakdown_df,
+    build_permit_heatmap_points,
     build_phase_timeline_df,
     build_scenario_export_records,
+    build_scoped_tract_display_names,
     build_sensitivity_summary_df,
     build_spillover_spatial_lookup,
     build_tract_labels,
@@ -49,16 +51,19 @@ from simulation_utils import (
     export_scenario_csv,
     export_scenario_html_brief,
     export_scenario_json,
+    extract_tract_osm_amenities,
     fetch_federal_boundaries,
     fetch_osm_regional,
     fetch_osm_tract,
     fetch_permit_data,
     filter_counterfactual_tracts,
+    find_clicked_tract_geoid,
     format_status_warning,
     get_memoized_scenario_exports,
     make_loader_status,
     recommend_tract_anchors,
     resolve_region_geoid,
+    resolve_scenario_export_geoids,
     sanitize_csv_cell,
     sanitize_dataframe_for_csv,
     sanitize_tract_overrides,
@@ -1770,6 +1775,197 @@ class TestAnchorRecommendations:
         # Reject non-canonical anchor names
         with pytest.raises(ValueError, match="canonical IO_MATRIX"):
             apply_recommended_anchor(mods, "42003020100", "Medium / Regional Hospital")
+
+
+class TestSpatialIndexAndVectorizedRerunHelpers:
+    def test_find_clicked_tract_geoid_matches_polygon_and_handles_edges(self):
+        gdf = _make_sample_gdf()
+        # Inside Pittsburgh tract (-80.02..-79.97, 40.42..40.46)
+        assert find_clicked_tract_geoid(gdf, 40.44, -79.995) == "42003010300"
+        # Inside Philadelphia tract (-75.19..-75.14, 39.93..39.97)
+        assert find_clicked_tract_geoid(gdf, 39.95, -75.16) == "42101000100"
+        # Outside all tracts
+        assert find_clicked_tract_geoid(gdf, 41.50, -78.00) is None
+        # Empty / None / non-finite edge cases
+        assert find_clicked_tract_geoid(None, 40.44, -79.995) is None
+        assert find_clicked_tract_geoid(gpd.GeoDataFrame(), 40.44, -79.995) is None
+        assert find_clicked_tract_geoid(gdf, float("nan"), -79.995) is None
+        assert find_clicked_tract_geoid(gdf, None, -79.995) is None  # type: ignore[arg-type]
+
+    def test_find_clicked_tract_geoid_overlapping_polygons_respects_sorted_position_and_null_geoms(
+        self,
+    ):
+        poly_a = Polygon([(-80.05, 40.40), (-79.95, 40.40), (-79.95, 40.50), (-80.05, 40.50)])
+        poly_b = Polygon([(-80.02, 40.42), (-79.98, 40.42), (-79.98, 40.46), (-80.02, 40.46)])
+        gdf = gpd.GeoDataFrame(
+            {"GEOID": ["42003000000", "42003000001", "42003000002", "42003000003"]},
+            geometry=[None, Polygon(), poly_a, poly_b],
+            index=[10, 20, 30, 40],
+            crs="EPSG:4326",
+        )
+        # Click inside overlap of poly_a (pos 2) and poly_b (pos 3) returns first sorted position
+        assert find_clicked_tract_geoid(gdf, 40.44, -80.00) == "42003000002"
+
+    def test_extract_tract_osm_amenities_uses_sindex_and_tag_priority(self):
+        tract_poly = Polygon([(-80.02, 40.42), (-79.97, 40.42), (-79.97, 40.46), (-80.02, 40.46)])
+        infra = gpd.GeoDataFrame(
+            {
+                "amenity": ["hospital", None, "", np.nan, "bank"],
+                "healthcare": ["clinic", "urgent_care", None, None, None],
+                "shop": [None, None, "supermarket", "mall", None],
+            },
+            geometry=[
+                Point(-80.00, 40.44),  # inside -> amenity wins ("Hospital")
+                Point(-79.99, 40.44),  # inside -> healthcare fallback ("Urgent Care")
+                Point(-79.98, 40.43),  # inside -> shop fallback ("Supermarket")
+                Point(-79.98, 40.45),  # inside -> shop fallback over NaN ("Mall")
+                Point(-75.15, 39.95),  # outside -> ignored ("Bank")
+            ],
+            crs="EPSG:4326",
+        )
+        assert extract_tract_osm_amenities(infra, tract_poly) == [
+            "Hospital",
+            "Mall",
+            "Supermarket",
+            "Urgent Care",
+        ]
+
+    def test_extract_tract_osm_amenities_handles_missing_columns_and_empty_inputs(self):
+        tract_poly = Polygon([(-80.02, 40.42), (-79.97, 40.42), (-79.97, 40.46), (-80.02, 40.46)])
+        shop_only = gpd.GeoDataFrame(
+            {"shop": ["supermarket", "supermarket"]},
+            geometry=[Point(-80.00, 40.44), Point(-79.99, 40.43)],
+            crs="EPSG:4326",
+        )
+        assert extract_tract_osm_amenities(shop_only, tract_poly) == ["Supermarket"]
+
+        no_tag_cols = gpd.GeoDataFrame(
+            {"name": ["Unknown"]},
+            geometry=[Point(-80.00, 40.44)],
+            crs="EPSG:4326",
+        )
+        assert extract_tract_osm_amenities(no_tag_cols, tract_poly) == []
+        assert extract_tract_osm_amenities(None, tract_poly) == []
+        assert extract_tract_osm_amenities(gpd.GeoDataFrame(), tract_poly) == []
+        assert extract_tract_osm_amenities(shop_only, None) == []
+        assert extract_tract_osm_amenities(shop_only, Polygon()) == []
+
+    def test_build_permit_heatmap_points_matches_legacy_structure_and_filters_invalid_geoms(self):
+        permits = gpd.GeoDataFrame(
+            {"cost": [150000.0, 250000.0, 300000.0, 450000.0]},
+            geometry=[
+                Point(-79.99, 40.44),
+                None,
+                Point(),
+                Point(-79.95, 40.45),
+            ],
+            crs="EPSG:4326",
+        )
+        assert build_permit_heatmap_points(permits) == [
+            [40.44, -79.99, 150000.0],
+            [40.45, -79.95, 450000.0],
+        ]
+        assert build_permit_heatmap_points(None) == []
+        assert build_permit_heatmap_points(gpd.GeoDataFrame()) == []
+        assert (
+            build_permit_heatmap_points(
+                gpd.GeoDataFrame({"other": [1]}, geometry=[Point(-79.99, 40.44)], crs="EPSG:4326")
+            )
+            == []
+        )
+
+    def test_scoped_export_display_names_and_cache_invalidation(self):
+        gdf = _make_sample_gdf()
+        gdf["tract_display_name"] = [
+            "Allegheny County — Census Tract 103",
+            "Allegheny County — Census Tract 104",
+            "Philadelphia County — Census Tract 1",
+            "Philadelphia County — Census Tract 2",
+        ]
+
+        # scope="all" falls back to [selected_geoid] when tract_modifications has no active entries
+        assert resolve_scenario_export_geoids({}, "42003010300", scope="all") == ["42003010300"]
+        assert resolve_scenario_export_geoids({"42101000100": []}, "42003010300", scope="all") == [
+            "42003010300"
+        ]
+        assert resolve_scenario_export_geoids(
+            {"42101000100": [FEATURE_OPTIONS[0]], "42003010300": [FEATURE_OPTIONS[1]]},
+            "42101000100",
+            scope="all",
+        ) == ["42003010300", "42101000100"]
+
+        scoped = build_scoped_tract_display_names(
+            gdf,
+            ["42101000100"],
+            fallback_names={"42101000100": "Philadelphia County — Census Tract 1"},
+        )
+        assert scoped == {"42101000100": "Philadelphia County — Census Tract 1"}
+
+        scoped_multi = build_scoped_tract_display_names(
+            gdf,
+            ["42003010300", "42101000100"],
+            fallback_names={"42101000100": "Philadelphia County — Census Tract 1"},
+        )
+        assert scoped_multi == {
+            "42003010300": "Allegheny County — Census Tract 103",
+            "42101000100": "Philadelphia County — Census Tract 1",
+        }
+
+        # Cache hit when caller passes a full display-name map and an unrelated tract name changes
+        session_state: dict[str, object] = {}
+        mods = {"42101000100": [FEATURE_OPTIONS[22]]}
+        full_names = {
+            "42003010300": "Allegheny County — Census Tract 103",
+            "42003010400": "Allegheny County — Census Tract 104",
+            "42101000100": "Philadelphia County — Census Tract 1",
+            "42101000200": "Philadelphia County — Census Tract 2",
+        }
+        with patch(
+            "simulation_utils.export_scenario_html_brief",
+            wraps=export_scenario_html_brief,
+        ) as wrapped_html:
+            _, _, _, html1 = get_memoized_scenario_exports(
+                session_state=session_state,
+                gdf_mapped=gdf,
+                tract_modifications=mods,
+                selected_geoid="42101000100",
+                selected_region="Philadelphia",
+                scope="active",
+                tract_display_names=full_names,
+                include_html=True,
+            )
+            assert wrapped_html.call_count == 1
+            assert "Philadelphia County — Census Tract 1" in html1
+
+            # Mutating an unrelated tract's display name MUST NOT invalidate active-tract cache
+            mutated_unrelated = {**full_names, "42003010300": "Renamed Unrelated Tract"}
+            _, _, _, html2 = get_memoized_scenario_exports(
+                session_state=session_state,
+                gdf_mapped=gdf,
+                tract_modifications=mods,
+                selected_geoid="42101000100",
+                selected_region="Philadelphia",
+                scope="active",
+                tract_display_names=mutated_unrelated,
+                include_html=True,
+            )
+            assert wrapped_html.call_count == 1
+            assert html2 == html1
+
+            # Mutating the active target tract's display name MUST invalidate cache
+            mutated_target = {**full_names, "42101000100": "Philadelphia Center City Tract 1"}
+            _, _, _, html3 = get_memoized_scenario_exports(
+                session_state=session_state,
+                gdf_mapped=gdf,
+                tract_modifications=mods,
+                selected_geoid="42101000100",
+                selected_region="Philadelphia",
+                scope="active",
+                tract_display_names=mutated_target,
+                include_html=True,
+            )
+            assert wrapped_html.call_count == 2
+            assert "Philadelphia Center City Tract 1" in html3
 
 
 class TestEconomicIndicatorsAndFourTierFiscal:

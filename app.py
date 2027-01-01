@@ -29,7 +29,6 @@ import streamlit as st
 import streamlit.components.v1 as components
 from folium.plugins import HeatMap
 from shapely import wkt
-from shapely.geometry import Point
 from streamlit_folium import st_folium
 
 from a11y_controls import (
@@ -72,7 +71,9 @@ from simulation_utils import (
     build_fiscal_impact_summary_df,
     build_halo_breakdown_df,
     build_io_breakdown_df,
+    build_permit_heatmap_points,
     build_phase_timeline_df,
+    build_scoped_tract_display_names,
     build_sensitivity_summary_df,
     build_spillover_spatial_lookup,
     clamp_value,
@@ -83,10 +84,12 @@ from simulation_utils import (
     decode_scenario_url_state,
     encode_scenario_url_state,
     filter_counterfactual_tracts,
+    find_clicked_tract_geoid,
     get_memoized_scenario_exports,
     get_memoized_spillover_results,
     recommend_tract_anchors,
     resolve_region_geoid,
+    resolve_scenario_export_geoids,
     sanitize_tract_overrides,
     validate_hydrated_geoids,
 )
@@ -4998,15 +5001,14 @@ def main() -> None:
         sim_group.add_to(m)
 
         if show_permits and not gdf_permits.empty:
-            HeatMap(
-                [
-                    [row.geometry.y, row.geometry.x, row["cost"]]
-                    for _, row in gdf_permits.iterrows()
-                ],
-                name="Commercial Building Permits",
-                radius=15,
-                blur=10,
-            ).add_to(m)
+            permit_points = build_permit_heatmap_points(gdf_permits)
+            if permit_points:
+                HeatMap(
+                    permit_points,
+                    name="Commercial Building Permits",
+                    radius=15,
+                    blur=10,
+                ).add_to(m)
 
         if show_high_opp and not gdf_high_opp.empty:
             folium.GeoJson(
@@ -5118,9 +5120,8 @@ def main() -> None:
             click_sig = (round(float(click_lat), 6), round(float(click_lng), 6))
             if click_sig != st.session_state.get("econ_map_last_click"):
                 st.session_state["econ_map_last_click"] = click_sig
-                containing_tract = gdf_mapped[gdf_mapped.contains(Point(click_lng, click_lat))]
-                if not containing_tract.empty:
-                    clicked_geoid = str(containing_tract.iloc[0]["GEOID"])
+                clicked_geoid = find_clicked_tract_geoid(gdf_mapped, click_lat, click_lng)
+                if clicked_geoid is not None:
                     st.session_state["econ_tract_source"] = "map"
                     st.session_state["econ_tract_selector"] = clicked_geoid
                     if primary_geoid != clicked_geoid:
@@ -6332,16 +6333,15 @@ def main() -> None:
             truncated_warning=export_url_state["warning"],
         )
 
-        tract_display_name_map = (
-            dict(
-                zip(
-                    gdf_mapped["GEOID"].astype(str),
-                    gdf_mapped["tract_display_name"].astype(str),
-                    strict=False,
-                )
-            )
-            if not gdf_mapped.empty and "tract_display_name" in gdf_mapped.columns
-            else {primary_geoid: selected_display_name}
+        export_target_geoids = resolve_scenario_export_geoids(
+            st.session_state.tract_modifications,
+            primary_geoid,
+            scope=export_scope,
+        )
+        tract_display_name_map = build_scoped_tract_display_names(
+            gdf_mapped,
+            export_target_geoids,
+            fallback_names={str(primary_geoid): selected_display_name},
         )
         data_provenance = {
             "lodes_years": f"{data_config.get('lodes_start_year', 2016)} & {data_config.get('lodes_end_year', 2021)}",
