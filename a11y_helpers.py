@@ -10,6 +10,7 @@ import html
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import pandas as pd
@@ -37,6 +38,12 @@ _SHARED_HEADING_SR_CSS = """
         margin-top: 0.65rem;
         margin-bottom: 0.25rem;
     }
+    .a11y-heading-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+    }
     .a11y-sr-only {
         position: absolute !important;
         width: 1px !important;
@@ -63,8 +70,14 @@ def build_heading_html(
     visual_level: int | str | None = None,
     extra_class: str = "",
     emoji: str | None = None,
+    badge_text: str | None = None,
+    badge_class: str = "comparison-count-pill",
 ) -> str:
-    """Build an HTML heading tag with visual sizing decoupled from semantic level."""
+    """Build an HTML heading tag with visual sizing decoupled from semantic level.
+
+    When ``badge_text`` is provided, the badge ``<span>`` is rendered beside the heading
+    inside a flex container rather than nested inside the ``<hN>`` element.
+    """
     if not isinstance(level, int) or isinstance(level, bool) or level < 1 or level > 6:
         raise ValueError(f"Heading level must be an integer between 1 and 6, got {level!r}")
 
@@ -87,7 +100,17 @@ def build_heading_html(
     class_attr = html.escape(" ".join(classes), quote=True)
     escaped_text = html.escape(str(text))
     prefix = f"{decorative_icon(emoji)} " if emoji else ""
-    return f'<h{level} class="{class_attr}">{prefix}{escaped_text}</h{level}>'
+    heading_html = f'<h{level} class="{class_attr}">{prefix}{escaped_text}</h{level}>'
+    if badge_text:
+        safe_badge_cls = html.escape(
+            str(badge_class).strip() or "comparison-count-pill", quote=True
+        )
+        escaped_badge = html.escape(str(badge_text))
+        return (
+            f'<div class="a11y-heading-row">{heading_html}'
+            f'<span class="{safe_badge_cls}">{escaped_badge}</span></div>'
+        )
+    return heading_html
 
 
 def render_heading(
@@ -98,18 +121,24 @@ def render_heading(
     extra_class: str = "",
     emoji: str | None = None,
     sidebar: bool = False,
+    badge_text: str | None = None,
+    badge_class: str = "comparison-count-pill",
 ) -> None:
-    """Render a semantic HTML heading (<h1..h6>) with optional aria-hidden emoji and styling."""
+    """Render a semantic HTML heading (<h1..h6>) with independent visual styling."""
     clamped_level = max(1, min(6, int(level)))
-    markup = build_heading_html(
-        text,
-        level=clamped_level,
-        visual_level=visual_level,
-        extra_class=extra_class,
-        emoji=emoji,
-    )
     target = (st.sidebar if sidebar else st) if container is None else container
-    target.markdown(markup, unsafe_allow_html=True)
+    target.markdown(
+        build_heading_html(
+            text,
+            level=clamped_level,
+            visual_level=visual_level,
+            extra_class=extra_class,
+            emoji=emoji,
+            badge_text=badge_text,
+            badge_class=badge_class,
+        ),
+        unsafe_allow_html=True,
+    )
 
 
 def strip_bullet_prefix(item: str) -> str:
@@ -256,6 +285,197 @@ def flush_live_announcement(
             region.clear()
         return region.last_message
     return region.last_message
+
+
+@dataclass(frozen=True)
+class LiveChannel:
+    """Descriptor for a named ARIA live-region channel and its session_state keys."""
+
+    channel_id: str
+    state_key: str
+    politeness: str = "polite"
+    last_announced_key: str = ""
+
+    def __post_init__(self) -> None:
+        if self.politeness not in {"polite", "assertive"}:
+            raise ValueError(f"politeness must be 'polite' or 'assertive', got {self.politeness!r}")
+
+
+CAPEX_STATUS_CHANNEL = LiveChannel(
+    channel_id="national-capex-status",
+    state_key="national_pending_capex_status",
+    politeness="polite",
+    last_announced_key="national_last_capex_status",
+)
+SHORTLIST_STATUS_CHANNEL = LiveChannel(
+    channel_id="national-shortlist-status",
+    state_key="national_pending_shortlist_status",
+    politeness="polite",
+    last_announced_key="national_last_shortlist_status",
+)
+RENDER_ALERT_CHANNEL = LiveChannel(
+    channel_id="national-render-alert-status",
+    state_key="national_pending_alert_status",
+    politeness="assertive",
+    last_announced_key="national_last_alert_status",
+)
+
+LIVE_CHANNELS: dict[str, LiveChannel] = {
+    ch.channel_id: ch
+    for ch in (CAPEX_STATUS_CHANNEL, SHORTLIST_STATUS_CHANNEL, RENDER_ALERT_CHANNEL)
+}
+
+_ACTIVE_LIVE_REGISTRY_STATE_KEY = "_a11y_active_live_registry"
+
+
+def resolve_live_channel(channel: LiveChannel | str) -> LiveChannel:
+    """Resolve a LiveChannel descriptor from a LiveChannel instance or channel_id string."""
+    if isinstance(channel, LiveChannel):
+        return channel
+    if channel in LIVE_CHANNELS:
+        return LIVE_CHANNELS[channel]
+    raise KeyError(f"Unknown live-region channel: {channel!r}")
+
+
+def queue_channel_announcement(channel: LiveChannel | str, message: str) -> None:
+    """Queue an announcement on a named live-region channel across st.rerun()."""
+    descriptor = resolve_live_channel(channel)
+    queue_live_announcement(descriptor.state_key, message)
+
+
+class LiveChannelRegistry:
+    """Mounted ARIA live-region registry with cross-rerun flushing and deduplication."""
+
+    def __init__(
+        self,
+        channels: Sequence[LiveChannel] | None = None,
+        regions: Mapping[str, LiveRegion] | None = None,
+        container: Any = None,
+    ) -> None:
+        selected = (
+            tuple(channels)
+            if channels is not None
+            else (CAPEX_STATUS_CHANNEL, SHORTLIST_STATUS_CHANNEL, RENDER_ALERT_CHANNEL)
+        )
+        self.channels: dict[str, LiveChannel] = {ch.channel_id: ch for ch in selected}
+        self.regions: dict[str, LiveRegion] = {}
+        provided = dict(regions or {})
+        for ch in selected:
+            if ch.channel_id in provided:
+                self.regions[ch.channel_id] = provided[ch.channel_id]
+            else:
+                self.regions[ch.channel_id] = mount_live_region(
+                    ch.channel_id,
+                    politeness=ch.politeness,
+                    container=container,
+                )
+
+    def get(self, channel: LiveChannel | str) -> LiveRegion:
+        """Return the mounted LiveRegion handle for a channel."""
+        descriptor = resolve_live_channel(channel)
+        return self.regions[descriptor.channel_id]
+
+    @property
+    def capex_live(self) -> LiveRegion:
+        return self.regions[CAPEX_STATUS_CHANNEL.channel_id]
+
+    @property
+    def shortlist_live(self) -> LiveRegion:
+        return self.regions[SHORTLIST_STATUS_CHANNEL.channel_id]
+
+    @property
+    def render_alert_live(self) -> LiveRegion:
+        return self.regions[RENDER_ALERT_CHANNEL.channel_id]
+
+    def flush_all(self) -> dict[str, str]:
+        """Flush all pending queued announcements into their mounted LiveRegions."""
+        flushed: dict[str, str] = {}
+        for ch_id, descriptor in self.channels.items():
+            region = self.regions[ch_id]
+            msg = flush_live_announcement(region, descriptor.state_key)
+            if msg and descriptor.last_announced_key:
+                st.session_state[descriptor.last_announced_key] = msg
+            flushed[ch_id] = msg
+        return flushed
+
+    def announce(
+        self,
+        channel: LiveChannel | str,
+        message: str,
+        *,
+        deduplicate: bool = True,
+    ) -> bool:
+        """Announce immediately to a mounted live region, deduplicating unchanged reruns."""
+        descriptor = resolve_live_channel(channel)
+        normalized = " ".join(str(message).split())
+        if not normalized:
+            return False
+        if deduplicate and descriptor.last_announced_key:
+            if st.session_state.get(descriptor.last_announced_key) == normalized:
+                return False
+            st.session_state[descriptor.last_announced_key] = normalized
+        region = self.regions.get(descriptor.channel_id)
+        if region is None:
+            queue_live_announcement(descriptor.state_key, normalized)
+            return True
+        region.announce(normalized)
+        return True
+
+    def queue(self, channel: LiveChannel | str, message: str) -> None:
+        """Queue an announcement for the next rerun on the specified channel."""
+        queue_channel_announcement(channel, message)
+
+
+def mount_and_flush_live_channels(
+    channels: Sequence[LiveChannel] | None = None,
+    regions: Mapping[str, LiveRegion] | None = None,
+    container: Any = None,
+) -> LiveChannelRegistry:
+    """Mount (or wrap pre-mounted) live-region channels, flush queued messages, and register as active."""
+    registry = LiveChannelRegistry(channels=channels, regions=regions, container=container)
+    registry.flush_all()
+    st.session_state[_ACTIVE_LIVE_REGISTRY_STATE_KEY] = registry
+    return registry
+
+
+def announce_live_channel(
+    channel: LiveChannel | str,
+    message: str,
+    *,
+    registry: LiveChannelRegistry | None = None,
+    region: LiveRegion | None = None,
+    deduplicate: bool = True,
+) -> bool:
+    """Announce to a live channel via an explicit region/registry, active registry, or session queue."""
+    descriptor = resolve_live_channel(channel)
+    normalized = " ".join(str(message).split())
+    if not normalized:
+        return False
+
+    if registry is not None:
+        target_registry: LiveChannelRegistry | None = registry
+    else:
+        candidate_registry = st.session_state.get(_ACTIVE_LIVE_REGISTRY_STATE_KEY)
+        target_registry = (
+            candidate_registry if isinstance(candidate_registry, LiveChannelRegistry) else None
+        )
+    if region is not None:
+        if deduplicate and descriptor.last_announced_key:
+            if st.session_state.get(descriptor.last_announced_key) == normalized:
+                return False
+            st.session_state[descriptor.last_announced_key] = normalized
+        region.announce(normalized)
+        return True
+
+    if target_registry is not None and descriptor.channel_id in target_registry.regions:
+        return target_registry.announce(descriptor, normalized, deduplicate=deduplicate)
+
+    if deduplicate and descriptor.last_announced_key:
+        if st.session_state.get(descriptor.last_announced_key) == normalized:
+            return False
+        st.session_state[descriptor.last_announced_key] = normalized
+    queue_live_announcement(descriptor.state_key, normalized)
+    return True
 
 
 def get_a11y_css(theme: str = "dark") -> str:
@@ -425,7 +645,7 @@ def get_a11y_css(theme: str = "dark") -> str:
 
 
 def inject_a11y_styles(theme: str = "dark") -> None:
-    """Inject accessible heading, live-region, summary, and table CSS into the Streamlit page."""
+    """Inject accessible heading, sr-only, summary, and table CSS into the Streamlit page."""
     st.markdown(get_a11y_css(theme=theme), unsafe_allow_html=True)
 
 
@@ -521,11 +741,13 @@ def render_accessible_table(
     key_prefix: str = "a11y_table",
     empty_message: str = "No records match the current filters.",
     region_label: str | None = None,
+    container: Any = None,
 ) -> None:
     """Render a paginated semantic HTML data table beneath a visualization."""
+    target = st if container is None else container
     total_rows = 0 if df is None else len(df)
     if total_rows == 0:
-        st.markdown(
+        target.markdown(
             build_accessible_table_html(
                 df,
                 caption=caption,
@@ -543,7 +765,7 @@ def render_accessible_table(
     page_num = 1
     if total_pages > 1:
         page_num = int(
-            st.number_input(
+            target.number_input(
                 f"{caption} — Page (1 to {total_pages}, {total_rows:,} total rows)",
                 min_value=1,
                 max_value=total_pages,
@@ -558,7 +780,7 @@ def render_accessible_table(
     page_df = df.iloc[start_idx:end_idx]
 
     full_caption = f"{caption} (Showing rows {start_idx + 1}\u2013{end_idx} of {total_rows:,})"
-    st.markdown(
+    target.markdown(
         build_accessible_table_html(
             page_df,
             caption=full_caption,
