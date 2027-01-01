@@ -1,0 +1,41 @@
+name: Sync GitHub Metadata
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "portfolio-metadata.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-metadata:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Validate README.md and portfolio-metadata.json
+        run: python scripts/validate_readme_and_metadata.py
+
+      - name: Sync repository metadata to GitHub
+        env:
+          GITHUB_TOKEN: ${{ secrets.METADATA_SYNC_TOKEN }}
+        run: |
+          if [ -z "${GITHUB_TOKEN}" ]; then
+            echo "Error: METADATA_SYNC_TOKEN repository secret is not configured. Configure a fine-grained PAT or GitHub App token with Administration: write permission." >&2
+            exit 1
+          fi
+          python scripts/sync_github_metadata.py --method api --repo "${{ github.repository }}"

@@ -21,7 +21,7 @@ An interactive **Streamlit + Folium + GeoPandas + OSMnx** spatial analytics and 
 
 ## Live Demo
 
-> **Status:** `pending_deployment` (see [`portfolio-metadata.json`](portfolio-metadata.json)). A verified public deployment URL has not yet been linked. Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) using `app.py` as the entrypoint (with `packages.txt` for native GIS libraries) or launch in GitHub Codespaces using `.devcontainer/devcontainer.json`. Once a public deployment URL is confirmed live, update `homepage_url` and `live_demo_status` in `portfolio-metadata.json`, link it here, and run `python scripts/sync_github_metadata.py`.
+> **Status:** `pending_deployment` (see [`portfolio-metadata.json`](portfolio-metadata.json)). A verified public deployment URL has not yet been linked. Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) using `app.py` as the entrypoint (with `packages.txt` for native GIS libraries) or launch in GitHub Codespaces using `.devcontainer/devcontainer.json`. Once a public deployment URL is confirmed live, update `homepage_url` and `live_demo_status` in `portfolio-metadata.json`, link it here, and merge to `main` (which automatically runs [`.github/workflows/sync-metadata.yml`](.github/workflows/sync-metadata.yml) via `METADATA_SYNC_TOKEN`); you can also trigger that workflow manually via `workflow_dispatch` or run `python scripts/sync_github_metadata.py` locally.
 
 ## Repository Contents
 
@@ -36,7 +36,8 @@ An interactive **Streamlit + Folium + GeoPandas + OSMnx** spatial analytics and 
 | [`data/data_manifest.json`](data/data_manifest.json) | Machine-readable snapshot provenance, upstream vintages, timestamps, and verified record counts. |
 | [`portfolio-metadata.json`](portfolio-metadata.json) | Standardized GitHub repository metadata manifest (`description`, `topics`, `homepage_url`, `entrypoint`, `live_demo_status`). |
 | [`scripts/validate_readme_and_metadata.py`](scripts/validate_readme_and_metadata.py) | Zero-dependency CI validator checking README structure and `portfolio-metadata.json`. |
-| [`scripts/sync_github_metadata.py`](scripts/sync_github_metadata.py) | Manual-dispatch script syncing `portfolio-metadata.json` to GitHub repository settings. |
+| [`scripts/sync_github_metadata.py`](scripts/sync_github_metadata.py) | Script syncing `portfolio-metadata.json` to GitHub repository settings (automated via `sync-metadata.yml` or invoked manually). |
+| [`.github/workflows/sync-metadata.yml`](.github/workflows/sync-metadata.yml) | Automated GitHub Actions workflow syncing `portfolio-metadata.json` on pushes to `main` (and manual `workflow_dispatch`) using `METADATA_SYNC_TOKEN`. |
 | [`requirements.txt`](requirements.txt) | Exact-pinned Python 3.11 package dependencies compiled from `pyproject.toml`. |
 | [`packages.txt`](packages.txt) | Native Linux GIS system libraries (`libspatialindex-dev`, `gdal-bin`, `libgdal-dev`) for GeoPandas and spatial indexing. |
 | [`.streamlit/config.toml`](.streamlit/config.toml) | Shared light theme tokens aligned with the portfolio's Bootstrap Flatly palette. |
