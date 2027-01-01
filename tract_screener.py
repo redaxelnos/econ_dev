@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import re
 import zipfile
 from collections.abc import Iterable, Mapping, Sequence
@@ -675,9 +676,14 @@ def build_shortlist_dataframe(df: pd.DataFrame, *, ascii_clean: bool = True) -> 
     return export_df[list(SHORTLIST_EXPORT_COLUMNS)]
 
 
-def build_county_summary_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+def build_county_summary_dataframe(
+    df: pd.DataFrame,
+    *,
+    shortlist_df: pd.DataFrame | None = None,
+) -> pd.DataFrame:
     """Roll up a screened tract shortlist into county-level metrics, archetypes, and strategies."""
-    shortlist_df = build_shortlist_dataframe(df, ascii_clean=True)
+    if shortlist_df is None:
+        shortlist_df = build_shortlist_dataframe(df, ascii_clean=True)
     if shortlist_df.empty:
         return pd.DataFrame(columns=list(COUNTY_SUMMARY_COLUMNS))
 
@@ -756,16 +762,27 @@ def build_county_summary_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     return county_df[list(COUNTY_SUMMARY_COLUMNS)]
 
 
-def export_shortlist_csv(df: pd.DataFrame) -> str:
+def export_shortlist_csv(
+    df: pd.DataFrame,
+    *,
+    shortlist_df: pd.DataFrame | None = None,
+) -> str:
     """Serialize the screened tract shortlist to a clean ASCII, formula-injection-safe CSV string."""
-    shortlist_df = build_shortlist_dataframe(df, ascii_clean=True)
+    if shortlist_df is None:
+        shortlist_df = build_shortlist_dataframe(df, ascii_clean=True)
     sanitized = sanitize_dataframe_for_csv(shortlist_df)
     return sanitized.to_csv(index=False)
 
 
-def export_county_summary_csv(df: pd.DataFrame) -> str:
+def export_county_summary_csv(
+    df: pd.DataFrame,
+    *,
+    shortlist_df: pd.DataFrame | None = None,
+    county_df: pd.DataFrame | None = None,
+) -> str:
     """Serialize the county action summary to a clean ASCII, formula-injection-safe CSV string."""
-    county_df = build_county_summary_dataframe(df)
+    if county_df is None:
+        county_df = build_county_summary_dataframe(df, shortlist_df=shortlist_df)
     sanitized = sanitize_dataframe_for_csv(county_df)
     return sanitized.to_csv(index=False)
 
@@ -775,10 +792,14 @@ def build_score_and_data_guide_markdown(
     *,
     active_filters_summary: str | None = None,
     data_vintages: Mapping[str, str] | None = None,
+    shortlist_df: pd.DataFrame | None = None,
+    county_df: pd.DataFrame | None = None,
 ) -> str:
     """Generate a plain-English Markdown companion guide explaining scores, ratings, and county strategies."""
-    shortlist_df = build_shortlist_dataframe(df, ascii_clean=True)
-    county_df = build_county_summary_dataframe(df)
+    if shortlist_df is None:
+        shortlist_df = build_shortlist_dataframe(df, ascii_clean=True)
+    if county_df is None:
+        county_df = build_county_summary_dataframe(df, shortlist_df=shortlist_df)
     vintages = dict(data_vintages or {})
     lodes_v = vintages.get("lodes8", "2019-2024 (Census LEHD LODES8)")
     acs_v = vintages.get("acs_b25077", "2024 ACS 5-Year (B25077_001E)")
@@ -869,15 +890,26 @@ def export_shortlist_decision_pack_zip(
     *,
     active_filters_summary: str | None = None,
     data_vintages: Mapping[str, str] | None = None,
+    shortlist_df: pd.DataFrame | None = None,
+    county_df: pd.DataFrame | None = None,
 ) -> bytes:
     """Build a zero-dependency ZIP bundle containing UTF-8-BOM CSVs and a Markdown companion guide."""
+    if shortlist_df is None:
+        shortlist_df = build_shortlist_dataframe(df, ascii_clean=True)
+    if county_df is None:
+        county_df = build_county_summary_dataframe(df, shortlist_df=shortlist_df)
+
     buf = io.BytesIO()
-    tract_csv_bytes = export_shortlist_csv(df).encode("utf-8-sig")
-    county_csv_bytes = export_county_summary_csv(df).encode("utf-8-sig")
+    tract_csv_bytes = export_shortlist_csv(df, shortlist_df=shortlist_df).encode("utf-8-sig")
+    county_csv_bytes = export_county_summary_csv(
+        df, shortlist_df=shortlist_df, county_df=county_df
+    ).encode("utf-8-sig")
     guide_md_bytes = build_score_and_data_guide_markdown(
         df,
         active_filters_summary=active_filters_summary,
         data_vintages=data_vintages,
+        shortlist_df=shortlist_df,
+        county_df=county_df,
     ).encode("utf-8")
 
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -892,6 +924,8 @@ def export_shortlist_decision_pack_xlsx(
     *,
     active_filters_summary: str | None = None,
     data_vintages: Mapping[str, str] | None = None,
+    shortlist_df: pd.DataFrame | None = None,
+    county_df: pd.DataFrame | None = None,
 ) -> bytes:
     """Build a polished 4-tab Excel Decision Pack (.xlsx) for human-centered decision-making."""
     if not OPENPYXL_AVAILABLE:
@@ -900,8 +934,10 @@ def export_shortlist_decision_pack_xlsx(
             "Install openpyxl or use export_shortlist_decision_pack_zip()."
         )
 
-    shortlist_df = build_shortlist_dataframe(df, ascii_clean=True)
-    county_df = build_county_summary_dataframe(df)
+    if shortlist_df is None:
+        shortlist_df = build_shortlist_dataframe(df, ascii_clean=True)
+    if county_df is None:
+        county_df = build_county_summary_dataframe(df, shortlist_df=shortlist_df)
 
     scores = (
         shortlist_df["suitability_score"].dropna()
@@ -946,6 +982,13 @@ def export_shortlist_decision_pack_xlsx(
     bold_font = Font(name="Calibri", size=10, bold=True, color="1F2937")
     muted_font = Font(name="Calibri", size=9, italic=True, color="4B5563")
     kpi_val_font = Font(name="Calibri", size=14, bold=True, color="0F5E59")
+
+    align_hdr_center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    align_right = Alignment(horizontal="right", vertical="center")
+    align_left = Alignment(horizontal="left", vertical="center")
+    align_left_wrap = Alignment(horizontal="left", vertical="center", wrap_text=True)
+    align_center = Alignment(horizontal="center", vertical="center")
+    align_guide_body = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
     # =========================================================
     # Sheet 1: Executive_Overview
@@ -1202,32 +1245,50 @@ def export_shortlist_decision_pack_xlsx(
         cell = ws_cty.cell(row=1, column=c_idx, value=hdr_label)
         cell.font = hdr_font
         cell.fill = navy_fill
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.alignment = align_hdr_center
         cell.border = cell_border
         ws_cty.column_dimensions[get_column_letter(c_idx)].width = col_w
     ws_cty.row_dimensions[1].height = 28
 
-    for r_idx, (_, crow) in enumerate(county_df.iterrows(), start=2):
+    county_col_keys = [col_key for col_key, _, _, _ in county_headers]
+    county_col_specs = [
+        (
+            c_idx,
+            bold_font if col_key in ("county_name", "county_archetype") else body_font,
+            col_key in ("COUNTYFP", "top_tract_geoid"),
+            num_fmt if num_fmt != "@" else None,
+            (
+                align_right
+                if num_fmt != "@"
+                else (align_left_wrap if col_key == "recommended_strategy" else align_left)
+            ),
+        )
+        for c_idx, (col_key, _, num_fmt, _) in enumerate(county_headers, start=1)
+    ]
+
+    for r_idx, row_vals in enumerate(
+        county_df[county_col_keys].itertuples(index=False, name=None), start=2
+    ):
         fill = zebra_fill if r_idx % 2 == 1 else None
-        for c_idx, (col_key, _, num_fmt, _) in enumerate(county_headers, start=1):
-            raw_v = crow[col_key]
-            val = None if pd.isna(raw_v) else raw_v
-            if col_key in ("COUNTYFP", "top_tract_geoid") and val is not None:
-                val = str(val)
+        for raw_v, (c_idx, font, is_str_id, num_fmt, alignment) in zip(
+            row_vals, county_col_specs, strict=True
+        ):
+            if raw_v is None or (isinstance(raw_v, float) and math.isnan(raw_v)):
+                val = None
+            elif type(raw_v) not in (str, int, float, bool) and pd.isna(raw_v):
+                val = None
+            elif is_str_id:
+                val = str(raw_v)
+            else:
+                val = raw_v
             cell = ws_cty.cell(row=r_idx, column=c_idx, value=val)
-            cell.font = bold_font if col_key in ("county_name", "county_archetype") else body_font
+            cell.font = font
             cell.border = cell_border
             if fill is not None:
                 cell.fill = fill
-            if num_fmt != "@":
+            if num_fmt is not None:
                 cell.number_format = num_fmt
-                cell.alignment = Alignment(horizontal="right", vertical="center")
-            else:
-                cell.alignment = Alignment(
-                    horizontal="left",
-                    vertical="center",
-                    wrap_text=(col_key == "recommended_strategy"),
-                )
+            cell.alignment = alignment
         ws_cty.row_dimensions[r_idx].height = 30
 
     if not county_df.empty:
@@ -1292,20 +1353,41 @@ def export_shortlist_decision_pack_xlsx(
         cell = ws_tr.cell(row=1, column=c_idx, value=hdr_label)
         cell.font = hdr_font
         cell.fill = teal_fill
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.alignment = align_hdr_center
         cell.border = cell_border
         ws_tr.column_dimensions[get_column_letter(c_idx)].width = col_w
     ws_tr.row_dimensions[1].height = 26
 
-    for r_idx, (_, trow) in enumerate(tracts_enriched.iterrows(), start=2):
+    tract_col_keys = [col_key for col_key, _, _, _ in tract_headers]
+    tract_col_specs = [
+        (
+            c_idx,
+            col_key in OVERLAY_FLAG_COLUMNS,
+            col_key in ("GEOID", "COUNTYFP"),
+            num_fmt if num_fmt != "@" else None,
+            (
+                align_right
+                if num_fmt != "@"
+                else (align_center if col_key in OVERLAY_FLAG_COLUMNS else align_left)
+            ),
+        )
+        for c_idx, (col_key, _, num_fmt, _) in enumerate(tract_headers, start=1)
+    ]
+
+    for r_idx, row_vals in enumerate(
+        tracts_enriched[tract_col_keys].itertuples(index=False, name=None), start=2
+    ):
         fill = zebra_fill if r_idx % 2 == 1 else None
-        for c_idx, (col_key, _, num_fmt, _) in enumerate(tract_headers, start=1):
-            raw_v = trow[col_key]
-            if col_key in OVERLAY_FLAG_COLUMNS:
+        for raw_v, (c_idx, is_overlay_flag, is_str_id, num_fmt, alignment) in zip(
+            row_vals, tract_col_specs, strict=True
+        ):
+            if is_overlay_flag:
                 val = "Yes" if bool(raw_v) else "No"
-            elif pd.isna(raw_v):
+            elif raw_v is None or (isinstance(raw_v, float) and math.isnan(raw_v)):
                 val = None
-            elif col_key in ("GEOID", "COUNTYFP"):
+            elif type(raw_v) not in (str, int, float, bool) and pd.isna(raw_v):
+                val = None
+            elif is_str_id:
                 val = str(raw_v)
             else:
                 val = raw_v
@@ -1314,14 +1396,9 @@ def export_shortlist_decision_pack_xlsx(
             cell.border = cell_border
             if fill is not None:
                 cell.fill = fill
-            if num_fmt != "@":
+            if num_fmt is not None:
                 cell.number_format = num_fmt
-                cell.alignment = Alignment(horizontal="right", vertical="center")
-            else:
-                cell.alignment = Alignment(
-                    horizontal="center" if col_key in OVERLAY_FLAG_COLUMNS else "left",
-                    vertical="center",
-                )
+            cell.alignment = alignment
 
     if not tracts_enriched.empty:
         last_tr = len(tracts_enriched) + 1
@@ -1454,12 +1531,12 @@ def export_shortlist_decision_pack_xlsx(
             if is_hdr:
                 cell.font = hdr_font
                 cell.fill = teal_fill
-                cell.alignment = Alignment(horizontal="left", vertical="center")
+                cell.alignment = align_left
             else:
                 cell.font = bold_font if c_idx in (1, 2) else body_font
                 if r_idx % 2 == 0:
                     cell.fill = zebra_fill
-                cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+                cell.alignment = align_guide_body
         ws_gd.row_dimensions[r_idx].height = 24 if is_hdr else 34
 
     for col_idx, width in enumerate([16, 28, 42, 60], start=1):

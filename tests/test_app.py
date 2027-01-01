@@ -599,3 +599,358 @@ def test_render_tract_industry_workforce_profile_renders_tables_and_empty_states
         assert empty_profile["top_sectors"] == []
         mock_table_empty.assert_not_called()
         assert mock_info_empty.call_count == 3
+
+
+def test_main_download_buttons_defer_exports_via_callables():
+    """Ensure main() never eagerly calls Excel/CSV export serializers on rerun."""
+    tree = ast.parse(APP_PATH.read_text(encoding="utf-8"))
+    main_fn = next(
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    eager_export_names = {
+        "export_shortlist_decision_pack_xlsx",
+        "export_shortlist_decision_pack_zip",
+        "export_shortlist_csv",
+        "export_county_summary_csv",
+        "export_io_scenario_xlsx",
+    }
+    eager_calls_in_main = []
+    for node in ast.walk(main_fn):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            name = fn.id if isinstance(fn, ast.Name) else getattr(fn, "attr", None)
+            if name in eager_export_names:
+                eager_calls_in_main.append((name, node.lineno))
+    assert eager_calls_in_main == [], (
+        f"Found eager export calls inside main(): {eager_calls_in_main}"
+    )
+
+    # Confirm the two rollup cache helpers specify both ttl=86400 and max_entries=32
+    cached_helpers = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in {
+            "get_cached_shortlist_dataframe",
+            "get_cached_county_summary_dataframe",
+        }:
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Call) and getattr(dec.func, "attr", None) == "cache_data":
+                    kw_map = {
+                        kw.arg: kw.value.value
+                        for kw in dec.keywords
+                        if isinstance(kw.value, ast.Constant)
+                    }
+                    cached_helpers[node.name] = kw_map
+    assert set(cached_helpers) == {
+        "get_cached_shortlist_dataframe",
+        "get_cached_county_summary_dataframe",
+    }
+    for fn_name, kw_map in cached_helpers.items():
+        assert kw_map.get("ttl") == 86400, f"{fn_name} must set ttl=86400"
+        assert kw_map.get("max_entries") == 32, f"{fn_name} must set max_entries=32"
+
+
+def test_cached_rollups_and_deferred_download_loaders_reuse_shortlist():
+    import io
+    import zipfile
+
+    import openpyxl
+
+    import tract_screener as ts
+
+    app.get_cached_shortlist_dataframe.clear()
+    app.get_cached_county_summary_dataframe.clear()
+
+    df = pd.DataFrame(
+        [
+            {
+                "GEOID": "42003010100",
+                "COUNTYFP": "003",
+                "county_name": "Allegheny County",
+                "tract_display_name": "Census Tract 101, Allegheny County",
+                "job_growth": 120.0,
+                "high_wage_growth": 90.0,
+                "baseline_jobs": 600.0,
+                "median_home_value": 200000.0,
+                "home_value_display": "$200,000",
+                "Investment_Rating": "High Opportunity Hub",
+                "is_qct": False,
+                "is_oz": False,
+                "is_high_opp": True,
+                "is_high_risk": False,
+            },
+            {
+                "GEOID": "42101020100",
+                "COUNTYFP": "101",
+                "county_name": "Philadelphia County",
+                "tract_display_name": "Census Tract 201, Philadelphia County",
+                "job_growth": -20.0,
+                "high_wage_growth": -10.0,
+                "baseline_jobs": 150.0,
+                "median_home_value": 150000.0,
+                "home_value_display": "$150,000",
+                "Investment_Rating": "High-Risk / Caution",
+                "is_qct": True,
+                "is_oz": True,
+                "is_high_opp": False,
+                "is_high_risk": True,
+            },
+        ]
+    )
+    scored = ts.score_and_rank_tracts(df).sort_values("suitability_rank")
+    data_config = app.build_data_config()
+    load_timestamps = {"census": "2027-01-01 00:00 UTC"}
+    vintage_sig = app._build_export_data_vintage_signature(data_config, load_timestamps)
+    cache_key = "test-screener-key"
+    vintages = {"lodes8": "2018-2023"}
+
+    with (
+        patch.object(
+            app, "build_shortlist_dataframe", wraps=ts.build_shortlist_dataframe
+        ) as mock_app_shortlist,
+        patch.object(
+            ts, "build_shortlist_dataframe", wraps=ts.build_shortlist_dataframe
+        ) as mock_ts_shortlist,
+        patch.object(
+            app,
+            "export_shortlist_decision_pack_xlsx",
+            wraps=ts.export_shortlist_decision_pack_xlsx,
+        ) as mock_xlsx,
+        patch.object(
+            app,
+            "export_shortlist_decision_pack_zip",
+            wraps=ts.export_shortlist_decision_pack_zip,
+        ) as mock_zip,
+        patch.object(
+            app, "export_shortlist_csv", wraps=ts.export_shortlist_csv
+        ) as mock_shortlist_csv,
+        patch.object(
+            app, "export_county_summary_csv", wraps=ts.export_county_summary_csv
+        ) as mock_county_csv,
+    ):
+        # 1. Constructing deferred download loaders triggers ZERO export or shortlist builds
+        xlsx_loader = app._make_decision_pack_xlsx_loader(
+            scored,
+            screener_cache_key=cache_key,
+            data_vintage_sig=vintage_sig,
+            table_search="",
+            sort_col="suitability_score",
+            sort_ascending=False,
+            active_filters_summary="Region: Statewide | 2 tracts",
+            data_vintages=vintages,
+        )
+        zip_loader = app._make_decision_pack_zip_loader(
+            scored,
+            screener_cache_key=cache_key,
+            data_vintage_sig=vintage_sig,
+            table_search="",
+            sort_col="suitability_score",
+            sort_ascending=False,
+            active_filters_summary="Region: Statewide | 2 tracts",
+            data_vintages=vintages,
+        )
+        csv_loader = app._make_shortlist_csv_loader(
+            scored,
+            screener_cache_key=cache_key,
+            data_vintage_sig=vintage_sig,
+            table_search="",
+            sort_col="suitability_score",
+            sort_ascending=False,
+        )
+        county_csv_loader = app._make_county_summary_csv_loader(
+            scored,
+            screener_cache_key=cache_key,
+            data_vintage_sig=vintage_sig,
+            table_search="",
+            sort_col="suitability_score",
+            sort_ascending=False,
+        )
+        assert mock_xlsx.call_count == 0
+        assert mock_zip.call_count == 0
+        assert mock_shortlist_csv.call_count == 0
+        assert mock_county_csv.call_count == 0
+        assert mock_app_shortlist.call_count == 0
+        assert mock_ts_shortlist.call_count == 0
+
+        # 2. Tab 5 county summary rollup runs once and is cached on repeated calls
+        county_a = app.get_cached_county_summary_dataframe(
+            scored,
+            screener_cache_key=cache_key,
+            data_vintage_sig=vintage_sig,
+            table_search="",
+            sort_col="suitability_score",
+            sort_ascending=False,
+        )
+        county_b = app.get_cached_county_summary_dataframe(
+            scored,
+            screener_cache_key=cache_key,
+            data_vintage_sig=vintage_sig,
+            table_search="",
+            sort_col="suitability_score",
+            sort_ascending=False,
+        )
+        pd.testing.assert_frame_equal(county_a, county_b)
+        assert mock_app_shortlist.call_count == 1
+        assert mock_ts_shortlist.call_count == 0
+
+        # 3. Invoking all 4 deferred loaders reuses cached rollups (no extra shortlist rebuilds)
+        xlsx_bytes = xlsx_loader()
+        zip_bytes = zip_loader()
+        csv_bytes = csv_loader()
+        county_csv_bytes = county_csv_loader()
+
+        assert mock_app_shortlist.call_count == 1
+        assert mock_ts_shortlist.call_count == 0
+        assert mock_xlsx.call_count == 1
+        assert mock_zip.call_count == 1
+        assert mock_shortlist_csv.call_count == 1
+        assert mock_county_csv.call_count == 1
+
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+        assert wb.sheetnames == [
+            "Executive_Overview",
+            "County_Action_Summary",
+            "Screened_Tracts",
+            "Score_&_Data_Guide",
+        ]
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            assert zf.read("pa_screened_tract_shortlist_clean.csv") == csv_bytes
+            assert zf.read("pa_county_action_summary.csv") == county_csv_bytes
+        assert csv_bytes.startswith(b"\xef\xbb\xbf")
+        assert county_csv_bytes.startswith(b"\xef\xbb\xbf")
+
+    # Empty shortlist zip loader returns b"" without error
+    empty_zip_loader = app._make_decision_pack_zip_loader(
+        pd.DataFrame(),
+        screener_cache_key=cache_key,
+        data_vintage_sig=vintage_sig,
+        table_search="",
+        sort_col="",
+        sort_ascending=False,
+        active_filters_summary="Empty",
+        data_vintages=vintages,
+    )
+    assert empty_zip_loader() == b""
+
+
+def test_io_scenario_xlsx_loader_defers_and_snapshots_inputs():
+    import io
+
+    import openpyxl
+
+    import tract_screener as ts
+
+    records = [
+        {
+            "geoid": "42003010100",
+            "interventions": "Advanced Manufacturing Plant",
+            "direct_jobs": 250,
+            "local_indirect_jobs": 120,
+            "local_induced_jobs": 90,
+            "local_retail_jobs": 40,
+            "halo_jobs": 110,
+            "total_capex_m": 50,
+            "total_multi_tier_tax": 1200000,
+        }
+    ]
+    names = {"42003010100": "Census Tract 101, Allegheny County"}
+    prov = {"lodes_years": "2018 & 2023", "acs_year": "2023", "tiger_year": "2024"}
+
+    with patch.object(
+        app, "export_io_scenario_xlsx", wraps=ts.export_io_scenario_xlsx
+    ) as mock_io_xlsx:
+        loader = app._make_io_scenario_xlsx_loader(
+            records,
+            tract_display_names=names,
+            data_provenance=prov,
+            selected_region="Pittsburgh Metro",
+            scope="active",
+        )
+        assert mock_io_xlsx.call_count == 0
+
+        # Mutate caller objects after loader creation to confirm snapshot isolation
+        records[0]["direct_jobs"] = 999999
+        names["42003010100"] = "Mutated Tract"
+
+        xlsx_bytes = loader()
+        assert mock_io_xlsx.call_count == 1
+        wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+        assert len(wb.sheetnames) == 4
+        # Confirm snapshot preserved original name, not mutated name
+        sheet_text = " ".join(
+            str(cell.value)
+            for ws in wb.worksheets
+            for row in ws.iter_rows()
+            for cell in row
+            if cell.value is not None
+        )
+        assert "Census Tract 101, Allegheny County" in sheet_text
+        assert "Mutated Tract" not in sheet_text
+
+
+def test_render_data_and_score_guide_tab_reuses_cached_county_summary():
+    import tract_screener as ts
+
+    app.get_cached_shortlist_dataframe.clear()
+    app.get_cached_county_summary_dataframe.clear()
+
+    df = pd.DataFrame(
+        [
+            {
+                "GEOID": "42003010100",
+                "COUNTYFP": "003",
+                "county_name": "Allegheny County",
+                "tract_display_name": "Census Tract 101, Allegheny County",
+                "job_growth": 120.0,
+                "high_wage_growth": 90.0,
+                "baseline_jobs": 600.0,
+                "median_home_value": 200000.0,
+                "home_value_display": "$200,000",
+                "Investment_Rating": "High Opportunity Hub",
+                "is_qct": False,
+                "is_oz": False,
+                "is_high_opp": True,
+                "is_high_risk": False,
+            }
+        ]
+    )
+    scored = ts.score_and_rank_tracts(df)
+    data_config = app.build_data_config()
+    load_timestamps = {"census": "2027-01-01 00:00 UTC"}
+    acs_result = {"status": "live", "vintage": "2023", "source": "Census ACS"}
+    layer_statuses = {}
+
+    cols_mock = [MagicMock() for _ in range(4)]
+    with (
+        patch.object(app, "render_heading"),
+        patch.object(app.st, "markdown"),
+        patch.object(app.st, "columns", return_value=cols_mock),
+        patch.object(app.st, "info"),
+        patch.object(app.st, "caption"),
+        patch.object(app.st, "dataframe"),
+        patch.object(
+            app, "build_county_summary_dataframe", wraps=ts.build_county_summary_dataframe
+        ) as mock_county_summary,
+    ):
+        app.render_data_and_score_guide_tab(
+            filtered_tracts=scored,
+            gdf_mapped=scored,
+            data_config=data_config,
+            load_timestamps=load_timestamps,
+            acs_result=acs_result,
+            layer_statuses=layer_statuses,
+            screener_weights=ts.DEFAULT_WEIGHTS,
+            screener_directions=ts.DEFAULT_DIRECTIONS,
+            screener_cache_key="tab5-cache-key",
+        )
+        app.render_data_and_score_guide_tab(
+            filtered_tracts=scored,
+            gdf_mapped=scored,
+            data_config=data_config,
+            load_timestamps=load_timestamps,
+            acs_result=acs_result,
+            layer_statuses=layer_statuses,
+            screener_weights=ts.DEFAULT_WEIGHTS,
+            screener_directions=ts.DEFAULT_DIRECTIONS,
+            screener_cache_key="tab5-cache-key",
+        )
+        assert mock_county_summary.call_count == 1
