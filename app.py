@@ -10,7 +10,7 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -106,6 +106,7 @@ from tract_screener import (
     OPENPYXL_AVAILABLE,
     build_county_summary_dataframe,
     build_screener_cache_key,
+    build_shortlist_dataframe,
     compute_designation_flags,
     export_county_summary_csv,
     export_io_scenario_xlsx,
@@ -2818,6 +2819,8 @@ def render_data_and_score_guide_tab(
     layer_statuses: dict,
     screener_weights: dict[str, float],
     screener_directions: dict[str, str],
+    screener_cache_key: str | None = None,
+    county_summary_df: pd.DataFrame | None = None,
 ) -> None:
     """Render the human-focused Data Sources, Score Decoder, and County Action Guide tab."""
     render_heading("Data Sources, Score Decoder & County Action Guide", level=3, emoji="📖")
@@ -2917,7 +2920,15 @@ def render_data_and_score_guide_tab(
     render_heading(
         "3. County Action Summary (Live Rollup of Active Shortlist)", level=3, visual_level=4
     )
-    county_summary_df = build_county_summary_dataframe(filtered_tracts)
+    if county_summary_df is None:
+        if screener_cache_key is not None:
+            county_summary_df = get_cached_county_summary_dataframe(
+                filtered_tracts,
+                screener_cache_key=screener_cache_key,
+                data_vintage_sig=_build_export_data_vintage_signature(data_config, load_timestamps),
+            )
+        else:
+            county_summary_df = build_county_summary_dataframe(filtered_tracts)
     if not county_summary_df.empty:
         st.caption(
             f"Showing **{len(county_summary_df):,} Pennsylvania counties** represented in your current "
@@ -4034,6 +4045,257 @@ def serialize_base_tracts_geojson(
         for col in missing_base_cols:
             projected[col] = ""
     return projected.to_json(drop_id=True)
+
+
+def _build_export_data_vintage_signature(
+    data_config: Mapping[str, Any] | None,
+    load_timestamps: Mapping[str, Any] | None = None,
+) -> str:
+    """Build a deterministic signature of active data vintages and load timestamps."""
+    cfg = data_config or {}
+    ts = load_timestamps or {}
+    payload = {
+        "lodes_start_year": str(cfg.get("lodes_start_year", "")),
+        "lodes_end_year": str(cfg.get("lodes_end_year", "")),
+        "acs_year": str(cfg.get("acs_year", "")),
+        "tiger_year": str(cfg.get("tiger_year", "")),
+        "qct_vintage": str(cfg.get("qct_vintage", "")),
+        "oz_vintage": str(cfg.get("oz_vintage", "")),
+        "census_ts": str(ts.get("census", "")),
+        "acs_ts": str(ts.get("acs", "")),
+        "qct_ts": str(ts.get("qct", "")),
+        "oz_ts": str(ts.get("oz", "")),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+@st.cache_data(ttl=86400, max_entries=32, show_spinner=False)
+def get_cached_shortlist_dataframe(
+    _df: pd.DataFrame | None,
+    screener_cache_key: str,
+    data_vintage_sig: str,
+    table_search: str = "",
+    sort_col: str = "",
+    sort_ascending: bool = False,
+) -> pd.DataFrame:
+    """Cache the export-ready shortlist DataFrame keyed by screener, vintage, and table view."""
+    _ = (screener_cache_key, data_vintage_sig, table_search, sort_col, sort_ascending)
+    if _df is None or _df.empty:
+        return build_shortlist_dataframe(pd.DataFrame(), ascii_clean=True)
+    return build_shortlist_dataframe(_df, ascii_clean=True)
+
+
+@st.cache_data(ttl=86400, max_entries=32, show_spinner=False)
+def get_cached_county_summary_dataframe(
+    _df: pd.DataFrame | None,
+    screener_cache_key: str,
+    data_vintage_sig: str,
+    table_search: str = "",
+    sort_col: str = "",
+    sort_ascending: bool = False,
+) -> pd.DataFrame:
+    """Cache the county action summary DataFrame while reusing the cached shortlist rollup."""
+    if _df is None or _df.empty:
+        return build_county_summary_dataframe(pd.DataFrame())
+    shortlist_df = get_cached_shortlist_dataframe(
+        _df,
+        screener_cache_key=screener_cache_key,
+        data_vintage_sig=data_vintage_sig,
+        table_search=table_search,
+        sort_col=sort_col,
+        sort_ascending=sort_ascending,
+    )
+    return build_county_summary_dataframe(_df, shortlist_df=shortlist_df)
+
+
+def _make_decision_pack_xlsx_loader(
+    df: pd.DataFrame,
+    *,
+    screener_cache_key: str,
+    data_vintage_sig: str,
+    table_search: str,
+    sort_col: str,
+    sort_ascending: bool,
+    active_filters_summary: str,
+    data_vintages: Mapping[str, str],
+) -> Callable[[], bytes]:
+    """Return a deferred callable that builds the Decision Pack .xlsx using cached rollups."""
+    df_snapshot = df.copy()
+    vintages_snapshot = dict(data_vintages)
+    summary_snapshot = str(active_filters_summary)
+    key_snapshot = str(screener_cache_key)
+    vintage_snapshot = str(data_vintage_sig)
+    search_snapshot = str(table_search)
+    sort_col_snapshot = str(sort_col)
+    sort_asc_snapshot = bool(sort_ascending)
+
+    def _build() -> bytes:
+        shortlist_df = get_cached_shortlist_dataframe(
+            df_snapshot,
+            screener_cache_key=key_snapshot,
+            data_vintage_sig=vintage_snapshot,
+            table_search=search_snapshot,
+            sort_col=sort_col_snapshot,
+            sort_ascending=sort_asc_snapshot,
+        )
+        county_df = get_cached_county_summary_dataframe(
+            df_snapshot,
+            screener_cache_key=key_snapshot,
+            data_vintage_sig=vintage_snapshot,
+            table_search=search_snapshot,
+            sort_col=sort_col_snapshot,
+            sort_ascending=sort_asc_snapshot,
+        )
+        return export_shortlist_decision_pack_xlsx(
+            df_snapshot,
+            active_filters_summary=summary_snapshot,
+            data_vintages=vintages_snapshot,
+            shortlist_df=shortlist_df,
+            county_df=county_df,
+        )
+
+    return _build
+
+
+def _make_decision_pack_zip_loader(
+    df: pd.DataFrame,
+    *,
+    screener_cache_key: str,
+    data_vintage_sig: str,
+    table_search: str,
+    sort_col: str,
+    sort_ascending: bool,
+    active_filters_summary: str,
+    data_vintages: Mapping[str, str],
+) -> Callable[[], bytes]:
+    """Return a deferred callable that builds the Decision Pack .zip using cached rollups."""
+    if df.empty:
+        return lambda: b""
+    df_snapshot = df.copy()
+    vintages_snapshot = dict(data_vintages)
+    summary_snapshot = str(active_filters_summary)
+    key_snapshot = str(screener_cache_key)
+    vintage_snapshot = str(data_vintage_sig)
+    search_snapshot = str(table_search)
+    sort_col_snapshot = str(sort_col)
+    sort_asc_snapshot = bool(sort_ascending)
+
+    def _build() -> bytes:
+        shortlist_df = get_cached_shortlist_dataframe(
+            df_snapshot,
+            screener_cache_key=key_snapshot,
+            data_vintage_sig=vintage_snapshot,
+            table_search=search_snapshot,
+            sort_col=sort_col_snapshot,
+            sort_ascending=sort_asc_snapshot,
+        )
+        county_df = get_cached_county_summary_dataframe(
+            df_snapshot,
+            screener_cache_key=key_snapshot,
+            data_vintage_sig=vintage_snapshot,
+            table_search=search_snapshot,
+            sort_col=sort_col_snapshot,
+            sort_ascending=sort_asc_snapshot,
+        )
+        return export_shortlist_decision_pack_zip(
+            df_snapshot,
+            active_filters_summary=summary_snapshot,
+            data_vintages=vintages_snapshot,
+            shortlist_df=shortlist_df,
+            county_df=county_df,
+        )
+
+    return _build
+
+
+def _make_shortlist_csv_loader(
+    df: pd.DataFrame,
+    *,
+    screener_cache_key: str,
+    data_vintage_sig: str,
+    table_search: str,
+    sort_col: str,
+    sort_ascending: bool,
+) -> Callable[[], bytes]:
+    """Return a deferred callable that serializes the Clean Tract CSV (UTF-8-BOM)."""
+    df_snapshot = df.copy()
+    key_snapshot = str(screener_cache_key)
+    vintage_snapshot = str(data_vintage_sig)
+    search_snapshot = str(table_search)
+    sort_col_snapshot = str(sort_col)
+    sort_asc_snapshot = bool(sort_ascending)
+
+    def _build() -> bytes:
+        shortlist_df = get_cached_shortlist_dataframe(
+            df_snapshot,
+            screener_cache_key=key_snapshot,
+            data_vintage_sig=vintage_snapshot,
+            table_search=search_snapshot,
+            sort_col=sort_col_snapshot,
+            sort_ascending=sort_asc_snapshot,
+        )
+        return export_shortlist_csv(df_snapshot, shortlist_df=shortlist_df).encode("utf-8-sig")
+
+    return _build
+
+
+def _make_county_summary_csv_loader(
+    df: pd.DataFrame,
+    *,
+    screener_cache_key: str,
+    data_vintage_sig: str,
+    table_search: str,
+    sort_col: str,
+    sort_ascending: bool,
+) -> Callable[[], bytes]:
+    """Return a deferred callable that serializes the County Summary CSV (UTF-8-BOM)."""
+    df_snapshot = df.copy()
+    key_snapshot = str(screener_cache_key)
+    vintage_snapshot = str(data_vintage_sig)
+    search_snapshot = str(table_search)
+    sort_col_snapshot = str(sort_col)
+    sort_asc_snapshot = bool(sort_ascending)
+
+    def _build() -> bytes:
+        county_df = get_cached_county_summary_dataframe(
+            df_snapshot,
+            screener_cache_key=key_snapshot,
+            data_vintage_sig=vintage_snapshot,
+            table_search=search_snapshot,
+            sort_col=sort_col_snapshot,
+            sort_ascending=sort_asc_snapshot,
+        )
+        return export_county_summary_csv(df_snapshot, county_df=county_df).encode("utf-8-sig")
+
+    return _build
+
+
+def _make_io_scenario_xlsx_loader(
+    export_records: Sequence[Mapping[str, Any]],
+    *,
+    tract_display_names: Mapping[str, str],
+    data_provenance: Mapping[str, str],
+    selected_region: str,
+    scope: str,
+) -> Callable[[], bytes]:
+    """Return a deferred callable that builds the I-O Scenario Workbook (.xlsx)."""
+    records_snapshot = tuple(dict(r) for r in export_records)
+    names_snapshot = dict(tract_display_names)
+    provenance_snapshot = dict(data_provenance)
+    region_snapshot = str(selected_region)
+    scope_snapshot = str(scope)
+
+    def _build() -> bytes:
+        return export_io_scenario_xlsx(
+            records_snapshot,
+            tract_display_names=names_snapshot,
+            data_provenance=provenance_snapshot,
+            selected_region=region_snapshot,
+            scope=scope_snapshot,
+        )
+
+    return _build
 
 
 def _sync_scenario_query_params(encoded_params: dict[str, str]) -> None:
@@ -5352,6 +5614,7 @@ def main() -> None:
         ]
         table_source = filtered_tracts.copy() if not filtered_tracts.empty else pd.DataFrame()
         table_source = filter_companion_tract_table(table_source, tract_search)
+        resolved_sort_col = ""
         if not table_source.empty:
             resolved_sort_col = (
                 table_sort_col
@@ -5377,18 +5640,24 @@ def main() -> None:
             "hud_qct": f"HUD QCT ({data_config['qct_vintage']})",
             "opportunity_zones": data_config.get("oz_vintage", "2018 Designation"),
         }
+        export_data_vintage_sig = _build_export_data_vintage_signature(data_config, load_timestamps)
+        normalized_table_search = str(tract_search or "").strip()
 
         action_col1, action_col2, action_col3, action_col4 = st.columns([2, 1.6, 1.6, 2])
         with action_col1:
             if OPENPYXL_AVAILABLE and not table_source.empty:
-                pack_bytes = export_shortlist_decision_pack_xlsx(
-                    table_source,
-                    active_filters_summary=active_filter_note,
-                    data_vintages=export_vintages,
-                )
                 st.download_button(
                     label=f"📊 Decision Pack (.xlsx — {len(table_source):,} tracts)",
-                    data=pack_bytes,
+                    data=_make_decision_pack_xlsx_loader(
+                        table_source,
+                        screener_cache_key=screener_cache_key,
+                        data_vintage_sig=export_data_vintage_sig,
+                        table_search=normalized_table_search,
+                        sort_col=resolved_sort_col,
+                        sort_ascending=sort_ascending,
+                        active_filters_summary=active_filter_note,
+                        data_vintages=export_vintages,
+                    ),
                     file_name="pa_county_tract_decision_pack.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     type="primary",
@@ -5397,18 +5666,18 @@ def main() -> None:
                     help="4-tab Excel Decision Pack: Executive Overview, County Action Summary, Clean Screened Tracts, and Score & Data Guide.",
                 )
             else:
-                pack_zip = (
-                    export_shortlist_decision_pack_zip(
-                        table_source,
-                        active_filters_summary=active_filter_note,
-                        data_vintages=export_vintages,
-                    )
-                    if not table_source.empty
-                    else b""
-                )
                 st.download_button(
                     label=f"📦 Decision Pack (.zip — {len(table_source):,} tracts)",
-                    data=pack_zip,
+                    data=_make_decision_pack_zip_loader(
+                        table_source,
+                        screener_cache_key=screener_cache_key,
+                        data_vintage_sig=export_data_vintage_sig,
+                        table_search=normalized_table_search,
+                        sort_col=resolved_sort_col,
+                        sort_ascending=sort_ascending,
+                        active_filters_summary=active_filter_note,
+                        data_vintages=export_vintages,
+                    ),
                     file_name="pa_county_tract_decision_pack.zip",
                     mime="application/zip",
                     type="primary",
@@ -5417,10 +5686,16 @@ def main() -> None:
                     help="Bundle with clean UTF-8-BOM Tract CSV, County Action Summary CSV, and Score & Data Guide.",
                 )
         with action_col2:
-            shortlist_csv = export_shortlist_csv(table_source)
             st.download_button(
                 label="📄 Clean Tract CSV",
-                data=shortlist_csv.encode("utf-8-sig"),
+                data=_make_shortlist_csv_loader(
+                    table_source,
+                    screener_cache_key=screener_cache_key,
+                    data_vintage_sig=export_data_vintage_sig,
+                    table_search=normalized_table_search,
+                    sort_col=resolved_sort_col,
+                    sort_ascending=sort_ascending,
+                ),
                 file_name="pa_screened_tract_shortlist.csv",
                 mime="text/csv",
                 disabled=table_source.empty,
@@ -5428,10 +5703,16 @@ def main() -> None:
                 help="Emoji-free UTF-8-BOM CSV (opens cleanly in Excel without garbled characters).",
             )
         with action_col3:
-            county_csv = export_county_summary_csv(table_source)
             st.download_button(
                 label="🏛️ County Summary CSV",
-                data=county_csv.encode("utf-8-sig"),
+                data=_make_county_summary_csv_loader(
+                    table_source,
+                    screener_cache_key=screener_cache_key,
+                    data_vintage_sig=export_data_vintage_sig,
+                    table_search=normalized_table_search,
+                    sort_col=resolved_sort_col,
+                    sort_ascending=sort_ascending,
+                ),
                 file_name="pa_county_action_summary.csv",
                 mime="text/csv",
                 disabled=table_source.empty,
@@ -6392,6 +6673,22 @@ def main() -> None:
             )
 
         with t5:
+            tab5_county_summary_df = (
+                get_cached_county_summary_dataframe(
+                    table_source,
+                    screener_cache_key=screener_cache_key,
+                    data_vintage_sig=export_data_vintage_sig,
+                    table_search="",
+                    sort_col=resolved_sort_col,
+                    sort_ascending=sort_ascending,
+                )
+                if not normalized_table_search
+                else get_cached_county_summary_dataframe(
+                    filtered_tracts,
+                    screener_cache_key=screener_cache_key,
+                    data_vintage_sig=export_data_vintage_sig,
+                )
+            )
             render_data_and_score_guide_tab(
                 filtered_tracts=filtered_tracts,
                 gdf_mapped=gdf_mapped,
@@ -6401,6 +6698,8 @@ def main() -> None:
                 layer_statuses=layer_statuses,
                 screener_weights=screener_weights,
                 screener_directions=screener_directions,
+                screener_cache_key=screener_cache_key,
+                county_summary_df=tab5_county_summary_df,
             )
 
         flush_live_announcement(
@@ -6494,18 +6793,17 @@ def main() -> None:
             csv_payload.encode("utf-8-sig") if isinstance(csv_payload, str) else csv_payload
         )
         if OPENPYXL_AVAILABLE and export_records:
-            io_xlsx_bytes = export_io_scenario_xlsx(
-                export_records,
-                tract_display_names=tract_display_name_map,
-                data_provenance=data_provenance,
-                selected_region=selected_region,
-                scope=export_scope,
-            )
             exp_col1, exp_col2, exp_col3, exp_col4 = st.columns(4)
             with exp_col1:
                 st.download_button(
                     label="📊 Scenario Workbook (.xlsx)",
-                    data=io_xlsx_bytes,
+                    data=_make_io_scenario_xlsx_loader(
+                        export_records,
+                        tract_display_names=tract_display_name_map,
+                        data_provenance=data_provenance,
+                        selected_region=selected_region,
+                        scope=export_scope,
+                    ),
                     file_name=f"pa_economic_scenario_{file_suffix}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     type="primary",

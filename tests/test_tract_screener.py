@@ -345,3 +345,140 @@ def test_screener_cache_key_and_geojson_cache_invalidation():
     for feat in parsed_a["features"]:
         assert "suitability_score" in feat["properties"]
         assert "suitability_rank" in feat["properties"]
+
+
+def test_precomputed_rollups_avoid_redundant_shortlist_rebuilds():
+    import zipfile
+
+    import tract_screener as ts
+
+    gdf = _make_sample_gdf()
+    flagged = compute_designation_flags(
+        gdf,
+        gdf_qct=pd.DataFrame({"GEOID": ["42003010200"]}),
+        gdf_oz=pd.DataFrame({"TRACT": ["020200"]}),
+    )
+    scored = score_and_rank_tracts(flagged).sort_values("suitability_rank")
+
+    # Baseline outputs without precomputed args
+    expected_shortlist = ts.build_shortlist_dataframe(scored, ascii_clean=True)
+    expected_county = ts.build_county_summary_dataframe(scored)
+    expected_shortlist_csv = ts.export_shortlist_csv(scored)
+    expected_county_csv = ts.export_county_summary_csv(scored)
+
+    # Without precomputed args, internal helpers should still build shortlist at most once each
+    with patch.object(
+        ts, "build_shortlist_dataframe", wraps=ts.build_shortlist_dataframe
+    ) as mock_build:
+        ts.export_shortlist_decision_pack_zip(scored)
+        assert mock_build.call_count == 1
+        mock_build.reset_mock()
+
+        ts.export_shortlist_decision_pack_xlsx(scored)
+        assert mock_build.call_count == 1
+        mock_build.reset_mock()
+
+        ts.build_score_and_data_guide_markdown(scored)
+        assert mock_build.call_count == 1
+
+    # With precomputed shortlist_df and county_df, build_shortlist_dataframe must not run again
+    with (
+        patch.object(
+            ts, "build_shortlist_dataframe", wraps=ts.build_shortlist_dataframe
+        ) as mock_build,
+        patch.object(
+            ts, "build_county_summary_dataframe", wraps=ts.build_county_summary_dataframe
+        ) as mock_county,
+    ):
+        reused_county = ts.build_county_summary_dataframe(scored, shortlist_df=expected_shortlist)
+        pd.testing.assert_frame_equal(reused_county, expected_county)
+        assert mock_build.call_count == 0
+        mock_county.reset_mock()
+
+        assert ts.export_shortlist_csv(scored, shortlist_df=expected_shortlist) == (
+            expected_shortlist_csv
+        )
+        assert (
+            ts.export_county_summary_csv(
+                scored, shortlist_df=expected_shortlist, county_df=expected_county
+            )
+            == expected_county_csv
+        )
+        md = ts.build_score_and_data_guide_markdown(
+            scored, shortlist_df=expected_shortlist, county_df=expected_county
+        )
+        assert "4 shortlisted census tracts across 2 Pennsylvania counties" in md
+
+        zip_bytes = ts.export_shortlist_decision_pack_zip(
+            scored, shortlist_df=expected_shortlist, county_df=expected_county
+        )
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            assert set(zf.namelist()) == {
+                "pa_screened_tract_shortlist_clean.csv",
+                "pa_county_action_summary.csv",
+                "READ_ME_SCORE_AND_DATA_GUIDE.md",
+            }
+            assert zf.read(
+                "pa_screened_tract_shortlist_clean.csv"
+            ) == expected_shortlist_csv.encode("utf-8-sig")
+            assert zf.read("pa_county_action_summary.csv") == expected_county_csv.encode(
+                "utf-8-sig"
+            )
+
+        xlsx_bytes = ts.export_shortlist_decision_pack_xlsx(
+            scored, shortlist_df=expected_shortlist, county_df=expected_county
+        )
+        assert len(xlsx_bytes) > 0
+        assert mock_build.call_count == 0
+        assert mock_county.call_count == 0
+
+
+def test_decision_pack_xlsx_structure_formulas_and_styles():
+    import openpyxl
+
+    import tract_screener as ts
+
+    gdf = _make_sample_gdf()
+    flagged = compute_designation_flags(
+        gdf,
+        gdf_qct=pd.DataFrame({"GEOID": ["42003010200"]}),
+        gdf_oz=pd.DataFrame({"TRACT": ["020200"]}),
+    )
+    scored = score_and_rank_tracts(flagged).sort_values("suitability_rank")
+
+    xlsx_bytes = ts.export_shortlist_decision_pack_xlsx(
+        scored, active_filters_summary="Region: Statewide | 4 tracts"
+    )
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+    assert wb.sheetnames == [
+        "Executive_Overview",
+        "County_Action_Summary",
+        "Screened_Tracts",
+        "Score_&_Data_Guide",
+    ]
+
+    ws_ov = wb["Executive_Overview"]
+    assert ws_ov["A5"].value == "=COUNTA(Screened_Tracts!E2:E5)"
+    assert ws_ov["C5"].value == "=COUNTA(County_Action_Summary!C2:C3)"
+
+    ws_cty = wb["County_Action_Summary"]
+    assert ws_cty.max_row == 4  # header + 2 counties + total row
+    assert ws_cty.auto_filter.ref == "A1:S3"
+    assert sum(len(cf.rules) for cf in ws_cty.conditional_formatting) == 2
+    assert ws_cty["F4"].value == "=SUM(F2:F3)"
+    assert ws_cty["E2"].alignment.wrap_text is True
+    assert ws_cty["F2"].alignment.horizontal == "right"
+
+    ws_tr = wb["Screened_Tracts"]
+    assert ws_tr.max_row == 5  # header + 4 tracts
+    assert ws_tr.auto_filter.ref == "A1:R5"
+    assert sum(len(cf.rules) for cf in ws_tr.conditional_formatting) == 1
+    assert ws_tr["N2"].alignment.horizontal == "center"
+    assert ws_tr["N2"].value in {"Yes", "No"}
+    assert ws_tr["B2"].alignment.horizontal == "right"
+    assert ws_tr["E2"].value in set(scored["GEOID"])
+
+    # Empty shortlist produces a valid 4-tab workbook without errors
+    empty_bytes = ts.export_shortlist_decision_pack_xlsx(pd.DataFrame())
+    wb_empty = openpyxl.load_workbook(io.BytesIO(empty_bytes), data_only=False)
+    assert wb_empty.sheetnames == wb.sheetnames
