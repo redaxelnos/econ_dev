@@ -46,7 +46,13 @@ from a11y_helpers import (
     render_semantic_list,
     render_viz_summary,
 )
-from lodes_aggregation import aggregate_wac_chunks, build_xwalk_map
+from lodes_aggregation import (
+    EXPANDED_PROFILE_COLUMNS,
+    EXPANDED_WAC_COLUMNS,
+    aggregate_wac_chunks,
+    build_tract_industry_workforce_profile,
+    build_xwalk_map,
+)
 from scenario_snapshots import (
     MAX_IMPORT_BYTES,
     build_intervention_marker_labels,
@@ -747,7 +753,7 @@ def compute_modeled_home_value(high_wage_growth: pd.Series, baseline_jobs: pd.Se
 def merge_acs_home_values(
     gdf_mapped: gpd.GeoDataFrame, acs_result: dict, acs_year: str
 ) -> gpd.GeoDataFrame:
-    """Merge live ACS B25077_001E median home values into gdf_mapped with explicit proxy labeling."""
+    """Merge live ACS B25077_001E, B19013_001E, and B01003_001E values into gdf_mapped."""
     result = gdf_mapped.copy()
     result["GEOID"] = result["GEOID"].astype(str)
     modeled_values = compute_modeled_home_value(result["high_wage_growth"], result["baseline_jobs"])
@@ -759,12 +765,36 @@ def merge_acs_home_values(
         and "GEOID" in acs_df.columns
         and "acs_home_value" in acs_df.columns
     ):
-        acs_clean = acs_df[["GEOID", "acs_home_value"]].copy()
+        acs_cols = ["GEOID", "acs_home_value"]
+        acs_cols.extend(
+            col
+            for col in ("acs_median_household_income", "acs_total_population")
+            if col in acs_df.columns
+        )
+        acs_clean = acs_df[acs_cols].copy()
         acs_clean["GEOID"] = acs_clean["GEOID"].astype(str)
         acs_clean = acs_clean.drop_duplicates(subset=["GEOID"])
+        drop_existing = [
+            col
+            for col in ("acs_home_value", "acs_median_household_income", "acs_total_population")
+            if col in result.columns
+        ]
+        if drop_existing:
+            result = result.drop(columns=drop_existing)
         result = result.merge(acs_clean, on="GEOID", how="left")
     else:
         result["acs_home_value"] = np.nan
+
+    if "acs_median_household_income" not in result.columns:
+        result["acs_median_household_income"] = np.nan
+    if "acs_total_population" not in result.columns:
+        result["acs_total_population"] = np.nan
+
+    # Never invent synthetic proxy values for suppressed ACS income or population estimates
+    income_numeric = pd.to_numeric(result["acs_median_household_income"], errors="coerce")
+    result["median_household_income"] = income_numeric.where(income_numeric > 0, np.nan)
+    pop_numeric = pd.to_numeric(result["acs_total_population"], errors="coerce")
+    result["total_population"] = pop_numeric.where(pop_numeric >= 0, np.nan)
 
     valid_acs_mask = result["acs_home_value"].notna() & (result["acs_home_value"] > 0)
     home_value_key = "baseline_" + "home_value"
@@ -802,6 +832,13 @@ def get_tab1_home_value_label(is_verified: bool, acs_year: str) -> str:
     return "Modeled Home Value Estimate (Job-Based Proxy)"
 
 
+_LODES_WAC_USECOLS = frozenset({"w_geocode", *EXPANDED_WAC_COLUMNS})
+
+
+def _wac_col_filter(col_name: str) -> bool:
+    return col_name in _LODES_WAC_USECOLS
+
+
 # 1. Federal Data (Pre-indexed Crosswalk & Concurrent Downloads)
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger_tract_url: str):
@@ -814,20 +851,22 @@ def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger
             tract_end = aggregate_wac_chunks(
                 pd.read_csv(
                     end_wac_url,
-                    usecols=["w_geocode", "C000", "CE03"],
+                    usecols=_wac_col_filter,
                     dtype={"w_geocode": str},
                     chunksize=50000,
                 ),
                 xwalk_map,
+                value_columns=EXPANDED_WAC_COLUMNS,
             )
             tract_start = aggregate_wac_chunks(
                 pd.read_csv(
                     start_wac_url,
-                    usecols=["w_geocode", "C000", "CE03"],
+                    usecols=_wac_col_filter,
                     dtype={"w_geocode": str},
                     chunksize=50000,
                 ),
                 xwalk_map,
+                value_columns=EXPANDED_WAC_COLUMNS,
             )
             del xwalk_map
 
@@ -871,20 +910,22 @@ def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger
                 tract_end = aggregate_wac_chunks(
                     pd.read_csv(
                         end_wac_path,
-                        usecols=["w_geocode", "C000", "CE03"],
+                        usecols=_wac_col_filter,
                         dtype={"w_geocode": str},
                         chunksize=50000,
                     ),
                     xwalk_map,
+                    value_columns=EXPANDED_WAC_COLUMNS,
                 )
                 tract_start = aggregate_wac_chunks(
                     pd.read_csv(
                         start_wac_path,
-                        usecols=["w_geocode", "C000", "CE03"],
+                        usecols=_wac_col_filter,
                         dtype={"w_geocode": str},
                         chunksize=50000,
                     ),
                     xwalk_map,
+                    value_columns=EXPANDED_WAC_COLUMNS,
                 )
                 del xwalk_map
 
@@ -896,8 +937,22 @@ def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger
         df_jobs["job_growth"] = df_jobs["C000_end"] - df_jobs["C000_start"]
         df_jobs["high_wage_growth"] = df_jobs["CE03_end"] - df_jobs["CE03_start"]
 
+        expanded_cols_to_fill: list[str] = [
+            "job_growth",
+            "high_wage_growth",
+            "baseline_jobs",
+            "C000_21",
+        ]
+        for col in EXPANDED_PROFILE_COLUMNS:
+            end_col = f"{col}_end"
+            start_col = f"{col}_start"
+            change_col = f"{col}_change"
+            df_jobs[col] = df_jobs[end_col]
+            df_jobs[change_col] = df_jobs[end_col] - df_jobs[start_col]
+            expanded_cols_to_fill.extend([col, change_col])
+
         gdf_mapped = gdf_tracts.merge(df_jobs, left_on="GEOID", right_on="trct", how="left")
-        for col in ["job_growth", "high_wage_growth", "baseline_jobs", "C000_21"]:
+        for col in expanded_cols_to_fill:
             gdf_mapped[col] = gdf_mapped[col].fillna(0)
 
         gdf_mapped = add_tract_display_columns(gdf_mapped)
@@ -911,7 +966,7 @@ def load_census_data(xwalk_url: str, start_wac_url: str, end_wac_url: str, tiger
         ) from exc
 
 
-# 1b. Live Census ACS 5-Year Median Home Value Loader (B25077_001E)
+# 1b. Live Census ACS 5-Year Loader (B25077_001E, B19013_001E, B01003_001E)
 @st.cache_data(ttl=86400, show_spinner=False)
 def load_acs_home_values(
     acs_api_url: str,
@@ -920,17 +975,24 @@ def load_acs_home_values(
     has_api_key: bool = False,
     _api_key: str = "",
 ) -> dict:
-    """Query Census ACS 5-Year API for B25077_001E across all PA tracts (state:42)."""
+    """Query Census ACS 5-Year API for B25077_001E, B19013_001E, and B01003_001E across PA tracts."""
     loaded_at = _utc_now_str()
     params = {
-        "get": "NAME,B25077_001E",
+        "get": "NAME,B25077_001E,B19013_001E,B01003_001E",
         "for": "tract:*",
         "in": "state:42",
     }
     if has_api_key and _api_key:
         params["key"] = _api_key
 
-    empty_df = pd.DataFrame(columns=["GEOID", "acs_home_value"])
+    empty_df = pd.DataFrame(
+        columns=[
+            "GEOID",
+            "acs_home_value",
+            "acs_median_household_income",
+            "acs_total_population",
+        ]
+    )
     session = get_http_session()
 
     try:
@@ -1011,6 +1073,18 @@ def load_acs_home_values(
     # Census uses negative sentinel values (e.g., -666666666) for missing/suppressed estimates
     df.loc[df["acs_home_value"] <= 0, "acs_home_value"] = np.nan
 
+    if "B19013_001E" in df.columns:
+        df["acs_median_household_income"] = pd.to_numeric(df["B19013_001E"], errors="coerce")
+        df.loc[df["acs_median_household_income"] <= 0, "acs_median_household_income"] = np.nan
+    else:
+        df["acs_median_household_income"] = np.nan
+
+    if "B01003_001E" in df.columns:
+        df["acs_total_population"] = pd.to_numeric(df["B01003_001E"], errors="coerce")
+        df.loc[df["acs_total_population"] < 0, "acs_total_population"] = np.nan
+    else:
+        df["acs_total_population"] = np.nan
+
     valid_count = int(df["acs_home_value"].notna().sum())
     if valid_count == 0:
         return {
@@ -1023,7 +1097,14 @@ def load_acs_home_values(
         }
 
     return {
-        "data": df[["GEOID", "acs_home_value"]].drop_duplicates(subset=["GEOID"]),
+        "data": df[
+            [
+                "GEOID",
+                "acs_home_value",
+                "acs_median_household_income",
+                "acs_total_population",
+            ]
+        ].drop_duplicates(subset=["GEOID"]),
         "status": "live",
         "error": None,
         "loaded_at": loaded_at,
@@ -1715,10 +1796,7 @@ def score_investment_risk(
 
     qct_ids = (
         set(gdf_qct["GEOID"].dropna().astype(str))
-        if qct_available
-        and gdf_qct is not None
-        and not gdf_qct.empty
-        and "GEOID" in gdf_qct.columns
+        if gdf_qct is not None and not gdf_qct.empty and "GEOID" in gdf_qct.columns
         else set()
     )
     oz_full_ids: set[str] = set()
@@ -1758,7 +1836,6 @@ def score_investment_risk(
     growth = scored["job_growth"].to_numpy()
     high_wage = scored["high_wage_growth"].to_numpy()
     distressed = is_distressed.to_numpy(dtype=bool)
-    federal_verified = bool(qct_available and oz_available)
 
     conditions = [
         growth <= -30,
@@ -1768,34 +1845,21 @@ def score_investment_risk(
         (high_wage >= high_wage_threshold) & (growth > 10),
         growth < -10,
     ]
-    if federal_verified:
-        choices = [
-            "⚠️ Severely Disadvantaged",
-            "🔴 High-Risk / Caution",
-            "🟡 Distressed / Stagnant",
-            "🟢 Distressed / High-Growth",
-            "🌟 High Opportunity Hub",
-            "⚠️ Declining Standard Tract",
-        ]
-        default_label = "⚪ Stable"
-    else:
-        choices = [
-            "⚠️ Severely Disadvantaged",
-            "🔴 High-Risk / Caution",
-            "🟡 Distressed / Stagnant",
-            "🟢 Distressed / High-Growth",
-            "⚠️ Federal Distress Unverified (High-Wage Growth)",
-            "⚠️ Declining Tract (Federal Distress Unverified)",
-        ]
-        default_label = "❓ Federal Distress Unverified"
-
-    prefixes = np.select(conditions, choices, default=default_label)
+    choices = [
+        "⚠️ Severely Disadvantaged",
+        "🔴 High-Risk / Caution",
+        "🟡 Distressed / Stagnant",
+        "🟢 Distressed / High-Growth",
+        "🌟 High Opportunity Hub",
+        "⚠️ Declining Standard Tract",
+    ]
+    prefixes = np.select(conditions, choices, default="⚪ Stable")
 
     growth_ints = scored["job_growth"].fillna(0).astype(int).to_numpy()
     hw_ints = scored["high_wage_growth"].fillna(0).astype(int).to_numpy()
     scored["Investment_Rating"] = [
         f"{prefix} | Net job change: {g:+d} | High-Wage change: {hw:+d}."
-        for prefix, g, hw in zip(prefixes, growth_ints, hw_ints, strict=True)
+        for prefix, g, hw in zip(prefixes, growth_ints, hw_ints, strict=False)
     ]
 
     is_high_opp = pd.Series(prefixes == "🌟 High Opportunity Hub", index=scored.index, dtype=bool)
@@ -1810,7 +1874,7 @@ def score_investment_risk(
     return scored, gdf_high_opp, gdf_high_risk
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@st.cache_data(ttl=86400)
 def load_scored_core_data(
     xwalk_url: str,
     start_wac_url: str,
@@ -2216,7 +2280,24 @@ def compute_io_impact(
     """Compute Input-Output (I-O) projections with optional CapEx, direct job, and multiplier overrides."""
     base_j = float(base_jobs)
     base_val_is_na = pd.isna(base_home_value)
-    base_val = 0.0 if base_val_is_na else float(base_home_value)
+    base_val = np.nan if base_val_is_na else float(base_home_value)
+
+    base_capex = 0.0
+    base_const = 0.0
+    base_direct = 0.0
+    base_indirect = 0.0
+    base_induced = 0.0
+    base_tax = 0.0
+    base_retail = 0.0
+    base_housing_pct = 0.0
+
+    has_commercial = False
+    has_transit = False
+    max_build_years = 1
+    job_categories = set()
+    dream_flags = []
+    stretch_flags = []
+    plausible_flags = []
 
     if not selected_anchors:
         return {
@@ -2249,23 +2330,6 @@ def compute_io_impact(
             "halo_tax": 0.0,
             "halo_housing_pct": 0.0,
         }
-
-    base_capex = 0.0
-    base_const = 0.0
-    base_direct = 0.0
-    base_indirect = 0.0
-    base_induced = 0.0
-    base_tax = 0.0
-    base_retail = 0.0
-    base_housing_pct = 0.0
-
-    has_commercial = False
-    has_transit = False
-    max_build_years = 1
-    job_categories: set[str] = set()
-    dream_flags: list[str] = []
-    stretch_flags: list[str] = []
-    plausible_flags: list[str] = []
 
     for anchor_name in selected_anchors:
         if ("Mega-Scale" in anchor_name or "High-Speed Rail" in anchor_name) and base_j < 1500:
@@ -2371,7 +2435,7 @@ def compute_io_impact(
     tot_housing_pre = base_housing_pct * secondary_scale
 
     synergy_active = has_commercial and has_transit
-    synergy_multiplier = TOD_SYNERGY_MULTIPLIER if synergy_active else 1.0
+    synergy_multiplier = 1.25 if synergy_active else 1.0
 
     tot_direct = int(tot_direct_pre * synergy_multiplier)
     tot_indirect = int(tot_indirect_pre * synergy_multiplier)
@@ -2380,18 +2444,19 @@ def compute_io_impact(
     tot_tax = int(tot_tax_pre * synergy_multiplier)
     tot_housing_pct = tot_housing_pre * synergy_multiplier
 
-    primary_indirect = tot_indirect * LOCAL_CAPTURE_SHARE
-    primary_induced = tot_induced * LOCAL_CAPTURE_SHARE
-    primary_retail = tot_retail * LOCAL_CAPTURE_SHARE
+    local_capture, halo_capture = 0.40, 0.60
+    primary_indirect = tot_indirect * local_capture
+    primary_induced = tot_induced * local_capture
+    primary_retail = tot_retail * local_capture
     primary_jobs_created = tot_direct + primary_indirect + primary_induced + primary_retail
     primary_proj_jobs = base_j + primary_jobs_created
     primary_proj_val = np.nan if base_val_is_na else base_val * (1 + tot_housing_pct)
 
-    halo_indirect = tot_indirect * HALO_CAPTURE_SHARE
-    halo_induced = tot_induced * HALO_CAPTURE_SHARE
-    halo_retail = tot_retail * HALO_CAPTURE_SHARE
+    halo_indirect = tot_indirect * halo_capture
+    halo_induced = tot_induced * halo_capture
+    halo_retail = tot_retail * halo_capture
     halo_total_jobs = halo_indirect + halo_induced + halo_retail
-    halo_tax = tot_tax * HALO_TAX_FACTOR
+    halo_tax = tot_tax * 0.35
 
     return {
         "plausible_flags": plausible_flags,
@@ -2421,7 +2486,7 @@ def compute_io_impact(
         "halo_retail": halo_retail,
         "halo_total_jobs": halo_total_jobs,
         "halo_tax": halo_tax,
-        "halo_housing_pct": tot_housing_pct * HALO_HOUSING_FACTOR,
+        "halo_housing_pct": tot_housing_pct * 0.35,
     }
 
 
@@ -3137,7 +3202,7 @@ def load_census_snapshot(
     file_name: str,
     manifest_dir: str | None = None,
 ) -> tuple[gpd.GeoDataFrame, str]:
-    """Load prebuilt versioned GeoParquet snapshot for PA Census tracts, LODES8, and ACS B25077."""
+    """Load prebuilt versioned GeoParquet snapshot for PA Census tracts, LODES8, and ACS."""
     source = "Census LODES & TIGER/Line"
     base_dir = Path(manifest_dir) if manifest_dir else DATA_DIR
     snapshot_path = base_dir / file_name
@@ -3170,8 +3235,27 @@ def load_census_snapshot(
             gdf_mapped[col] = gdf_mapped[col].fillna(0)
         if "C000_21" not in gdf_mapped.columns:
             gdf_mapped["C000_21"] = gdf_mapped["baseline_jobs"]
+        # Preserve expanded LODES8 columns when present; older snapshots degrade gracefully
+        for col in EXPANDED_PROFILE_COLUMNS:
+            if col in gdf_mapped.columns:
+                gdf_mapped[col] = pd.to_numeric(gdf_mapped[col], errors="coerce").fillna(0)
+            change_col = f"{col}_change"
+            if change_col in gdf_mapped.columns:
+                gdf_mapped[change_col] = pd.to_numeric(
+                    gdf_mapped[change_col], errors="coerce"
+                ).fillna(0)
         if "median_home_value" not in gdf_mapped.columns:
             gdf_mapped["median_home_value"] = np.nan
+        if "median_household_income" in gdf_mapped.columns:
+            income_num = pd.to_numeric(gdf_mapped["median_household_income"], errors="coerce")
+            gdf_mapped["median_household_income"] = income_num.where(income_num > 0, np.nan)
+        else:
+            gdf_mapped["median_household_income"] = np.nan
+        if "total_population" in gdf_mapped.columns:
+            pop_num = pd.to_numeric(gdf_mapped["total_population"], errors="coerce")
+            gdf_mapped["total_population"] = pop_num.where(pop_num >= 0, np.nan)
+        else:
+            gdf_mapped["total_population"] = np.nan
         gdf_mapped["home_value_is_verified"] = gdf_mapped["median_home_value"].notna() & (
             gdf_mapped["median_home_value"] > 0
         )
@@ -3669,10 +3753,13 @@ def fetch_permit_data_with_status(wprdc_url: str, resource_id: str) -> dict[str,
         gdf, loaded_at, status_dict = _unwrap_loader_result(
             load_permit_data(wprdc_url, resource_id), source
         )
+        status = status_dict.get("status", "ok")
+        if status == "degraded":
+            load_permit_data.clear()
         return make_fetch_status(
             source=source,
             data=gdf,
-            status=status_dict.get("status", "ok"),
+            status=status,
             message=status_dict.get("error") or "",
             loaded_at=loaded_at,
         )
@@ -4006,6 +4093,130 @@ def _render_shareable_link_strip(
             politeness="polite",
         )
         share_live_region.announce("Shareable scenario link synced and ready to copy.")
+
+
+def render_tract_industry_workforce_profile(
+    row_data: pd.Series | dict[str, Any],
+    data_config: dict[str, Any],
+    geoid: str,
+) -> dict[str, Any]:
+    """Render accessible Industry & Workforce Profile inside the Tract Inspector."""
+    lodes_start = str(data_config.get("lodes_start_year", "2019"))
+    lodes_end = str(data_config.get("lodes_end_year", "2024"))
+    acs_year = str(data_config.get("acs_year", "2024"))
+
+    profile = build_tract_industry_workforce_profile(
+        row_data,
+        lodes_start_year=lodes_start,
+        lodes_end_year=lodes_end,
+        acs_year=acs_year,
+    )
+
+    render_heading("Industry and Workforce Profile", level=3, emoji="🏭")
+    st.caption(f"Sources: {profile['lodes_vintage']} · {profile['acs_vintage']}")
+
+    render_semantic_list(
+        [
+            f"**Median Household Income ({profile['acs_vintage']}, B19013_001E):** "
+            f"`{profile['median_household_income_display']}`",
+            f"**Total Population ({profile['acs_vintage']}, B01003_001E):** "
+            f"`{profile['total_population_display']}`",
+        ]
+    )
+
+    render_heading(f"Top 5 NAICS Sectors ({lodes_end})", level=3, visual_level="compact")
+    if profile["top_sectors"]:
+        sectors_df = pd.DataFrame(profile["top_sectors"])
+        render_accessible_table(
+            sectors_df,
+            caption=f"Top NAICS Sectors — {profile['lodes_vintage']}",
+            columns=["sector", "jobs", "share_pct", "change_display"],
+            column_labels={
+                "sector": "NAICS Sector",
+                "jobs": "Jobs",
+                "share_pct": "Share",
+                "change_display": f"5-Yr Change ({lodes_start}-{lodes_end})",
+            },
+            formatters={
+                "jobs": lambda v: f"{int(v):,}",
+                "share_pct": lambda v: f"{float(v):.1f}%",
+            },
+            page_size=5,
+            key_prefix=f"tract_naics_{geoid}",
+            region_label=f"Top 5 NAICS sectors for census tract {geoid}",
+        )
+    elif not profile["has_naics_data"]:
+        st.info(
+            f"Detailed NAICS sector breakdowns are not present in this snapshot ({profile['lodes_vintage']})."
+        )
+    else:
+        st.info(
+            f"No workplace jobs reported in this census tract for {lodes_end} ({profile['lodes_vintage']}); "
+            "NAICS sector breakdown is unavailable."
+        )
+
+    render_heading(f"Earnings-Tier Distribution ({lodes_end})", level=3, visual_level="compact")
+    if profile["earnings_tiers"]:
+        earnings_df = pd.DataFrame(profile["earnings_tiers"])
+        render_accessible_table(
+            earnings_df,
+            caption=f"Earnings Tiers — {profile['lodes_vintage']}",
+            columns=["tier", "jobs", "share_pct"],
+            column_labels={
+                "tier": "Monthly Earnings Tier",
+                "jobs": "Jobs",
+                "share_pct": "Share",
+            },
+            formatters={
+                "jobs": lambda v: f"{int(v):,}",
+                "share_pct": lambda v: f"{float(v):.1f}%",
+            },
+            page_size=5,
+            key_prefix=f"tract_earnings_{geoid}",
+            region_label=f"Earnings-tier distribution for census tract {geoid}",
+        )
+    elif not profile["has_earnings_data"]:
+        st.info(
+            f"Detailed earnings-tier counts are not present in this snapshot ({profile['lodes_vintage']})."
+        )
+    else:
+        st.info(
+            f"No workplace jobs reported in this census tract for {lodes_end} ({profile['lodes_vintage']}); "
+            "earnings-tier distribution is unavailable."
+        )
+
+    render_heading(
+        f"Worker Education Attainment, Age 30+ ({lodes_end})", level=3, visual_level="compact"
+    )
+    if profile["education_mix"]:
+        edu_df = pd.DataFrame(profile["education_mix"])
+        render_accessible_table(
+            edu_df,
+            caption=f"Worker Education Mix — {profile['lodes_vintage']}",
+            columns=["level", "jobs", "share_pct"],
+            column_labels={
+                "level": "Education Level",
+                "jobs": "Workers",
+                "share_pct": "Share",
+            },
+            formatters={
+                "jobs": lambda v: f"{int(v):,}",
+                "share_pct": lambda v: f"{float(v):.1f}%",
+            },
+            page_size=5,
+            key_prefix=f"tract_edu_{geoid}",
+            region_label=f"Worker education mix for census tract {geoid}",
+        )
+    elif not profile["has_education_data"]:
+        st.info(
+            f"Detailed worker education counts are not present in this snapshot ({profile['lodes_vintage']})."
+        )
+    else:
+        st.info(
+            f"No worker education counts reported in this census tract for {lodes_end} ({profile['lodes_vintage']})."
+        )
+
+    return profile
 
 
 def main() -> None:
@@ -5426,6 +5637,7 @@ def main() -> None:
                 f"- **{job_growth_label}:** `{jg:+d}` (:{trend_color}[{trend_word}])\n"
                 f"{home_value_line}"
             )
+            render_tract_industry_workforce_profile(row_data, data_config, primary_geoid)
             render_heading(
                 "Existing Community Amenities & Anchors (OpenStreetMap)", level=3, emoji="🔍"
             )

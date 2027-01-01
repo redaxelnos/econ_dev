@@ -37,6 +37,24 @@ import numpy as np
 import pandas as pd
 import requests
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from lodes_aggregation import (  # noqa: E402
+    EXPANDED_PROFILE_COLUMNS,
+    EXPANDED_WAC_COLUMNS,
+    aggregate_wac_chunks,
+    build_xwalk_map,
+)
+
+_LODES_WAC_USECOLS = frozenset({"w_geocode", *EXPANDED_WAC_COLUMNS})
+
+
+def _wac_col_filter(col_name: str) -> bool:
+    return col_name in _LODES_WAC_USECOLS
+
+
 PA_STATE_FIPS = "42"
 SIMPLIFY_TOLERANCE = 0.001
 USER_AGENT = "PA-Econ-Gap-Refresh-Pipeline/1.0"
@@ -208,7 +226,7 @@ def discover_latest_acs_year(
 
 
 def clean_acs_home_values(values: pd.Series) -> pd.Series:
-    """Parse ACS B25077_001E median home values, turning suppression codes into NaN.
+    """Parse ACS positive currency estimates (e.g. B25077_001E, B19013_001E), turning suppression codes into NaN.
 
     Census ACS uses negative sentinel codes (e.g. -666666666, -999999999) and
     non-numeric symbols ('-', '**', '***') when a tract estimate is suppressed
@@ -218,28 +236,33 @@ def clean_acs_home_values(values: pd.Series) -> pd.Series:
     return numeric.where(numeric > 0, np.nan).astype("float64")
 
 
+def clean_acs_nonnegative_values(values: pd.Series) -> pd.Series:
+    """Parse ACS non-negative count estimates (e.g. B01003_001E population), turning negative sentinels into NaN."""
+    numeric = pd.to_numeric(values, errors="coerce")
+    return numeric.where(numeric >= 0, np.nan).astype("float64")
+
+
 def fetch_lodes8(start_year: int, end_year: int) -> tuple[pd.DataFrame, str]:
-    """Fetch PA LODES8 crosswalk and WAC files and aggregate to tract GEOIDs."""
+    """Fetch PA LODES8 crosswalk and WAC files and aggregate full industry/workforce columns to tract GEOIDs."""
     xwalk_url = f"{LODES_BASE_URL}/pa_xwalk.csv.gz"
     end_url = f"{LODES_BASE_URL}/wac/pa_wac_S000_JT00_{end_year}.csv.gz"
     start_url = f"{LODES_BASE_URL}/wac/pa_wac_S000_JT00_{start_year}.csv.gz"
 
     xwalk = pd.read_csv(xwalk_url, usecols=["tabblk2020", "trct"], dtype=str)
+    xwalk_map = build_xwalk_map(xwalk)
+    del xwalk
 
     def _aggregate_wac(url: str) -> pd.DataFrame:
-        parts = []
-        for chunk in pd.read_csv(
-            url,
-            usecols=["w_geocode", "C000", "CE03"],
-            dtype={"w_geocode": str},
-            chunksize=50_000,
-        ):
-            merged = chunk.merge(xwalk, left_on="w_geocode", right_on="tabblk2020", how="inner")
-            grouped = merged.groupby("trct", as_index=False)[["C000", "CE03"]].sum()
-            parts.append(grouped)
-        if not parts:
-            return pd.DataFrame(columns=["trct", "C000", "CE03"])
-        return pd.concat(parts, ignore_index=True).groupby("trct", as_index=False).sum()
+        return aggregate_wac_chunks(
+            pd.read_csv(
+                url,
+                usecols=_wac_col_filter,
+                dtype={"w_geocode": str},
+                chunksize=50_000,
+            ),
+            xwalk_map,
+            value_columns=EXPANDED_WAC_COLUMNS,
+        )
 
     tract_end = _aggregate_wac(end_url)
     tract_start = _aggregate_wac(start_url)
@@ -266,6 +289,26 @@ def fetch_lodes8(start_year: int, end_year: int) -> tuple[pd.DataFrame, str]:
     df_jobs["high_wage_growth"] = (
         df_jobs["baseline_high_wage_jobs"] - df_jobs["start_high_wage_jobs"]
     )
+    for col in EXPANDED_PROFILE_COLUMNS:
+        if col == "CE03":
+            df_jobs["CE03"] = df_jobs["baseline_high_wage_jobs"]
+            df_jobs["CE03_change"] = df_jobs["high_wage_growth"]
+        else:
+            df_jobs[col] = df_jobs[f"{col}_end"]
+            df_jobs[f"{col}_change"] = df_jobs[f"{col}_end"] - df_jobs[f"{col}_start"]
+
+    keep_cols = [
+        "GEOID",
+        "baseline_jobs",
+        "start_jobs",
+        "baseline_high_wage_jobs",
+        "start_high_wage_jobs",
+        "job_growth",
+        "high_wage_growth",
+        *EXPANDED_PROFILE_COLUMNS,
+        *[f"{col}_change" for col in EXPANDED_PROFILE_COLUMNS],
+    ]
+    df_jobs = df_jobs[keep_cols].copy()
     endpoint_id = f"{end_url} (vs {start_year})"
     return df_jobs, endpoint_id
 
@@ -284,18 +327,45 @@ def fetch_tiger_tracts(year: int) -> tuple[gpd.GeoDataFrame, str]:
     return gdf, tiger_url
 
 
+def _fetch_acs_summary_table(
+    session: requests.Session,
+    year: int,
+    table_id: str,
+    estimate_col: str,
+    out_col: str,
+    cleaner,
+) -> pd.DataFrame:
+    """Fetch a single ACS 5-Year table-based summary file for PA census tracts."""
+    url = f"{ACS_SF_BASE_URL}/{year}/table-based-SF/data/5YRData/acsdt5y{year}-{table_id}.dat"
+    resp = session.get(url, timeout=120)
+    resp.raise_for_status()
+    df_raw = pd.read_csv(
+        io.StringIO(resp.text),
+        sep="|",
+        usecols=["GEO_ID", estimate_col],
+        dtype=str,
+    )
+    pa_tracts = df_raw[
+        df_raw["GEO_ID"].str.startswith(f"1400000US{PA_STATE_FIPS}", na=False)
+    ].copy()
+    pa_tracts["GEOID"] = pa_tracts["GEO_ID"].str.slice(-11)
+    pa_tracts[out_col] = cleaner(pa_tracts[estimate_col])
+    return pa_tracts[["GEOID", out_col]].drop_duplicates(subset=["GEOID"]).copy()
+
+
 def fetch_acs_b25077(
     session: requests.Session,
     year: int,
     mode: str,
     api_key: str | None = None,
 ) -> tuple[pd.DataFrame, str]:
-    """Fetch ACS 5-Year B25077_001E (Median Home Value) for all PA Census tracts."""
+    """Fetch ACS 5-Year B25077_001E, B19013_001E, and B01003_001E for all PA Census tracts."""
     if mode == "api":
         base_url = f"{ACS_API_BASE_URL}/{year}/acs/acs5"
-        endpoint = f"{base_url}?get=B25077_001E&for=tract:*&in=state:{PA_STATE_FIPS}&in=county:*"
+        vars_param = "B25077_001E,B19013_001E,B01003_001E"
+        endpoint = f"{base_url}?get={vars_param}&for=tract:*&in=state:{PA_STATE_FIPS}&in=county:*"
         params: list[tuple[str, str]] = [
-            ("get", "B25077_001E"),
+            ("get", vars_param),
             ("for", "tract:*"),
             ("in", f"state:{PA_STATE_FIPS}"),
             ("in", "county:*"),
@@ -324,23 +394,35 @@ def fetch_acs_b25077(
             + df["tract"].astype(str).str.zfill(6)
         )
         df["median_home_value"] = clean_acs_home_values(df["B25077_001E"])
-        return df[["GEOID", "median_home_value"]].copy(), endpoint
+        if "B19013_001E" in df.columns:
+            df["median_household_income"] = clean_acs_home_values(df["B19013_001E"])
+        else:
+            df["median_household_income"] = np.nan
+        if "B01003_001E" in df.columns:
+            df["total_population"] = clean_acs_nonnegative_values(df["B01003_001E"])
+        else:
+            df["total_population"] = np.nan
+        return (
+            df[["GEOID", "median_home_value", "median_household_income", "total_population"]]
+            .drop_duplicates(subset=["GEOID"])
+            .copy(),
+            endpoint,
+        )
 
     endpoint = f"{ACS_SF_BASE_URL}/{year}/table-based-SF/data/5YRData/acsdt5y{year}-b25077.dat"
-    resp = session.get(endpoint, timeout=120)
-    resp.raise_for_status()
-    df_raw = pd.read_csv(
-        io.StringIO(resp.text),
-        sep="|",
-        usecols=["GEO_ID", "B25077_E001"],
-        dtype=str,
+    df_merged = _fetch_acs_summary_table(
+        session, year, "b25077", "B25077_E001", "median_home_value", clean_acs_home_values
     )
-    pa_tracts = df_raw[
-        df_raw["GEO_ID"].str.startswith(f"1400000US{PA_STATE_FIPS}", na=False)
-    ].copy()
-    pa_tracts["GEOID"] = pa_tracts["GEO_ID"].str.slice(-11)
-    pa_tracts["median_home_value"] = clean_acs_home_values(pa_tracts["B25077_E001"])
-    return pa_tracts[["GEOID", "median_home_value"]].copy(), endpoint
+    for table_id, est_col, out_col, cleaner in (
+        ("b19013", "B19013_E001", "median_household_income", clean_acs_home_values),
+        ("b01003", "B01003_E001", "total_population", clean_acs_nonnegative_values),
+    ):
+        try:
+            df_extra = _fetch_acs_summary_table(session, year, table_id, est_col, out_col, cleaner)
+            df_merged = df_merged.merge(df_extra, on="GEOID", how="left")
+        except (requests.RequestException, ValueError, KeyError):
+            df_merged[out_col] = np.nan
+    return df_merged, endpoint
 
 
 def discover_arcgis_layer(session: requests.Session, service_url: str) -> tuple[int, str]:
@@ -779,6 +861,30 @@ def validate_tracts_snapshot(gdf_tracts: gpd.GeoDataFrame) -> None:
             "suppression codes must be converted to NaN."
         )
 
+    if "median_household_income" in gdf_tracts.columns:
+        valid_income = gdf_tracts["median_household_income"].dropna()
+        if (valid_income <= 0).any():
+            raise ValidationError(
+                "pa_tracts_lodes8_acs: found non-positive ACS B19013_001E median household income; "
+                "suppression codes must be converted to NaN."
+            )
+
+    if "total_population" in gdf_tracts.columns:
+        valid_pop = gdf_tracts["total_population"].dropna()
+        if (valid_pop < 0).any():
+            raise ValidationError(
+                "pa_tracts_lodes8_acs: found negative ACS B01003_001E total population; "
+                "suppression codes must be converted to NaN."
+            )
+
+    for col in EXPANDED_PROFILE_COLUMNS:
+        if col in gdf_tracts.columns:
+            col_vals = pd.to_numeric(gdf_tracts[col], errors="coerce")
+            if col_vals.isna().any() or (col_vals < 0).any():
+                raise ValidationError(
+                    f"pa_tracts_lodes8_acs: LODES8 column '{col}' contains null or negative counts."
+                )
+
 
 def validate_permits_snapshot(gdf_permits: gpd.GeoDataFrame) -> None:
     """Validate WPRDC commercial building permits GeoDataFrame."""
@@ -905,14 +1011,21 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
 
     # Merge TIGER + LODES8 + ACS on 11-digit PA GEOID
     gdf_tracts = gdf_tiger.merge(df_jobs, on="GEOID", how="left")
-    for col in [
+    int_fill_cols = [
         "baseline_jobs",
         "start_jobs",
         "baseline_high_wage_jobs",
         "start_high_wage_jobs",
         "job_growth",
         "high_wage_growth",
-    ]:
+        *[col for col in EXPANDED_PROFILE_COLUMNS if col in gdf_tracts.columns],
+        *[
+            f"{col}_change"
+            for col in EXPANDED_PROFILE_COLUMNS
+            if f"{col}_change" in gdf_tracts.columns
+        ],
+    ]
+    for col in int_fill_cols:
         gdf_tracts[col] = gdf_tracts[col].fillna(0).astype("int64")
 
     gdf_tracts = gdf_tracts.merge(df_acs, on="GEOID", how="left")
