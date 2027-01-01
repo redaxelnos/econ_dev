@@ -52,10 +52,8 @@ from lodes_aggregation import aggregate_wac_chunks, build_xwalk_map
 from scenario_snapshots import (
     MAX_IMPORT_BYTES,
     build_intervention_marker_labels,
-    build_scenario_comparison,
     delete_scenario_snapshot,
-    export_comparison_csv,
-    export_scenarios_json,
+    get_memoized_scenario_comparison,
     import_scenarios_json,
     load_scenario_snapshot,
     save_scenario_snapshot,
@@ -76,17 +74,17 @@ from simulation_utils import (
     build_io_breakdown_df,
     build_phase_timeline_df,
     build_sensitivity_summary_df,
+    build_spillover_spatial_lookup,
     clamp_value,
-    compute_multi_tract_spillover,
     compute_percentile_bounds,
     compute_preset_baseline_totals,
     compute_sensitivity_band,
-    compute_spillover_halo,
     compute_tract_io_projection,
     decode_scenario_url_state,
     encode_scenario_url_state,
     filter_counterfactual_tracts,
     get_memoized_scenario_exports,
+    get_memoized_spillover_results,
     recommend_tract_anchors,
     resolve_region_geoid,
     sanitize_tract_overrides,
@@ -1143,7 +1141,9 @@ def load_permit_data(
 
 # 3. OpenStreetMap Loaders (Snapshot-First from data/data_manifest.json + Live Mirror Fallback)
 @st.cache_data(ttl=86400, show_spinner=False)
-def load_osm_snapshot(manifest_path: str | None = None, manifest_mtime: float | None = None) -> dict:
+def load_osm_snapshot(
+    manifest_path: str | None = None, manifest_mtime: float | None = None
+) -> dict:
     """Load validated statewide PA OpenStreetMap amenities from data/data_manifest.json."""
     layer_name = "OpenStreetMap Amenities (Pennsylvania Snapshot)"
     loaded_at = _utc_now_str()
@@ -1250,19 +1250,27 @@ def _query_osmnx_with_mirrors(
     last_exc: Exception | None = None
     started = time.monotonic()
     with _OSM_SETTINGS_LOCK:
-        orig_overpass_url = getattr(ox.settings, "overpass_url", None)
-        orig_req_timeout = getattr(ox.settings, "requests_timeout", None)
-        orig_rate_limit = getattr(ox.settings, "overpass_rate_limit", None)
-        orig_overpass_settings = getattr(ox.settings, "overpass_settings", None)
+        ox_settings = getattr(ox, "settings", None)
+        has_overpass_url = ox_settings is not None and hasattr(ox_settings, "overpass_url")
+        orig_overpass_url = getattr(ox_settings, "overpass_url", None) if has_overpass_url else None
+        orig_req_timeout = getattr(ox_settings, "requests_timeout", None)
+        orig_timeout = getattr(ox_settings, "timeout", None)
+        orig_rate_limit = getattr(ox_settings, "overpass_rate_limit", None)
+        orig_overpass_settings = getattr(ox_settings, "overpass_settings", None)
+        endpoints = OSM_OVERPASS_ENDPOINTS if has_overpass_url else (None,)
         try:
-            ox.settings.requests_timeout = OSM_LIVE_TIMEOUT_SECONDS
-            ox.settings.timeout = OSM_LIVE_TIMEOUT_SECONDS
-            ox.settings.overpass_rate_limit = False
-            ox.settings.overpass_settings = f"[out:json][timeout:{OSM_LIVE_TIMEOUT_SECONDS}]{{maxsize}}"
-            for idx, endpoint in enumerate(OSM_OVERPASS_ENDPOINTS):
+            if ox_settings is not None:
+                ox_settings.requests_timeout = OSM_LIVE_TIMEOUT_SECONDS
+                ox_settings.timeout = OSM_LIVE_TIMEOUT_SECONDS
+                ox_settings.overpass_rate_limit = False
+                ox_settings.overpass_settings = (
+                    f"[out:json][timeout:{OSM_LIVE_TIMEOUT_SECONDS}]{{maxsize}}"
+                )
+            for idx, endpoint in enumerate(endpoints):
                 if idx > 0 and (time.monotonic() - started) >= OSM_LIVE_TOTAL_BUDGET_SECONDS:
                     break
-                ox.settings.overpass_url = endpoint.rstrip("/")
+                if has_overpass_url and endpoint is not None:
+                    ox_settings.overpass_url = endpoint.rstrip("/")
                 try:
                     gdf = fetch_fn()
                     if gdf is not None and not gdf.empty:
@@ -1275,20 +1283,23 @@ def _query_osmnx_with_mirrors(
                     logger.warning(
                         "%s query failed on %s (%s): %s",
                         layer_name,
-                        endpoint,
+                        endpoint or "default",
                         context_label,
                         exc,
                     )
                     continue
         finally:
-            if orig_overpass_url is not None:
-                ox.settings.overpass_url = orig_overpass_url
-            if orig_req_timeout is not None:
-                ox.settings.requests_timeout = orig_req_timeout
-            if orig_rate_limit is not None:
-                ox.settings.overpass_rate_limit = orig_rate_limit
-            if orig_overpass_settings is not None:
-                ox.settings.overpass_settings = orig_overpass_settings
+            if ox_settings is not None:
+                if has_overpass_url and orig_overpass_url is not None:
+                    ox_settings.overpass_url = orig_overpass_url
+                if orig_req_timeout is not None:
+                    ox_settings.requests_timeout = orig_req_timeout
+                if orig_timeout is not None:
+                    ox_settings.timeout = orig_timeout
+                if orig_rate_limit is not None:
+                    ox_settings.overpass_rate_limit = orig_rate_limit
+                if orig_overpass_settings is not None:
+                    ox_settings.overpass_settings = orig_overpass_settings
 
     err_type = last_exc.__class__.__name__ if last_exc is not None else "ConnectionError"
     raise OSMDataError(
@@ -1892,6 +1903,189 @@ def load_scored_core_data(
         "oz": oz_loaded_at,
     }
     return gdf_scored, gdf_qct, gdf_oz, gdf_high_opp, gdf_high_risk, acs_result, timestamps
+
+
+@st.cache_resource(ttl=86400, show_spinner=False)
+def load_scored_core_bundle(
+    xwalk_url: str,
+    start_wac_url: str,
+    end_wac_url: str,
+    tiger_tract_url: str,
+    acs_api_url: str,
+    acs_year: str,
+    acs_timeout_seconds: int,
+    has_api_key: bool,
+    qct_service_url: str,
+    oz_service_url: str,
+    _api_key: str = "",
+    manifest_path: str | None = None,
+) -> dict[str, Any]:
+    """Load, merge, score, and spatially index core statewide datasets once per cache TTL.
+
+    Prefers local GeoParquet snapshots when available (with live fallback). The returned
+    bundle is strictly read-only across reruns so callers share the scored GeoDataFrames
+    and warm STRtree spatial index without copying rows.
+    """
+    resolved_manifest = Path(manifest_path) if manifest_path else MANIFEST_PATH
+    snapshot_spec = _resolve_census_snapshot_spec(resolved_manifest)
+    skip_live_acs = bool(snapshot_spec is not None and snapshot_spec[4])
+    acs_config = {"acs_year": acs_year, "acs_api_url": acs_api_url}
+
+    def _load_census() -> tuple[gpd.GeoDataFrame, str, bool]:
+        if snapshot_spec is not None:
+            snapshot_id, snapshot_file, snapshot_ts, _, _ = snapshot_spec
+            try:
+                gdf_snap, _ = load_census_snapshot(
+                    snapshot_id,
+                    snapshot_file,
+                    manifest_dir=str(resolved_manifest.parent),
+                )
+                return gdf_snap, snapshot_ts, True
+            except (
+                ExternalDataError,
+                OSError,
+                ValueError,
+                KeyError,
+                RuntimeError,
+                requests.RequestException,
+            ) as exc:
+                logger.warning(
+                    "Census GeoParquet snapshot failed validation; falling back to live Census: %s",
+                    exc,
+                )
+        gdf_live, live_ts = load_census_data(
+            xwalk_url,
+            start_wac_url,
+            end_wac_url,
+            tiger_tract_url,
+        )
+        return gdf_live, live_ts, False
+
+    def _load_acs() -> dict[str, Any]:
+        try:
+            acs_res = load_acs_home_values(
+                acs_api_url,
+                acs_year,
+                timeout_seconds=acs_timeout_seconds,
+                has_api_key=has_api_key,
+                _api_key=_api_key,
+            )
+            if not isinstance(acs_res, dict):
+                raise TypeError("Unexpected ACS response format")
+            return acs_res
+        except (
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("ACS core loader failed; falling back: %s", exc)
+            return _fallback_acs_result(acs_config, exc)
+
+    def _load_federal(layer_type: str, service_url: str) -> Any:
+        if manifest_path is not None:
+            return load_federal_boundaries(layer_type, service_url, manifest_path=manifest_path)
+        return load_federal_boundaries(layer_type, service_url)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        fut_census = executor.submit(_load_census)
+        fut_acs = None if skip_live_acs else executor.submit(_load_acs)
+        fut_qct = executor.submit(_load_federal, "QCT", qct_service_url)
+        fut_oz = executor.submit(_load_federal, "OZ", oz_service_url)
+
+        gdf_base, census_loaded_at, census_from_snapshot = fut_census.result()
+
+        acs_result: dict[str, Any] | None = None
+        if census_from_snapshot and snapshot_spec is not None:
+            _, snapshot_file, _, acs_meta, _ = snapshot_spec
+            acs_result = _build_snapshot_acs_result(gdf_base, acs_meta, snapshot_file, acs_config)
+        if acs_result is None:
+            if fut_acs is not None:
+                acs_result = fut_acs.result()
+            else:
+                acs_result = _load_acs()
+
+        try:
+            gdf_qct, qct_loaded_at, qct_status = _unwrap_loader_result(
+                fut_qct.result(),
+                "HUD Low-Income Qualified Census Tracts (QCT)",
+            )
+        except (
+            ExternalDataError,
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("QCT core loader failed: %s", exc)
+            gdf_qct, qct_loaded_at = gpd.GeoDataFrame(), _utc_now_str()
+            qct_status = make_layer_status(
+                "HUD Low-Income Qualified Census Tracts (QCT)",
+                gdf_qct,
+                status="degraded",
+                error=str(exc),
+                loaded_at=qct_loaded_at,
+                source=qct_service_url,
+            )
+
+        try:
+            gdf_oz, oz_loaded_at, oz_status = _unwrap_loader_result(
+                fut_oz.result(),
+                "Federal Opportunity Zones",
+            )
+        except (
+            ExternalDataError,
+            requests.RequestException,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+        ) as exc:
+            logger.warning("OZ core loader failed: %s", exc)
+            gdf_oz, oz_loaded_at = gpd.GeoDataFrame(), _utc_now_str()
+            oz_status = make_layer_status(
+                "Federal Opportunity Zones",
+                gdf_oz,
+                status="degraded",
+                error=str(exc),
+                loaded_at=oz_loaded_at,
+                source=oz_service_url,
+            )
+
+    acs_year_effective = str(acs_result.get("acs_year") or acs_year)
+    gdf_merged = merge_acs_home_values(gdf_base, acs_result, acs_year_effective)
+    qct_available = qct_status.get("status") == "ok"
+    oz_available = oz_status.get("status") == "ok"
+    gdf_mapped, gdf_high_opp, gdf_high_risk = score_investment_risk(
+        gdf_merged,
+        gdf_qct,
+        gdf_oz,
+        qct_available=qct_available,
+        oz_available=oz_available,
+    )
+    spatial_lookup = build_spillover_spatial_lookup(gdf_mapped)
+    timestamps = {
+        "census": census_loaded_at,
+        "qct": qct_loaded_at,
+        "oz": oz_loaded_at,
+    }
+    return {
+        "gdf_mapped": gdf_mapped,
+        "gdf_high_opp": gdf_high_opp,
+        "gdf_high_risk": gdf_high_risk,
+        "gdf_qct": gdf_qct,
+        "gdf_oz": gdf_oz,
+        "acs_result": acs_result,
+        "timestamps": timestamps,
+        "spatial_lookup": spatial_lookup,
+        "qct_status": qct_status,
+        "oz_status": oz_status,
+    }
 
 
 def fetch_tract_osm_features(tract_geom) -> dict:
@@ -2566,7 +2760,7 @@ def render_data_and_score_guide_tab(
     )
 
     # 1. Live Suitability Score Benchmarks
-    render_heading("1. How to Read Your Suitability Score (0-100)", level=4)
+    render_heading("1. How to Read Your Suitability Score (0-100)", level=3, visual_level=4)
     scores = (
         pd.to_numeric(filtered_tracts["suitability_score"], errors="coerce").dropna()
         if not filtered_tracts.empty and "suitability_score" in filtered_tracts.columns
@@ -2610,7 +2804,7 @@ def render_data_and_score_guide_tab(
     st.dataframe(pd.DataFrame(weight_rows), width="stretch", hide_index=True)
 
     # 2. Investment Rating & Federal Designation Reference
-    render_heading("2. Investment Rating Tiers & Federal Incentives", level=4)
+    render_heading("2. Investment Rating Tiers & Federal Incentives", level=3, visual_level=4)
     rating_guide_df = pd.DataFrame(
         [
             {
@@ -2653,7 +2847,9 @@ def render_data_and_score_guide_tab(
     st.dataframe(rating_guide_df, width="stretch", hide_index=True)
 
     # 3. Live County Action Summary Preview
-    render_heading("3. County Action Summary (Live Rollup of Active Shortlist)", level=4)
+    render_heading(
+        "3. County Action Summary (Live Rollup of Active Shortlist)", level=3, visual_level=4
+    )
     county_summary_df = build_county_summary_dataframe(filtered_tracts)
     if not county_summary_df.empty:
         st.caption(
@@ -2676,7 +2872,7 @@ def render_data_and_score_guide_tab(
         st.info("No counties match the current filter settings.")
 
     # 4. Data Sources, Active Vintages & Health
-    render_heading("4. Active Data Sources, Vintages & Health", level=4)
+    render_heading("4. Active Data Sources, Vintages & Health", level=3, visual_level=4)
     sources_df = build_data_sources_table(
         config=data_config,
         load_timestamps=load_timestamps,
@@ -2697,10 +2893,15 @@ def render_data_load_error_banner(
     st.error(f"**{title}**\n\n{summary}\n\n**Next steps:**\n{hints_md}")
     if st.button("Retry Data Load", key=retry_key):
         st.cache_data.clear()
+        st.cache_resource.clear()
         st.rerun()
 
 
-def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
+def render_scenario_comparison_tab(
+    gdf_mapped: gpd.GeoDataFrame,
+    geoid_to_pos: dict[str, int] | None = None,
+    dataset_timestamp: str | None = None,
+) -> None:
     """Render the Scenario Comparison tab with delta table, per-tract breakdown, CSV/JSON export, and JSON import."""
     render_heading("Side-by-Side Scenario Comparison & Export", level=3, emoji="⚖️")
 
@@ -2756,11 +2957,14 @@ def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
                 f"**{baseline_name}**."
             )
 
-        comparison = build_scenario_comparison(
+        comparison, csv_payload, json_payload = get_memoized_scenario_comparison(
+            session_state=st.session_state,
             gdf_mapped=gdf_mapped,
             snapshots=snapshots,
             baseline_name=baseline_name,
             comparison_names=comparison_names,
+            geoid_to_pos=geoid_to_pos,
+            dataset_timestamp=dataset_timestamp,
         )
 
         st.dataframe(comparison["comparison_df"], width="stretch", hide_index=True)
@@ -2773,14 +2977,6 @@ def render_scenario_comparison_tab(gdf_mapped: gpd.GeoDataFrame) -> None:
             )
 
         # Export controls (CSV comparison table + JSON scenario bundle)
-        csv_payload = export_comparison_csv(comparison["comparison_records"]).encode("utf-8-sig")
-        json_payload = export_scenarios_json(
-            gdf_mapped=gdf_mapped,
-            snapshots=snapshots,
-            selected_names=comparison["scenario_names"],
-            portfolios=comparison["portfolios"],
-        ).encode("utf-8")
-
         exp_c1, exp_c2 = st.columns(2)
         with exp_c1:
             st.download_button(
@@ -3089,7 +3285,7 @@ class StartupDataResult(tuple):
         gdf_infra: gpd.GeoDataFrame,
         load_timestamps: dict[str, str],
         layer_statuses: dict[str, dict[str, Any]] | None = None,
-    ) -> "StartupDataResult":
+    ) -> StartupDataResult:
         instance = super().__new__(
             cls,
             (
@@ -3187,11 +3383,17 @@ def load_startup_data(
     data_config: dict,
     max_workers: int = STARTUP_MAX_WORKERS,
     manifest_path: str | None = None,
-) -> "StartupDataResult":
-    """Load core and optional startup datasets concurrently, preferring local GeoParquet snapshots."""
+    include_core: bool = True,
+) -> StartupDataResult:
+    """Load core and optional startup datasets concurrently, preferring local GeoParquet snapshots.
+
+    When ``include_core=False``, only loads region-specific optional layers (Pittsburgh permits
+    and regional OpenStreetMap amenities) so callers using ``load_scored_core_bundle`` avoid
+    redundant core dataset reads or copies.
+    """
     worker_count = max(1, min(max_workers, STARTUP_MAX_WORKERS))
     resolved_manifest = Path(manifest_path) if manifest_path else MANIFEST_PATH
-    snapshot_spec = _resolve_census_snapshot_spec(resolved_manifest)
+    snapshot_spec = _resolve_census_snapshot_spec(resolved_manifest) if include_core else None
     skip_live_acs = bool(snapshot_spec is not None and snapshot_spec[4])
 
     def _load_census() -> tuple[gpd.GeoDataFrame, str, bool]:
@@ -3273,29 +3475,35 @@ def load_startup_data(
 
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         futures: dict[str, Any] = {
-            "census": executor.submit(_load_census),
-            "qct": executor.submit(_load_federal, "QCT", data_config["qct_service_url"]),
-            "oz": executor.submit(_load_federal, "OZ", data_config["oz_service_url"]),
             "osm": executor.submit(_load_osm),
         }
-        if not skip_live_acs:
-            futures["acs"] = executor.submit(_load_acs)
+        if include_core:
+            futures["census"] = executor.submit(_load_census)
+            futures["qct"] = executor.submit(_load_federal, "QCT", data_config["qct_service_url"])
+            futures["oz"] = executor.submit(_load_federal, "OZ", data_config["oz_service_url"])
+            if not skip_live_acs:
+                futures["acs"] = executor.submit(_load_acs)
         if selected_region == "Pittsburgh":
             futures["permits"] = executor.submit(_load_permits)
 
-        gdf_census, census_loaded_at, census_from_snapshot = futures["census"].result()
+        if include_core:
+            gdf_census, census_loaded_at, census_from_snapshot = futures["census"].result()
 
-        acs_result: dict[str, Any] | None = None
-        if census_from_snapshot and snapshot_spec is not None:
-            _, snapshot_file, _, acs_meta, _ = snapshot_spec
-            acs_result = _build_snapshot_acs_result(
-                gdf_census, acs_meta, snapshot_file, data_config
-            )
-        if acs_result is None:
-            if "acs" in futures:
-                acs_result = futures["acs"].result()
-            else:
-                acs_result = _load_acs()
+            acs_result: dict[str, Any] | None = None
+            if census_from_snapshot and snapshot_spec is not None:
+                _, snapshot_file, _, acs_meta, _ = snapshot_spec
+                acs_result = _build_snapshot_acs_result(
+                    gdf_census, acs_meta, snapshot_file, data_config
+                )
+            if acs_result is None:
+                if "acs" in futures:
+                    acs_result = futures["acs"].result()
+                else:
+                    acs_result = _load_acs()
+        else:
+            gdf_census = gpd.GeoDataFrame()
+            census_loaded_at = ""
+            acs_result = {}
 
         def _resolve_layer(
             key: str, default_layer_name: str, *, default_source: str = ""
@@ -3366,7 +3574,9 @@ def load_startup_data(
             default_source=f"Live OpenStreetMap ({osm_query})" if osm_query else "",
         )
 
-    timestamps: dict[str, str] = {"census": census_loaded_at}
+    timestamps: dict[str, str] = {}
+    if census_loaded_at:
+        timestamps["census"] = census_loaded_at
     if qct_loaded_at:
         timestamps["qct"] = qct_loaded_at
     if oz_loaded_at:
@@ -3989,78 +4199,32 @@ def main() -> None:
         f"Loading Pennsylvania job counts, tract boundaries, and local amenities for {selected_region}..."
     ):
         try:
-            startup_data = load_startup_data(
-                selected_region,
-                region_query,
-                data_config,
+            core_bundle = load_scored_core_bundle(
+                data_config["lodes_xwalk_url"],
+                data_config["lodes_start_wac_url"],
+                data_config["lodes_end_wac_url"],
+                data_config["tiger_tract_url"],
+                data_config["acs_api_url"],
+                data_config["acs_year"],
+                data_config["acs_timeout_seconds"],
+                bool(data_config["census_api_key"]),
+                data_config["qct_service_url"],
+                data_config["oz_service_url"],
+                _api_key=data_config["census_api_key"],
             )
-            (
-                gdf_base,
-                acs_result,
-                gdf_qct,
-                gdf_oz,
-                gdf_permits,
-                gdf_infra,
-                startup_timestamps,
-            ) = startup_data
-            load_timestamps.update(startup_timestamps)
-            layer_statuses = dict(getattr(startup_data, "layer_statuses", {}))
-            qct_status = layer_statuses.get(
-                "qct",
-                make_layer_status(
-                    "HUD Low-Income Qualified Census Tracts (QCT)",
-                    gdf_qct,
-                    status="ok" if not gdf_qct.empty else "degraded",
-                    loaded_at=startup_timestamps.get("qct"),
-                ),
-            )
-            oz_status = layer_statuses.get(
-                "oz",
-                make_layer_status(
-                    "Federal Opportunity Zones",
-                    gdf_oz,
-                    status="ok" if not gdf_oz.empty else "degraded",
-                    loaded_at=startup_timestamps.get("oz"),
-                ),
-            )
-            permit_status = layer_statuses.get(
-                "permits",
-                make_layer_status(
-                    "Pittsburgh Commercial Building Permits (WPRDC)",
-                    gdf_permits,
-                    status="ok" if selected_region == "Pittsburgh" else "skipped",
-                    loaded_at=startup_timestamps.get(
-                        "permits", "Pittsburgh (Allegheny County) only"
-                    ),
-                    source=data_config["wprdc_url"],
-                    vintage=data_config.get("wprdc_vintage", "Pittsburgh only"),
-                ),
-            )
-            osm_status = layer_statuses.get(
-                "osm",
-                make_layer_status(
-                    "OpenStreetMap Amenities (Regional)",
-                    gdf_infra,
-                    status="ok" if region_query else "skipped",
-                ),
-            )
-            if osm_status.get("loaded_at"):
-                load_timestamps["osm"] = str(osm_status["loaded_at"])
-
-            acs_year_effective = str(acs_result.get("acs_year") or data_config["acs_year"])
-            gdf_merged = merge_acs_home_values(gdf_base, acs_result, acs_year_effective)
-            qct_available = qct_status.get("status") == "ok"
-            oz_available = oz_status.get("status") == "ok"
-            gdf_mapped, gdf_high_opp, gdf_high_risk = score_investment_risk(
-                gdf_merged,
-                gdf_qct,
-                gdf_oz,
-                qct_available=qct_available,
-                oz_available=oz_available,
-            )
+            gdf_mapped = core_bundle["gdf_mapped"]
+            gdf_high_opp = core_bundle["gdf_high_opp"]
+            gdf_high_risk = core_bundle["gdf_high_risk"]
+            gdf_qct = core_bundle["gdf_qct"]
+            gdf_oz = core_bundle["gdf_oz"]
+            acs_result = core_bundle["acs_result"]
+            spatial_lookup = core_bundle["spatial_lookup"]
+            qct_status = core_bundle["qct_status"]
+            oz_status = core_bundle["oz_status"]
+            load_timestamps.update(core_bundle["timestamps"])
 
             # Synchronize selected_geoid when region changes BEFORE running spatial intersections
-            valid_geoids = set(gdf_mapped["GEOID"].astype(str)) if not gdf_mapped.empty else set()
+            valid_geoids = set(spatial_lookup["geoid_to_pos"].keys())
 
             if st.session_state.get("_url_geoid_validation_pending") and valid_geoids:
                 (
@@ -4095,6 +4259,46 @@ def main() -> None:
                     st.session_state["econ_tract_selector"] = resolved_geoid
                 st.session_state.last_region = selected_region
 
+            regional_startup = load_startup_data(
+                selected_region,
+                region_query,
+                data_config,
+                include_core=False,
+            )
+            (
+                _,
+                _,
+                _,
+                _,
+                gdf_permits,
+                gdf_infra,
+                regional_timestamps,
+            ) = regional_startup
+            load_timestamps.update(regional_timestamps)
+            regional_statuses = dict(getattr(regional_startup, "layer_statuses", {}))
+            permit_status = regional_statuses.get(
+                "permits",
+                make_layer_status(
+                    "Pittsburgh Commercial Building Permits (WPRDC)",
+                    gdf_permits,
+                    status="ok" if selected_region == "Pittsburgh" else "skipped",
+                    loaded_at=regional_timestamps.get(
+                        "permits", "Pittsburgh (Allegheny County) only"
+                    ),
+                    source=data_config["wprdc_url"],
+                    vintage=data_config.get("wprdc_vintage", "Pittsburgh only"),
+                ),
+            )
+            osm_status = regional_statuses.get(
+                "osm",
+                make_layer_status(
+                    "OpenStreetMap Amenities (Regional)",
+                    gdf_infra,
+                    status="ok" if region_query else "skipped",
+                ),
+            )
+            if osm_status.get("loaded_at"):
+                load_timestamps["osm"] = str(osm_status["loaded_at"])
             osm_is_statewide = osm_status.get("scope") == "statewide" and not gdf_infra.empty
             tract_osm_attempted_geoid: str | None = None
             if (
@@ -4224,15 +4428,17 @@ def main() -> None:
 
     # --- DYNAMIC SPATIAL SPILLOVER HALO CALCULATION ---
     primary_geoid = str(st.session_state.selected_geoid)
-    active_mods = st.session_state.tract_modifications.get(primary_geoid, [])
-    active_halo = compute_spillover_halo(gdf_mapped, primary_geoid, active_mods)
+    active_halo, all_simulated_geoids, all_spillover_geoids = get_memoized_spillover_results(
+        session_state=st.session_state,
+        gdf_mapped=gdf_mapped,
+        dataset_timestamp=load_timestamps.get("census"),
+        primary_geoid=primary_geoid,
+        tract_modifications=st.session_state.tract_modifications,
+        spatial_lookup=spatial_lookup,
+    )
     spillover_geoids = active_halo["spillover_geoids"]
     zone_type = active_halo["zone_type"]
     halo_radius_miles = active_halo["halo_radius_miles"]
-
-    all_simulated_geoids, all_spillover_geoids = compute_multi_tract_spillover(
-        gdf_mapped, st.session_state.tract_modifications
-    )
 
     # --- SIDEBAR FILTERS & SINGLE PERSISTENT LAYER CONTROLS ---
     st.sidebar.markdown("---")
@@ -4313,7 +4519,9 @@ def main() -> None:
             cleared_count = len(all_simulated_geoids)
             st.session_state.tract_modifications = {}
             st.session_state.tract_input_overrides = {}
-            st.session_state["_cal_global_rev"] = int(st.session_state.get("_cal_global_rev", 0)) + 1
+            st.session_state["_cal_global_rev"] = (
+                int(st.session_state.get("_cal_global_rev", 0)) + 1
+            )
             clear_msg = f"Cleared all simulated anchors across {cleared_count} tract(s)."
             st.session_state.sim_status_message = clear_msg
             queue_live_announcement("econ_pending_sim_status", clear_msg)
@@ -5059,8 +5267,7 @@ def main() -> None:
         table_tracts = table_source[table_cols].copy() if not table_source.empty else pd.DataFrame()
 
         active_filter_note = (
-            f"Region: {selected_region} | Objective: {analysis_mode} | "
-            f"{len(table_source):,} tracts"
+            f"Region: {selected_region} | Objective: {analysis_mode} | {len(table_source):,} tracts"
         )
         export_vintages = {
             "lodes8": f"{data_config['lodes_start_year']}-{data_config['lodes_end_year']} (Census LEHD LODES8)",
@@ -5242,9 +5449,8 @@ def main() -> None:
         if osm_is_statewide:
             tract_infra = gdf_infra
         elif (
-            (gdf_infra.empty or not tract_matches_region(primary_geoid, region_cfg))
-            and tract_osm_attempted_geoid != primary_geoid
-        ):
+            gdf_infra.empty or not tract_matches_region(primary_geoid, region_cfg)
+        ) and tract_osm_attempted_geoid != primary_geoid:
             tract_infra, tract_osm_ts, tract_osm_status = _unwrap_loader_result(
                 fetch_tract_osm_features(active_geom),
                 "OpenStreetMap Amenities (Tract)",
@@ -6061,7 +6267,11 @@ def main() -> None:
                 )
 
         with t4:
-            render_scenario_comparison_tab(gdf_mapped)
+            render_scenario_comparison_tab(
+                gdf_mapped,
+                geoid_to_pos=spatial_lookup["geoid_to_pos"],
+                dataset_timestamp=load_timestamps.get("census"),
+            )
 
         with t5:
             render_data_and_score_guide_tab(

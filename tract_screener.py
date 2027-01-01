@@ -230,12 +230,7 @@ def extract_county_fp_series(df: pd.DataFrame) -> pd.Series:
     if "COUNTYFP" in df.columns:
         raw_cfp = df["COUNTYFP"]
         non_empty = raw_cfp.notna() & (raw_cfp.astype(str).str.strip() != "")
-        from_col = (
-            raw_cfp.astype(str)
-            .str.strip()
-            .str.replace(r"\.0$", "", regex=True)
-            .str.zfill(3)
-        )
+        from_col = raw_cfp.astype(str).str.strip().str.replace(r"\.0$", "", regex=True).str.zfill(3)
     else:
         non_empty = pd.Series(False, index=df.index)
         from_col = pd.Series("", index=df.index, dtype=object)
@@ -276,9 +271,7 @@ def _match_oz_mask(geoid_s: pd.Series, gdf_oz: pd.DataFrame | None) -> pd.Series
 
     for id_col in ("GEOID", "GEOID10"):
         if id_col in gdf_oz.columns:
-            full_ids = {
-                v for v in gdf_oz[id_col].dropna().astype(str).str.strip() if len(v) >= 11
-            }
+            full_ids = {v for v in gdf_oz[id_col].dropna().astype(str).str.strip() if len(v) >= 11}
             if full_ids:
                 return geoid_s.isin(full_ids)
 
@@ -656,9 +649,7 @@ def build_shortlist_dataframe(df: pd.DataFrame, *, ascii_clean: bool = True) -> 
     raw_hv_display = (
         df["home_value_display"].astype(str) if "home_value_display" in df.columns else ""
     )
-    raw_rating = (
-        df["Investment_Rating"].astype(str) if "Investment_Rating" in df.columns else ""
-    )
+    raw_rating = df["Investment_Rating"].astype(str) if "Investment_Rating" in df.columns else ""
 
     if ascii_clean:
         export_df["tract_display_name"] = export_df["tract_display_name"].map(clean_export_text)
@@ -709,9 +700,9 @@ def build_county_summary_dataframe(df: pd.DataFrame) -> pd.DataFrame:
             if grp["suitability_score"].notna().any()
             else 0.0
         )
-        tot_jobs = int(round(float(grp["baseline_jobs"].fillna(0).sum())))
-        net_jg = int(round(float(grp["job_growth"].fillna(0).sum())))
-        net_hw = int(round(float(grp["high_wage_growth"].fillna(0).sum())))
+        tot_jobs = round(float(grp["baseline_jobs"].fillna(0).sum()))
+        net_jg = round(float(grp["job_growth"].fillna(0).sum()))
+        net_hw = round(float(grp["high_wage_growth"].fillna(0).sum()))
         valid_hv = grp["median_home_value"].dropna()
         med_hv = round(float(valid_hv.median()), 0) if not valid_hv.empty else np.nan
         suppressed_hv = int(grp["median_home_value"].isna().sum())
@@ -793,7 +784,9 @@ def build_score_and_data_guide_markdown(
     acs_v = vintages.get("acs_b25077", "2024 ACS 5-Year (B25077_001E)")
     tiger_v = vintages.get("tiger_tracts", "2026 TIGER/Line Tracts")
     qct_v = vintages.get("hud_qct", "HUD Qualified Census Tracts")
-    oz_v = vintages.get("opportunity_zones", "Federal Qualified Opportunity Zones (2018 Designation)")
+    oz_v = vintages.get(
+        "opportunity_zones", "Federal Qualified Opportunity Zones (2018 Designation)"
+    )
 
     n_tracts = len(shortlist_df)
     n_counties = len(county_df)
@@ -922,7 +915,9 @@ def export_shortlist_decision_pack_xlsx(
 
     tracts_enriched = shortlist_df.copy()
     if not tracts_enriched.empty:
-        tracts_enriched["Rating_Tier"] = tracts_enriched["Investment_Rating"].map(extract_rating_tier)
+        tracts_enriched["Rating_Tier"] = tracts_enriched["Investment_Rating"].map(
+            extract_rating_tier
+        )
         tracts_enriched["Score_Band"] = tracts_enriched["suitability_score"].map(
             lambda s: classify_score_band(s, p50=p50, p75=p75, p95=p95)
         )
@@ -982,10 +977,34 @@ def export_shortlist_decision_pack_xlsx(
     county_last_row = max(2, len(county_df) + 1)
     tract_last_row = max(2, len(tracts_enriched) + 1)
     kpi_specs = [
-        ("A4:B4", "A5:B5", "Shortlisted Tracts", f"=COUNTA(Screened_Tracts!E2:E{tract_last_row})", "#,##0"),
-        ("C4:D4", "C5:D5", "Counties Represented", f"=COUNTA(County_Action_Summary!C2:C{county_last_row})", "#,##0"),
-        ("E4:F4", "E5:F5", "Net Job Change (Shortlist)", f"=SUM(Screened_Tracts!J2:J{tract_last_row})", "+#,##0;-#,##0;0"),
-        ("G4:H4", "G5:H5", "High-Wage Job Change", f"=SUM(Screened_Tracts!K2:K{tract_last_row})", "+#,##0;-#,##0;0"),
+        (
+            "A4:B4",
+            "A5:B5",
+            "Shortlisted Tracts",
+            f"=COUNTA(Screened_Tracts!E2:E{tract_last_row})",
+            "#,##0",
+        ),
+        (
+            "C4:D4",
+            "C5:D5",
+            "Counties Represented",
+            f"=COUNTA(County_Action_Summary!C2:C{county_last_row})",
+            "#,##0",
+        ),
+        (
+            "E4:F4",
+            "E5:F5",
+            "Net Job Change (Shortlist)",
+            f"=SUM(Screened_Tracts!J2:J{tract_last_row})",
+            "+#,##0;-#,##0;0",
+        ),
+        (
+            "G4:H4",
+            "G5:H5",
+            "High-Wage Job Change",
+            f"=SUM(Screened_Tracts!K2:K{tract_last_row})",
+            "+#,##0;-#,##0;0",
+        ),
     ]
     ws_ov.row_dimensions[4].height = 18
     ws_ov.row_dimensions[5].height = 26
@@ -1031,11 +1050,15 @@ def export_shortlist_decision_pack_xlsx(
         ws_ov[f"A{row_cursor}"] = step_title
         ws_ov[f"A{row_cursor}"].font = bold_font
         ws_ov[f"A{row_cursor}"].fill = callout_fill
-        ws_ov[f"A{row_cursor}"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws_ov[f"A{row_cursor}"].alignment = Alignment(
+            horizontal="left", vertical="center", wrap_text=True
+        )
         ws_ov[f"C{row_cursor}"] = step_desc
         ws_ov[f"C{row_cursor}"].font = body_font
         ws_ov[f"C{row_cursor}"].fill = callout_fill
-        ws_ov[f"C{row_cursor}"].alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws_ov[f"C{row_cursor}"].alignment = Alignment(
+            horizontal="left", vertical="center", wrap_text=True
+        )
         ws_ov.row_dimensions[row_cursor].height = 28
         row_cursor += 1
 
@@ -1116,9 +1139,15 @@ def export_shortlist_decision_pack_xlsx(
     t_row = top10_hdr_row + 1
     for _, crow in top10.iterrows():
         ws_ov.cell(row=t_row, column=1, value=crow["county_name"]).font = body_font
-        ws_ov.cell(row=t_row, column=2, value=int(crow["shortlisted_tracts"])).number_format = "#,##0"
-        ws_ov.cell(row=t_row, column=3, value=int(crow["net_high_wage_growth"])).number_format = "+#,##0;-#,##0;0"
-        ws_ov.cell(row=t_row, column=4, value=int(crow["net_job_growth"])).number_format = "+#,##0;-#,##0;0"
+        ws_ov.cell(
+            row=t_row, column=2, value=int(crow["shortlisted_tracts"])
+        ).number_format = "#,##0"
+        ws_ov.cell(
+            row=t_row, column=3, value=int(crow["net_high_wage_growth"])
+        ).number_format = "+#,##0;-#,##0;0"
+        ws_ov.cell(
+            row=t_row, column=4, value=int(crow["net_job_growth"])
+        ).number_format = "+#,##0;-#,##0;0"
         for c_idx in range(1, 5):
             ws_ov.cell(row=t_row, column=c_idx).border = cell_border
         t_row += 1
@@ -1506,10 +1535,34 @@ def export_io_scenario_xlsx(
 
     last_io_row = max(2, len(rec_list) + 1)
     kpi_specs = [
-        ("A4:B4", "A5:B5", "Total Capital Investment ($M)", f"=SUM(Tract_IO_Impacts!F2:F{last_io_row})", "$#,##0.0\"M\""),
-        ("C4:D4", "C5:D5", "Total Stabilized Jobs", f"=SUM(Tract_IO_Impacts!M2:M{last_io_row})", "+#,##0;-#,##0;0"),
-        ("E4:F4", "E5:F5", "Total Labor Income ($)", f"=SUM(Tract_IO_Impacts!P2:P{last_io_row})", "$#,##0"),
-        ("G4:H4", "G5:H5", "Total 4-Tier Annual Tax ($)", f"=SUM(Fiscal_4Tier_Breakdown!N2:N{last_io_row})", "$#,##0"),
+        (
+            "A4:B4",
+            "A5:B5",
+            "Total Capital Investment ($M)",
+            f"=SUM(Tract_IO_Impacts!F2:F{last_io_row})",
+            '$#,##0.0"M"',
+        ),
+        (
+            "C4:D4",
+            "C5:D5",
+            "Total Stabilized Jobs",
+            f"=SUM(Tract_IO_Impacts!M2:M{last_io_row})",
+            "+#,##0;-#,##0;0",
+        ),
+        (
+            "E4:F4",
+            "E5:F5",
+            "Total Labor Income ($)",
+            f"=SUM(Tract_IO_Impacts!P2:P{last_io_row})",
+            "$#,##0",
+        ),
+        (
+            "G4:H4",
+            "G5:H5",
+            "Total 4-Tier Annual Tax ($)",
+            f"=SUM(Fiscal_4Tier_Breakdown!N2:N{last_io_row})",
+            "$#,##0",
+        ),
     ]
     ws_ov.row_dimensions[4].height = 18
     ws_ov.row_dimensions[5].height = 26
@@ -1544,7 +1597,9 @@ def export_io_scenario_xlsx(
         cell = ws_ov.cell(row=8, column=c_idx, value=h)
         cell.font = hdr_font
         cell.fill = teal_fill
-        cell.alignment = Alignment(horizontal="center" if c_idx >= 4 else "left", vertical="center", wrap_text=True)
+        cell.alignment = Alignment(
+            horizontal="center" if c_idx >= 4 else "left", vertical="center", wrap_text=True
+        )
         cell.border = cell_border
     ws_ov.row_dimensions[8].height = 24
 
@@ -1552,7 +1607,10 @@ def export_io_scenario_xlsx(
     for rec in rec_list:
         geoid = str(rec.get("geoid", "")).strip()
         t_name = clean_export_text(name_map.get(geoid, f"Census Tract {geoid}"))
-        anchors_str = clean_export_text("; ".join(str(a) for a in (rec.get("deployed_anchors") or []))) or "None (Baseline Only)"
+        anchors_str = (
+            clean_export_text("; ".join(str(a) for a in (rec.get("deployed_anchors") or [])))
+            or "None (Baseline Only)"
+        )
         direct_j = float(rec.get("direct_jobs") or 0)
         tot_stab = float(rec.get("total_stabilized_jobs") or 0)
         mult_halo_j = max(0.0, tot_stab - direct_j)
@@ -1561,8 +1619,8 @@ def export_io_scenario_xlsx(
             geoid,
             anchors_str,
             float(rec.get("capex_millions") or 0.0),
-            int(round(direct_j)),
-            int(round(mult_halo_j)),
+            round(direct_j),
+            round(mult_halo_j),
             "Yes (1.25x)" if rec.get("tod_synergy_active") else "No (1.00x)",
             int(rec.get("max_build_years") or 1),
         ]
@@ -1579,7 +1637,9 @@ def export_io_scenario_xlsx(
             elif c_idx == 7:
                 cell.alignment = Alignment(horizontal="center", vertical="center")
             else:
-                cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=(c_idx == 3))
+                cell.alignment = Alignment(
+                    horizontal="left", vertical="center", wrap_text=(c_idx == 3)
+                )
         ws_ov.row_dimensions[r_ov].height = 28
         r_ov += 1
 
@@ -1642,7 +1702,10 @@ def export_io_scenario_xlsx(
     for r_idx, rec in enumerate(rec_list, start=2):
         geoid = str(rec.get("geoid", "")).strip()
         t_name = clean_export_text(name_map.get(geoid, f"Census Tract {geoid}"))
-        anchors_str = clean_export_text("; ".join(str(a) for a in (rec.get("deployed_anchors") or []))) or "None"
+        anchors_str = (
+            clean_export_text("; ".join(str(a) for a in (rec.get("deployed_anchors") or [])))
+            or "None"
+        )
         topo_str = f"{clean_export_text(rec.get('topology_zone_type', ''))} ({rec.get('halo_radius_miles', 0)} mi)"
         vals = [
             geoid,
@@ -1651,15 +1714,19 @@ def export_io_scenario_xlsx(
             anchors_str,
             topo_str,
             float(rec.get("capex_millions") or 0.0),
-            int(round(float(rec.get("construction_jobs") or 0))),
-            int(round(float(rec.get("direct_jobs") or 0))),
+            round(float(rec.get("construction_jobs") or 0)),
+            round(float(rec.get("direct_jobs") or 0)),
             round(float(rec.get("local_indirect_jobs") or 0)),
             round(float(rec.get("local_induced_jobs") or 0)),
             round(float(rec.get("local_retail_jobs") or 0)),
             round(float(rec.get("halo_total_jobs") or 0)),
-            int(round(float(rec.get("total_stabilized_jobs") or 0))),
-            None if pd.isna(rec.get("baseline_home_value")) else float(rec.get("baseline_home_value")),
-            None if pd.isna(rec.get("projected_home_value")) else float(rec.get("projected_home_value")),
+            round(float(rec.get("total_stabilized_jobs") or 0)),
+            None
+            if pd.isna(rec.get("baseline_home_value"))
+            else float(rec.get("baseline_home_value")),
+            None
+            if pd.isna(rec.get("projected_home_value"))
+            else float(rec.get("projected_home_value")),
             float(rec.get("total_labor_income") or 0.0),
             float(rec.get("total_value_added") or 0.0),
             float(rec.get("total_economic_output") or 0.0),
@@ -1678,7 +1745,9 @@ def export_io_scenario_xlsx(
                 cell.number_format = num_fmt
                 cell.alignment = Alignment(horizontal="right", vertical="center")
             else:
-                cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=(c_idx == 4))
+                cell.alignment = Alignment(
+                    horizontal="left", vertical="center", wrap_text=(c_idx == 4)
+                )
         ws_io.row_dimensions[r_idx].height = 28
 
     if rec_list:
@@ -1792,14 +1861,46 @@ def export_io_scenario_xlsx(
 
     guide_rows = [
         ("Topic", "Rule / Parameter", "Plain-English Explanation"),
-        ("Model Type", "Stylized Heuristic I-O Matrix (29 Profiles)", "Directional planning estimates calibrated to PA BEA/RIMS-II accounting identities (Labor Income <= Value Added / GDP <= Economic Output), not live IMPLAN/REMI API runs."),
-        ("TOD Synergy", "1.25x Multiplier", "Activated when a commercial/institutional anchor (Hospital, Campus, Hub) is paired with a transit/corridor anchor (Transit, BRT, Complete Streets, Freight)."),
-        ("Local vs. Halo Split", "Default 40% Host / 60% Regional Halo", "Indirect (supplier), Induced (worker spending), and Retail jobs split between the host tract and neighboring halo tracts unless calibrated via override sliders."),
-        ("Halo Fiscal & Housing", "Default 35% of Host Factor", "Neighboring halo tracts capture 35% of host municipal tax and housing appreciation factors across the dynamic urban/suburban/rural trade-area radius."),
-        ("Sensitivity Band", "0.8x (Low) / 1.0x (Base) / 1.2x (High)", "Stress-tests secondary multipliers by +/-20% to bracket plausible planning outcomes."),
-        ("Employment Data", prov.get("lodes_years", "Census LEHD LODES8"), "Workplace job counts (C000) and high-wage jobs >$40k/yr (CE03) aggregated to PA Census tracts."),
-        ("Housing Data", f"ACS {prov.get('acs_year', '5-Year')} ({prov.get('acs_status', 'B25077_001E')})", "Owner-occupied median home value; suppressed tracts use the explicitly disclosed job-based modeled proxy."),
-        ("Geography", f"Census TIGER/Line ({prov.get('tiger_year', 'PA Tracts')})", "Official Pennsylvania 11-digit GEOID tract polygons."),
+        (
+            "Model Type",
+            "Stylized Heuristic I-O Matrix (29 Profiles)",
+            "Directional planning estimates calibrated to PA BEA/RIMS-II accounting identities (Labor Income <= Value Added / GDP <= Economic Output), not live IMPLAN/REMI API runs.",
+        ),
+        (
+            "TOD Synergy",
+            "1.25x Multiplier",
+            "Activated when a commercial/institutional anchor (Hospital, Campus, Hub) is paired with a transit/corridor anchor (Transit, BRT, Complete Streets, Freight).",
+        ),
+        (
+            "Local vs. Halo Split",
+            "Default 40% Host / 60% Regional Halo",
+            "Indirect (supplier), Induced (worker spending), and Retail jobs split between the host tract and neighboring halo tracts unless calibrated via override sliders.",
+        ),
+        (
+            "Halo Fiscal & Housing",
+            "Default 35% of Host Factor",
+            "Neighboring halo tracts capture 35% of host municipal tax and housing appreciation factors across the dynamic urban/suburban/rural trade-area radius.",
+        ),
+        (
+            "Sensitivity Band",
+            "0.8x (Low) / 1.0x (Base) / 1.2x (High)",
+            "Stress-tests secondary multipliers by +/-20% to bracket plausible planning outcomes.",
+        ),
+        (
+            "Employment Data",
+            prov.get("lodes_years", "Census LEHD LODES8"),
+            "Workplace job counts (C000) and high-wage jobs >$40k/yr (CE03) aggregated to PA Census tracts.",
+        ),
+        (
+            "Housing Data",
+            f"ACS {prov.get('acs_year', '5-Year')} ({prov.get('acs_status', 'B25077_001E')})",
+            "Owner-occupied median home value; suppressed tracts use the explicitly disclosed job-based modeled proxy.",
+        ),
+        (
+            "Geography",
+            f"Census TIGER/Line ({prov.get('tiger_year', 'PA Tracts')})",
+            "Official Pennsylvania 11-digit GEOID tract polygons.",
+        ),
     ]
     for r_idx, row_tuple in enumerate(guide_rows, start=3):
         is_hdr = r_idx == 3

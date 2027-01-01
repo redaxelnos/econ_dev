@@ -587,7 +587,6 @@ def fetch_wprdc_commercial_permits(
     return gdf, endpoint_url, vintage, resource_id
 
 
-
 def build_overpass_bbox_query(
     south: float,
     west: float,
@@ -599,9 +598,7 @@ def build_overpass_bbox_query(
     clauses = []
     for tag_key, allowed_values in OSM_TAGS.items():
         pattern = "|".join(re.escape(val) for val in allowed_values)
-        clauses.append(
-            f'  nwr["{tag_key}"~"^({pattern})$"]({south},{west},{north},{east});'
-        )
+        clauses.append(f'  nwr["{tag_key}"~"^({pattern})$"]({south},{west},{north},{east});')
     body = "\n".join(clauses)
     return f"[out:json][timeout:{int(timeout)}];\n(\n{body}\n);\nout center tags;"
 
@@ -808,7 +805,6 @@ def validate_permits_snapshot(gdf_permits: gpd.GeoDataFrame) -> None:
         )
 
 
-
 def validate_osm_snapshot(gdf_osm: gpd.GeoDataFrame) -> None:
     """Validate Pennsylvania OpenStreetMap amenities GeoDataFrame."""
     required = ["amenity", "shop", "healthcare", "geometry"]
@@ -819,21 +815,14 @@ def validate_osm_snapshot(gdf_osm: gpd.GeoDataFrame) -> None:
         required,
         require_pa_geoid=require_pa_geoid,
     )
-    has_tag = (
-        gdf_osm["amenity"].notna()
-        | gdf_osm["shop"].notna()
-        | gdf_osm["healthcare"].notna()
-    )
+    has_tag = gdf_osm["amenity"].notna() | gdf_osm["shop"].notna() | gdf_osm["healthcare"].notna()
     if not has_tag.all():
         raise ValidationError(
             "osm_amenities: every row must have at least one non-null amenity, shop, or healthcare tag."
         )
     ys = gdf_osm.geometry.y
     xs = gdf_osm.geometry.x
-    if (
-        not ys.between(PA_LAT_MIN, PA_LAT_MAX).all()
-        or not xs.between(PA_LON_MIN, PA_LON_MAX).all()
-    ):
+    if not ys.between(PA_LAT_MIN, PA_LAT_MAX).all() or not xs.between(PA_LON_MIN, PA_LON_MAX).all():
         raise ValidationError(
             f"osm_amenities: coordinates out of Pennsylvania bounds "
             f"(lat [{PA_LAT_MIN}, {PA_LAT_MAX}], lon [{PA_LON_MIN}, {PA_LON_MAX}])."
@@ -879,9 +868,7 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
     print("Fetching OpenStreetMap Pennsylvania commercial & civic amenities...")
     osm_refreshed_at_utc = refreshed_at_utc
     try:
-        gdf_osm, osm_endpoint, osm_vintage = fetch_pa_osm_amenities(
-            session, gdf_tiger=gdf_tiger
-        )
+        gdf_osm, osm_endpoint, osm_vintage = fetch_pa_osm_amenities(session, gdf_tiger=gdf_tiger)
     except (ValidationError, RuntimeError, requests.RequestException) as osm_exc:
         # Preserve prior validated OSM snapshot if Overpass is temporarily unreachable
         existing_manifest_path = output_dir / "data_manifest.json"
@@ -899,7 +886,9 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
                         osm_endpoint = str(
                             prev_osm_meta.get("upstream_endpoint") or OSM_OVERPASS_ENDPOINTS[0]
                         )
-                        osm_vintage = str(prev_osm_meta.get("vintage") or "Carried-Forward Snapshot")
+                        osm_vintage = str(
+                            prev_osm_meta.get("vintage") or "Carried-Forward Snapshot"
+                        )
                         osm_refreshed_at_utc = str(
                             prev_osm_meta.get("refreshed_at_utc") or refreshed_at_utc
                         )
