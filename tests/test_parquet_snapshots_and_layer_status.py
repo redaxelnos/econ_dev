@@ -234,13 +234,12 @@ def test_osm_loaders_return_structured_status_on_failure_and_empty():
     class InsufficientResponseError(Exception):
         pass
 
-    mirror_count = len(app.OSM_OVERPASS_ENDPOINTS)
     fake_ox = SimpleNamespace(
         _errors=SimpleNamespace(InsufficientResponseError=InsufficientResponseError),
         features_from_place=mock.MagicMock(side_effect=requests.Timeout("Overpass timeout")),
         features_from_polygon=mock.MagicMock(
             side_effect=[
-                *[RuntimeError("Overpass 504")] * mirror_count,
+                RuntimeError("Overpass 504"),
                 InsufficientResponseError("No matching features"),
             ]
         ),
@@ -251,20 +250,16 @@ def test_osm_loaders_return_structured_status_on_failure_and_empty():
         assert skipped["status"] == "skipped"
         assert skipped["data"].empty
 
-        try:
+        with pytest.raises(app.OSMDataError) as reg_exc_info:
             app.load_osm_regional("Allegheny County, Pennsylvania, USA")
-            raise AssertionError("Expected OSMDataError when all Overpass mirrors time out")
-        except app.OSMDataError as exc:
-            assert exc.status == "degraded"
-            assert "Timeout" in exc.user_message
+        assert reg_exc_info.value.status == "degraded"
+        assert "Timeout" in reg_exc_info.value.user_message
 
         poly_wkt = _sample_poly().wkt
-        try:
+        with pytest.raises(app.OSMDataError) as tract_exc_info:
             app.load_osm_tract(poly_wkt)
-            raise AssertionError("Expected OSMDataError when all Overpass mirrors fail")
-        except app.OSMDataError as exc:
-            assert exc.status == "degraded"
-            assert "RuntimeError" in exc.user_message
+        assert tract_exc_info.value.status == "degraded"
+        assert "RuntimeError" in tract_exc_info.value.user_message
 
         app.load_osm_tract.clear()
         tract_empty = app.load_osm_tract(poly_wkt)

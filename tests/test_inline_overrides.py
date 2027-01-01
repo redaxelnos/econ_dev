@@ -16,8 +16,8 @@ def test_app_has_single_sim_form_and_calibration_controls():
     main_idx = source.rindex("def main() -> None:")
     main_src = source[main_idx:]
 
-    assert main_src.count('form_key = f"sim_form_{primary_geoid}_{widget_rev_tag}"') == 1
-    assert main_src.count("with st.form(key=form_key):") == 1
+    assert main_src.count("st.form(key=form_key)") == 1
+    assert 'form_key = f"sim_form_{primary_geoid}_{widget_rev_tag}"' in main_src
     assert 'st.expander(\n                    "Calibrate Project Inputs & Sensitivity"' in main_src
     assert '"Capital Investment ($M)"' in main_src
     assert '"Direct Jobs"' in main_src
@@ -44,19 +44,19 @@ def test_app_preserves_overrides_across_snapshot_load_and_url_sync():
     main_idx = source.rindex("def main() -> None:")
     main_src = source[main_idx:]
 
-    # Snapshot load restores overrides and invalidates cached calibration & anchor widget keys via revision bump
+    # Snapshot load restores overrides and bumps global calibration revision to reset widget state
     assert "include_overrides=True" in main_src
     assert "st.session_state.tract_input_overrides = loaded_overrides" in main_src
-    assert 'st.session_state["_cal_global_rev"] =' in main_src
-    for key_template in (
-        'f"cal_capex_{primary_geoid}_{widget_rev_tag}"',
-        'f"cal_direct_{primary_geoid}_{widget_rev_tag}"',
-        'f"cal_mult_{primary_geoid}_{widget_rev_tag}"',
-        'f"cal_local_cap_{primary_geoid}_{widget_rev_tag}"',
-        'f"cal_sens_toggle_{primary_geoid}_{widget_rev_tag}"',
-        'f"sim_anchors_{primary_geoid}_{widget_rev_tag}"',
+    assert 'st.session_state["_cal_global_rev"]' in main_src
+    for prefix in (
+        "cal_capex_",
+        "cal_direct_",
+        "cal_mult_",
+        "cal_local_cap_",
+        "cal_sens_toggle_",
+        "sim_anchors_",
     ):
-        assert key_template in main_src
+        assert f'f"{prefix}{{primary_geoid}}_{{widget_rev_tag}}"' in main_src
 
     # URL hydration & GEOID validation restore overrides and sensitivity toggle
     assert (

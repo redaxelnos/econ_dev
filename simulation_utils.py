@@ -1187,27 +1187,83 @@ def compute_spillover_halo(
 def compute_multi_tract_spillover(
     gdf_mapped: gpd.GeoDataFrame,
     tract_modifications: dict[str, list[str]],
+    spatial_lookup: dict[str, Any] | None = None,
+    precomputed_halos: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Return (simulated_geoids, spillover_geoids) across all tracts with deployed anchors."""
     simulated_geoids = [str(g) for g, mods in tract_modifications.items() if mods]
     simulated_set = set(simulated_geoids)
-    halo_set = set()
-    spatial_lookup = (
-        build_spillover_spatial_lookup(gdf_mapped)
-        if simulated_geoids and gdf_mapped is not None and not gdf_mapped.empty
-        else None
-    )
+    halo_set: set[str] = set()
+    precomputed = precomputed_halos or {}
+
+    needs_compute = [geoid for geoid in simulated_geoids if geoid not in precomputed]
+    lookup = spatial_lookup
+    if lookup is None and needs_compute and gdf_mapped is not None and not gdf_mapped.empty:
+        lookup = build_spillover_spatial_lookup(gdf_mapped)
+
     for geoid in simulated_geoids:
-        halo_info = compute_spillover_halo(
-            gdf_mapped,
-            geoid,
-            tract_modifications.get(geoid, []),
-            spatial_lookup=spatial_lookup,
-        )
+        cached_halo = precomputed.get(geoid)
+        if isinstance(cached_halo, dict) and "spillover_geoids" in cached_halo:
+            halo_info = cached_halo
+        else:
+            halo_info = compute_spillover_halo(
+                gdf_mapped,
+                geoid,
+                tract_modifications.get(geoid, []),
+                spatial_lookup=lookup,
+            )
         for neighbor in halo_info["spillover_geoids"]:
             if neighbor not in simulated_set:
                 halo_set.add(neighbor)
     return sorted(simulated_set), sorted(halo_set)
+
+
+def get_memoized_spillover_results(
+    session_state: MutableMapping[str, Any],
+    gdf_mapped: gpd.GeoDataFrame,
+    dataset_timestamp: str | None,
+    primary_geoid: str,
+    tract_modifications: Mapping[str, list[str]],
+    spatial_lookup: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Memoize active and multi-tract spillover computations in session_state.
+
+    Keyed by dataset load timestamp, primary_geoid, and a canonical tuple of
+    active tract modifications so unrelated widget interactions perform zero
+    redundant spatial queries and primary_geoid is never buffered twice.
+    """
+    primary_str = str(primary_geoid)
+    canonical_mods = tuple(
+        (str(geoid), tuple(mods))
+        for geoid, mods in sorted(tract_modifications.items(), key=lambda item: str(item[0]))
+        if mods
+    )
+    memo_key = (dataset_timestamp, primary_str, canonical_mods)
+
+    if (
+        session_state.get("_spillover_memo_key") == memo_key
+        and "_spillover_memo_value" in session_state
+    ):
+        return session_state["_spillover_memo_value"]
+
+    active_mods = list(tract_modifications.get(primary_str, []))
+    active_halo = compute_spillover_halo(
+        gdf_mapped,
+        primary_str,
+        active_mods,
+        spatial_lookup=spatial_lookup,
+    )
+    precomputed_halos = {primary_str: active_halo} if active_mods else None
+    all_simulated_geoids, all_spillover_geoids = compute_multi_tract_spillover(
+        gdf_mapped,
+        dict(tract_modifications),
+        spatial_lookup=spatial_lookup,
+        precomputed_halos=precomputed_halos,
+    )
+    result = (active_halo, all_simulated_geoids, all_spillover_geoids)
+    session_state["_spillover_memo_key"] = memo_key
+    session_state["_spillover_memo_value"] = result
+    return result
 
 
 def filter_counterfactual_tracts(
