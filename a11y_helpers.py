@@ -328,6 +328,24 @@ def get_a11y_css(theme: str = "dark") -> str:
             table.a11y-data-table tbody tr:nth-child(even) {
                 background-color: #f9fafb;
             }
+            .st-key-shareable_link_strip {
+                background-color: #ffffff;
+                border: 1px solid #6c757d;
+                border-radius: 8px;
+                padding: 12px 14px;
+                margin: 8px 0 12px 0;
+            }
+            .st-key-shareable_link_strip [data-testid="stCode"] {
+                background-color: #f9f9ff;
+                border: 1px solid #6c757d;
+                border-radius: 6px;
+            }
+            .st-key-shareable_link_strip pre {
+                background-color: #f9f9ff;
+                border: none;
+                overflow-wrap: anywhere;
+                word-break: break-word;
+            }
         </style>
         """
         )

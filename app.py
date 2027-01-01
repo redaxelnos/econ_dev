@@ -3,7 +3,6 @@ from __future__ import annotations
 import atexit
 import contextlib
 import hashlib
-import html
 import http.cookiejar
 import json
 import logging
@@ -2530,7 +2529,7 @@ def build_phase_timeline_chart(timeline_df: pd.DataFrame) -> alt.LayerChart:
         "Direct Permanent Jobs",
         "Indirect, Induced & Halo Jobs",
     ]
-    color_range = ["#0072B2", "#009E73", "#D55E00"]
+    color_range = ["#0072B2", "#007556", "#B34700"]
     dash_range = [[1, 0], [6, 3], [2, 2]]
     shape_range = ["circle", "square", "triangle-up"]
 
@@ -3965,158 +3964,48 @@ def _sync_scenario_query_params(encoded_params: dict[str, str]) -> None:
         logger.debug("Unable to sync st.query_params in current Streamlit context", exc_info=True)
 
 
+def _build_shareable_url(query_string: str) -> str:
+    """Resolve a full shareable URL from Streamlit request headers, falling back to query_string."""
+    qs = query_string or ""
+    try:
+        headers = getattr(getattr(st, "context", None), "headers", None)
+        if headers:
+            host = headers.get("X-Forwarded-Host") or headers.get("Host")
+            if host:
+                proto = headers.get("X-Forwarded-Proto")
+                if not proto:
+                    proto = (
+                        "http" if host.startswith(("localhost", "127.0.0.1", "[::1]")) else "https"
+                    )
+                path_suffix = f"/{qs}" if qs.startswith("?") else qs
+                return f"{proto}://{host}{path_suffix}"
+    except Exception:
+        logger.debug("Unable to read st.context.headers for shareable URL", exc_info=True)
+    return qs
+
+
 def _render_shareable_link_strip(
     query_string: str,
     truncated_warning: str | None = None,
 ) -> None:
-    """Render a read-only shareable URL strip with a Copy Shareable Link button."""
+    """Render a responsive native shareable URL container without a fixed-height iframe."""
     if truncated_warning:
         st.warning(truncated_warning)
 
-    qs_json = json.dumps(query_string or "")
-    qs_attr = html.escape(query_string or "", quote=True)
-    strip_html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<style>
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0;
-    padding: 2px 0;
-    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: transparent;
-  }}
-  .strip-card {{
-    background: #ffffff;
-    border: 1px solid #bec9c7;
-    border-radius: 8px;
-    padding: 12px 14px;
-  }}
-  .strip-row {{
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }}
-  .url-input {{
-    flex: 1;
-    min-width: 0;
-    background: #f9f9ff;
-    border: 1px solid #bec9c7;
-    border-radius: 6px;
-    padding: 8px 12px;
-    font-size: 13px;
-    color: #111c2d;
-    font-variant-numeric: tabular-nums;
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  }}
-  .url-input:focus {{
-    outline: 2px solid #004541;
-    outline-offset: 1px;
-  }}
-  .copy-btn {{
-    background: #0f5e59;
-    color: #ffffff;
-    border: none;
-    border-radius: 6px;
-    padding: 8px 14px;
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    white-space: nowrap;
-  }}
-  .copy-btn:hover {{
-    background: #004541;
-  }}
-  .copy-btn:focus-visible {{
-    outline: 2px solid #004541;
-    outline-offset: 2px;
-  }}
-  .strip-caption {{
-    margin: 8px 0 0 0;
-    font-size: 0.875rem;
-    color: #3f4947;
-  }}
-  .sr-only {{
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    border: 0;
-  }}
-</style>
-</head>
-<body>
-  <div class="strip-card">
-    <div class="strip-row">
-      <label class="sr-only" for="shareable-url">Shareable Scenario URL</label>
-      <input
-        id="shareable-url"
-        class="url-input"
-        type="text"
-        readonly
-        value="{qs_attr}"
-        aria-label="Shareable Scenario URL"
-      />
-      <button id="copy-link-btn" class="copy-btn" type="button">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-          <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-        </svg>
-        <span id="copy-link-label">Copy Shareable Link</span>
-      </button>
-    </div>
-    <p class="strip-caption">URL stays synced with your active region, tract, anchors, calibration overrides, and sensitivity toggle</p>
-    <span id="copy-status" class="sr-only" aria-live="polite"></span>
-  </div>
-  <script>
-    (function() {{
-      const qs = {qs_json};
-      const input = document.getElementById("shareable-url");
-      const btn = document.getElementById("copy-link-btn");
-      const label = document.getElementById("copy-link-label");
-      const status = document.getElementById("copy-status");
-      let shareUrl = qs;
-      try {{
-        if (window.parent && window.parent.location && window.parent.location.origin && window.parent.location.origin !== "null") {{
-          shareUrl = window.parent.location.origin + window.parent.location.pathname + qs;
-        }}
-      }} catch (e) {{
-        shareUrl = qs;
-      }}
-      input.value = shareUrl;
-      btn.addEventListener("click", function() {{
-        const done = function() {{
-          label.textContent = "Copied";
-          status.textContent = "Shareable scenario link copied to clipboard.";
-          setTimeout(function() {{
-            label.textContent = "Copy Shareable Link";
-            status.textContent = "";
-          }}, 1800);
-        }};
-        if (navigator.clipboard && navigator.clipboard.writeText) {{
-          navigator.clipboard.writeText(input.value).then(done).catch(function() {{
-            input.select();
-            document.execCommand("copy");
-            done();
-          }});
-        }} else {{
-          input.select();
-          document.execCommand("copy");
-          done();
-        }}
-      }});
-    }})();
-  </script>
-</body>
-</html>"""
-    components.html(strip_html, height=96, scrolling=False)
+    share_url = _build_shareable_url(query_string)
+    with st.container(key="shareable_link_strip"):
+        st.markdown("**Shareable Scenario URL**")
+        st.code(share_url, language=None, wrap_lines=True)
+        st.caption(
+            "URL stays synced with your active region, tract, anchors, calibration overrides, "
+            "and sensitivity toggle. Use the copy button on the code block above or select the "
+            "URL to copy."
+        )
+        share_live_region = mount_live_region(
+            "econ-share-link-status",
+            politeness="polite",
+        )
+        share_live_region.announce("Shareable scenario link synced and ready to copy.")
 
 
 def main() -> None:
@@ -5994,10 +5883,19 @@ def main() -> None:
                         render_heading(
                             "Sensitivity Band (0.8x / 1.0x / 1.2x)", level=3, visual_level=4
                         )
+                        local_sensitivity_df = build_sensitivity_summary_df(
+                            projection, focus="local"
+                        )
                         st.dataframe(
-                            build_sensitivity_summary_df(projection, focus="local"),
+                            local_sensitivity_df,
                             hide_index=True,
                             width="stretch",
+                        )
+                        render_accessible_table(
+                            local_sensitivity_df,
+                            caption="Local Host Impact Sensitivity Band (0.8x / 1.0x / 1.2x)",
+                            key_prefix="econ_local_sensitivity_table",
+                            empty_message="No local sensitivity metrics available.",
                         )
                 else:
                     render_heading(
@@ -6124,10 +6022,17 @@ def main() -> None:
                         render_heading(
                             "Sensitivity Band (0.8x / 1.0x / 1.2x)", level=3, visual_level=4
                         )
+                        halo_sensitivity_df = build_sensitivity_summary_df(projection, focus="halo")
                         st.dataframe(
-                            build_sensitivity_summary_df(projection, focus="halo"),
+                            halo_sensitivity_df,
                             hide_index=True,
                             width="stretch",
+                        )
+                        render_accessible_table(
+                            halo_sensitivity_df,
+                            caption="Regional Halo Impact Sensitivity Band (0.8x / 1.0x / 1.2x)",
+                            key_prefix="econ_halo_sensitivity_table",
+                            empty_message="No regional halo sensitivity metrics available.",
                         )
                 else:
                     render_heading("Regional Halo Spillover Breakdown", level=3, visual_level=4)
