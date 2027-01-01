@@ -180,6 +180,21 @@ jobs:
         run: |
           python -c "import a11y_helpers, app; assert '.a11y-sr-only' in a11y_helpers.get_a11y_css('light'); assert '.a11y-sr-only' in a11y_helpers.get_a11y_css('dark'); print('Startup import and a11y CSS smoke check passed')"
 
+      - name: Verify a11y_helpers.py parity checksum
+        run: |
+          python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          expected = Path("a11y_helpers.sha256").read_text(encoding="utf-8").strip().split()[0]
+          actual = hashlib.sha256(Path("a11y_helpers.py").read_bytes()).hexdigest()
+          assert actual == expected, (
+              f"a11y_helpers.py checksum mismatch: expected {expected}, got {actual}. "
+              "Sync a11y_helpers.py and a11y_helpers.sha256 across both econ_dev and national_grid_simulator."
+          )
+          print(f"a11y_helpers.py parity checksum verified ({actual})")
+          PY
+
       - name: Lint and format check with Ruff
         run: |
           ruff check .
