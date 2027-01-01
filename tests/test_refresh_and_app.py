@@ -187,6 +187,44 @@ def test_requirements_and_workflow_configured():
     assert "secrets.CENSUS_API_KEY" in wf
 
 
+def test_data_refresh_workflow_uses_github_app_token():
+    import re
+
+    import yaml
+
+    parsed_wf = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    job = parsed_wf["jobs"]["refresh-datasets"]
+    assert job["permissions"] == {"contents": "read"}
+
+    steps = job["steps"]
+    token_idx = next(
+        i
+        for i, step in enumerate(steps)
+        if str(step.get("uses", "")).startswith("actions/create-github-app-token@")
+    )
+    pr_idx = next(
+        i
+        for i, step in enumerate(steps)
+        if str(step.get("uses", "")).startswith("peter-evans/create-pull-request@")
+    )
+    assert token_idx < pr_idx
+
+    sha_pattern = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
+    token_step = steps[token_idx]
+    pr_step = steps[pr_idx]
+    assert sha_pattern.match(token_step["uses"])
+    assert token_step["id"] == "app-token"
+    assert token_step["with"]["client-id"] == "${{ vars.DATA_REFRESH_APP_ID }}"
+    assert token_step["with"]["private-key"] == "${{ secrets.DATA_REFRESH_APP_PRIVATE_KEY }}"
+    assert token_step["with"]["permission-contents"] == "write"
+    assert token_step["with"]["permission-pull-requests"] == "write"
+
+    assert pr_step["uses"] == (
+        "peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77"
+    )
+    assert pr_step["with"]["token"] == "${{ steps.app-token.outputs.token }}"
+
+
 def test_redact_secrets_masks_raw_encoded_and_query_keys():
     raw_key = "TEST_KEY_a&b+c/d=e f"
     msg = (
