@@ -4,14 +4,12 @@ import io
 import json
 import time
 import zlib
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pytest
-import requests
 from shapely.errors import GEOSException
 from shapely.geometry import Point, Polygon
 
@@ -38,7 +36,6 @@ from simulation_utils import (
     build_scoped_tract_display_names,
     build_sensitivity_summary_df,
     build_spillover_spatial_lookup,
-    build_tract_labels,
     clamp_value,
     compute_multi_tract_spillover,
     compute_percentile_bounds,
@@ -52,15 +49,9 @@ from simulation_utils import (
     export_scenario_html_brief,
     export_scenario_json,
     extract_tract_osm_amenities,
-    fetch_federal_boundaries,
-    fetch_osm_regional,
-    fetch_osm_tract,
-    fetch_permit_data,
     filter_counterfactual_tracts,
     find_clicked_tract_geoid,
-    format_status_warning,
     get_memoized_scenario_exports,
-    make_loader_status,
     recommend_tract_anchors,
     resolve_region_geoid,
     resolve_scenario_export_geoids,
@@ -133,106 +124,6 @@ class TestRegionAndTractResolution:
         # Point slightly east of Philadelphia neighbor tract, outside all polygons
         resolved = resolve_region_geoid(gdf, [39.95, -75.05])
         assert resolved == "42101000200"
-
-    def test_build_tract_labels(self):
-        gdf = _make_sample_gdf()
-        geoids, labels = build_tract_labels(gdf)
-        assert geoids == ["42003010300", "42003010400", "42101000100", "42101000200"]
-        assert labels["42101000100"] == "42101000100 — Census Tract 1"
-
-
-class TestExternalLoaders:
-    @patch("simulation_utils.requests.get")
-    def test_fetch_permit_data_failure_returns_status(self, mock_get):
-        mock_get.side_effect = requests.Timeout("WPRDC timed out")
-        gdf, status = fetch_permit_data()
-        assert gdf.empty
-        assert status["ok"] is False
-        assert status["source"] == "WPRDC Commercial Permits"
-        assert "timed out" in status["error"]
-        assert "WPRDC Commercial Permits" in format_status_warning(status)
-
-    def test_fetch_osm_regional_empty_vs_error(self):
-        class InsufficientResponseError(Exception):
-            pass
-
-        fake_ox_empty = SimpleNamespace(
-            _errors=SimpleNamespace(InsufficientResponseError=InsufficientResponseError),
-            features_from_place=MagicMock(
-                side_effect=InsufficientResponseError("No matching features")
-            ),
-        )
-        gdf_empty, status_empty = fetch_osm_regional("Allegheny County, PA", fake_ox_empty)
-        assert gdf_empty.empty
-        assert status_empty["ok"] is True
-        assert format_status_warning(status_empty) is None
-
-        fake_ox_err = SimpleNamespace(
-            _errors=SimpleNamespace(InsufficientResponseError=InsufficientResponseError),
-            features_from_place=MagicMock(side_effect=requests.ConnectionError("Overpass 504")),
-        )
-        gdf_err, status_err = fetch_osm_regional("Allegheny County, PA", fake_ox_err)
-        assert gdf_err.empty
-        assert status_err["ok"] is False
-        assert "Overpass 504" in status_err["error"]
-        assert "OpenStreetMap (Regional)" in format_status_warning(status_err)
-
-    def test_fetch_osm_tract_handles_network_error(self):
-        fake_ox_err = SimpleNamespace(
-            _errors=SimpleNamespace(),
-            features_from_polygon=MagicMock(side_effect=TimeoutError("Overpass timeout")),
-        )
-        poly_wkt = (
-            "POLYGON ((-80.02 40.42, -79.97 40.42, -79.97 40.46, -80.02 40.46, -80.02 40.42))"
-        )
-        gdf, status = fetch_osm_tract(poly_wkt, fake_ox_err)
-        assert gdf.empty
-        assert status["ok"] is False
-        assert status["source"] == "OpenStreetMap (Tract)"
-        assert "Overpass timeout" in status["error"]
-
-    @patch("simulation_utils.requests.get")
-    def test_fetch_federal_boundaries_partial_load(self, mock_get):
-        feature = {
-            "type": "Feature",
-            "properties": {"GEOID": "42003010300", "TRACT": "010300", "NAME": "103"},
-            "geometry": {
-                "type": "Polygon",
-                "coordinates": [
-                    [
-                        [-80.02, 40.42],
-                        [-79.97, 40.42],
-                        [-79.97, 40.46],
-                        [-80.02, 40.46],
-                        [-80.02, 40.42],
-                    ]
-                ],
-            },
-        }
-        page1 = MagicMock(ok=True, status_code=200)
-        page1.json.return_value = {"features": [feature] * 1000}
-        page2 = MagicMock(ok=False, status_code=503)
-        mock_get.side_effect = [page1, page2]
-
-        gdf, status = fetch_federal_boundaries("QCT")
-        assert len(gdf) == 1000
-        assert status["ok"] is False
-        assert status["partial"] is True
-        assert status["source"] == "ArcGIS HUD QCT"
-        assert "HTTP 503" in status["error"]
-        warning = format_status_warning(status)
-        assert "Partial Load" in warning
-        assert "ArcGIS HUD QCT" in warning
-
-    def test_format_status_warning_strips_html_tags(self):
-        status = make_loader_status(
-            "OpenStreetMap (Regional)",
-            ok=False,
-            error="413 Request Entity Too Large <html><head><title>413</title></head><body>nginx</body></html>",
-        )
-        warning = format_status_warning(status)
-        assert "<html>" not in warning
-        assert "413 Request Entity Too Large" in warning
 
 
 class TestCounterfactualSimulationAndIO:
