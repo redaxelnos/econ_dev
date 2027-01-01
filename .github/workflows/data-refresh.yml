@@ -57,6 +57,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Open Pull Request for snapshot and manifest updates
+        id: create-pr
         uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
         with:
           token: ${{ steps.app-token.outputs.token }}
@@ -68,3 +69,17 @@ jobs:
             Automated weekly refresh and verification of upstream Census LODES8, TIGER/Line, ACS, WPRDC, HUD ArcGIS, and OpenStreetMap Pennsylvania amenity datasets.
             Review updated snapshots and `data/data_manifest.json` before merging.
           delete-branch: true
+
+      - name: Emit actionable error annotation on pull request failure
+        if: ${{ failure() && (steps.app-token.outcome == 'failure' || steps.create-pr.outcome == 'failure') }}
+        run: |
+          echo "::error title=Pull request creation blocked::Automated pull request creation failed. Verify that GitHub App credentials (vars.DATA_REFRESH_APP_ID and secrets.DATA_REFRESH_APP_PRIVATE_KEY) are configured with contents:write and pull-requests:write, or if using GITHUB_TOKEN, enable 'Allow GitHub Actions to create and approve pull requests' under Settings -> Actions -> General -> Workflow permissions. Updated data files are uploaded as a fallback artifact on this workflow run."
+
+      - name: Upload updated data artifact on pull request failure
+        if: ${{ failure() && (steps.app-token.outcome == 'failure' || steps.create-pr.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: econ-dev-data-refresh-fallback
+          path: data/
+          retention-days: 7
+          if-no-files-found: warn
