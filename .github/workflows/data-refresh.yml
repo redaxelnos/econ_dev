@@ -56,6 +56,6 @@ jobs:
           branch: "automated/data-refresh"
           title: "chore(data): scheduled upstream data snapshot and manifest refresh"
           body: |
-            Automated weekly refresh and verification of upstream Census LODES8, TIGER/Line, ACS, WPRDC, and HUD ArcGIS datasets.
+            Automated weekly refresh and verification of upstream Census LODES8, TIGER/Line, ACS, WPRDC, HUD ArcGIS, and OpenStreetMap Pennsylvania amenity datasets.
             Review updated snapshots and `data/data_manifest.json` before merging.
           delete-branch: true

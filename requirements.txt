@@ -26,6 +26,8 @@ click==8.5.1
     # via
     #   streamlit
     #   uvicorn
+et-xmlfile==2.0.0
+    # via openpyxl
 ev-grid-shared @ git+https://github.com/redaxelnos/ev-grid-simulator.git@ac0020da8639f879468050d865a99d45285ea65c#subdirectory=packages/ev-grid-shared
     # via econ-dev (pyproject.toml)
 folium==1.0.0
@@ -73,6 +75,8 @@ numpy==2.4.6
     #   pyogrio
     #   shapely
     #   streamlit
+openpyxl==3.1.5
+    # via econ-dev (pyproject.toml)
 osmnx==2.1.2
     # via econ-dev (pyproject.toml)
 packaging==26.4
