@@ -490,6 +490,10 @@ def test_render_tract_industry_workforce_profile_renders_tables_and_empty_states
         assert mock_heading.call_count == 4
         assert mock_table.call_count == 3
         mock_list.assert_called_once()
+        single_bullets = mock_list.call_args.args[0]
+        assert all(
+            "B19013_001E" not in item and "B01003_001E" not in item for item in single_bullets
+        )
         mock_caption.assert_called_once()
         mock_info.assert_not_called()
 
@@ -537,9 +541,50 @@ def test_render_tract_industry_workforce_profile_renders_tables_and_empty_states
         assert "2 intersecting tracts" in mock_c_caption.call_args.args[0]
         bullets = mock_c_list.call_args.args[0]
         assert any("1 of 2 tracts verified, 1 excluded" in item for item in bullets)
+        assert all("B19013_001E" not in item and "B01003_001E" not in item for item in bullets)
         assert mock_c_table.call_count == 3
         assert "3-Mile Ring" in mock_c_table.call_args_list[0].kwargs["region_label"]
         mock_c_info.assert_not_called()
+
+
+def test_render_tract_industry_workforce_profile_legacy_snapshot_compact_fallback():
+    config = {"lodes_start_year": "2019", "lodes_end_year": "2024", "acs_year": "2024"}
+    legacy_11_col_row = {
+        "GEOID": "42003010300",
+        "NAME": "103",
+        "NAMELSAD": "Census Tract 103",
+        "baseline_jobs": 420,
+        "baseline_high_wage_jobs": 180,
+        "start_jobs": 390,
+        "start_high_wage_jobs": 150,
+        "job_growth": 30,
+        "high_wage_growth": 30,
+        "median_home_value": 245000.0,
+    }
+    with (
+        patch.object(app, "render_heading") as mock_heading,
+        patch.object(app, "render_semantic_list") as mock_list,
+        patch.object(app, "render_accessible_table") as mock_table,
+        patch.object(app.st, "caption") as mock_caption,
+        patch.object(app.st, "info") as mock_info,
+    ):
+        profile = app.render_tract_industry_workforce_profile(
+            legacy_11_col_row, config, "42003010300"
+        )
+
+    assert profile["has_naics_data"] is False
+    assert profile["has_earnings_data"] is False
+    assert profile["has_education_data"] is False
+    assert mock_heading.call_count == 1
+    mock_caption.assert_called_once()
+    mock_table.assert_not_called()
+    mock_list.assert_called_once()
+    bullets = mock_list.call_args.args[0]
+    assert all("B19013_001E" not in item and "B01003_001E" not in item for item in bullets)
+    assert all("not loaded" not in item.lower() for item in bullets)
+    assert mock_info.call_count == 1
+    banner_msg = mock_info.call_args.args[0]
+    assert "scripts/refresh_data.py" in banner_msg
 
 
 def test_main_download_buttons_defer_exports_via_callables():
@@ -713,10 +758,12 @@ def test_cached_rollups_and_deferred_download_loaders_reuse_shortlist():
         assert mock_ts_shortlist.call_count == 0
 
         # 2. Tab 5 county summary rollup runs once and is cached on repeated calls
+        membership_digest = app._build_tract_membership_digest(scored)
         county_a = app.get_cached_county_summary_dataframe(
             scored,
             screener_cache_key=cache_key,
             data_vintage_sig=vintage_sig,
+            tract_membership_digest=membership_digest,
             table_search="",
             sort_col="suitability_score",
             sort_ascending=False,
@@ -725,6 +772,7 @@ def test_cached_rollups_and_deferred_download_loaders_reuse_shortlist():
             scored,
             screener_cache_key=cache_key,
             data_vintage_sig=vintage_sig,
+            tract_membership_digest=membership_digest,
             table_search="",
             sort_col="suitability_score",
             sort_ascending=False,
@@ -961,3 +1009,372 @@ def test_impact_tabs_use_halo_scope_and_omit_duplicate_dataframes():
                 )
 
     assert found_prefixes == target_prefixes
+def test_build_tract_membership_digest_determinism_order_and_fallbacks():
+    df_a = pd.DataFrame({"GEOID": ["42003010100", "42101020100"]})
+    df_a_copy = pd.DataFrame({"GEOID": ["42003010100", "42101020100"]})
+    df_reordered = pd.DataFrame({"GEOID": ["42101020100", "42003010100"]})
+    df_subset = pd.DataFrame({"GEOID": ["42003010100"]})
+
+    digest_a = app._build_tract_membership_digest(df_a)
+    assert len(digest_a) == 16
+    assert digest_a == app._build_tract_membership_digest(df_a_copy)
+    assert digest_a != app._build_tract_membership_digest(df_reordered)
+    assert digest_a != app._build_tract_membership_digest(df_subset)
+
+    # Empty and None inputs return a consistent deterministic digest without raising
+    empty_digest = app._build_tract_membership_digest(pd.DataFrame())
+    assert empty_digest == app._build_tract_membership_digest(None)
+    assert empty_digest == app._build_tract_membership_digest(pd.DataFrame(columns=["GEOID"]))
+    assert empty_digest != digest_a
+
+    # Index fallback when GEOID column is absent
+    idx_df_1 = pd.DataFrame({"job_growth": [10, 20]}, index=["row_a", "row_b"])
+    idx_df_2 = pd.DataFrame({"job_growth": [10, 20]}, index=["row_b", "row_a"])
+    idx_digest_1 = app._build_tract_membership_digest(idx_df_1)
+    assert idx_digest_1 == app._build_tract_membership_digest(idx_df_1.copy())
+    assert idx_digest_1 != app._build_tract_membership_digest(idx_df_2)
+    assert idx_digest_1 != empty_digest
+
+
+def test_rollup_caches_invalidate_across_subsets_and_preserve_screener_and_vintage_keys():
+    import tract_screener as ts
+
+    app.get_cached_shortlist_dataframe.clear()
+    app.get_cached_county_summary_dataframe.clear()
+
+    base_df = pd.DataFrame(
+        [
+            {
+                "GEOID": "42003010100",
+                "COUNTYFP": "003",
+                "county_name": "Allegheny County",
+                "tract_display_name": "Census Tract 101, Allegheny County",
+                "job_growth": 150.0,
+                "high_wage_growth": 100.0,
+                "baseline_jobs": 600.0,
+                "median_home_value": 210000.0,
+                "home_value_display": "$210,000",
+                "Investment_Rating": "High Opportunity Hub",
+                "is_qct": False,
+                "is_oz": False,
+                "is_high_opp": True,
+                "is_high_risk": False,
+            },
+            {
+                "GEOID": "42101020100",
+                "COUNTYFP": "101",
+                "county_name": "Philadelphia County",
+                "tract_display_name": "Census Tract 201, Philadelphia County",
+                "job_growth": -45.0,
+                "high_wage_growth": -25.0,
+                "baseline_jobs": 140.0,
+                "median_home_value": 120000.0,
+                "home_value_display": "$120,000",
+                "Investment_Rating": "High-Risk / Caution",
+                "is_qct": True,
+                "is_oz": True,
+                "is_high_opp": False,
+                "is_high_risk": True,
+            },
+            {
+                "GEOID": "42029030100",
+                "COUNTYFP": "029",
+                "county_name": "Chester County",
+                "tract_display_name": "Census Tract 301, Chester County",
+                "job_growth": 60.0,
+                "high_wage_growth": 40.0,
+                "baseline_jobs": 400.0,
+                "median_home_value": 340000.0,
+                "home_value_display": "$340,000",
+                "Investment_Rating": "Standard / Stable",
+                "is_qct": False,
+                "is_oz": False,
+                "is_high_opp": False,
+                "is_high_risk": False,
+            },
+        ]
+    )
+    scored_all = ts.score_and_rank_tracts(base_df).sort_values("suitability_rank")
+    scored_disadvantaged = scored_all[scored_all["is_qct"]].copy()
+    empty_df = scored_all.iloc[0:0].copy()
+
+    same_screener_key = "same-screener-key"
+    same_vintage_sig = "same-vintage-sig"
+
+    # 1. Warm caches with Baseline View (3 tracts across 3 counties)
+    all_shortlist = app.get_cached_shortlist_dataframe(
+        scored_all,
+        screener_cache_key=same_screener_key,
+        data_vintage_sig=same_vintage_sig,
+        tract_membership_digest=app._build_tract_membership_digest(scored_all),
+    )
+    all_county = app.get_cached_county_summary_dataframe(
+        scored_all,
+        screener_cache_key=same_screener_key,
+        data_vintage_sig=same_vintage_sig,
+        tract_membership_digest=app._build_tract_membership_digest(scored_all),
+    )
+    assert len(all_shortlist) == 3
+    assert int(all_county["shortlisted_tracts"].sum()) == 3
+
+    # 2. Switch to filtered subset with identical screener_cache_key & data_vintage_sig
+    sub_shortlist = app.get_cached_shortlist_dataframe(
+        scored_disadvantaged,
+        screener_cache_key=same_screener_key,
+        data_vintage_sig=same_vintage_sig,
+        tract_membership_digest=app._build_tract_membership_digest(scored_disadvantaged),
+    )
+    sub_county = app.get_cached_county_summary_dataframe(
+        scored_disadvantaged,
+        screener_cache_key=same_screener_key,
+        data_vintage_sig=same_vintage_sig,
+        tract_membership_digest=app._build_tract_membership_digest(scored_disadvantaged),
+    )
+    assert len(sub_shortlist) == 1
+    assert list(sub_shortlist["GEOID"]) == ["42101020100"]
+    assert len(sub_county) == 1
+    assert list(sub_county["county_name"]) == ["Philadelphia County"]
+    assert int(sub_county["shortlisted_tracts"].sum()) == 1
+
+    # 3. Empty filtered DataFrame returns empty results, never stale cached rows
+    empty_shortlist = app.get_cached_shortlist_dataframe(
+        empty_df,
+        screener_cache_key=same_screener_key,
+        data_vintage_sig=same_vintage_sig,
+        tract_membership_digest=app._build_tract_membership_digest(empty_df),
+    )
+    empty_county = app.get_cached_county_summary_dataframe(
+        empty_df,
+        screener_cache_key=same_screener_key,
+        data_vintage_sig=same_vintage_sig,
+        tract_membership_digest=app._build_tract_membership_digest(empty_df),
+    )
+    assert empty_shortlist.empty
+    assert empty_county.empty
+
+    # 4. Changing screener_cache_key or data_vintage_sig with identical tract membership still misses cache
+    sub_digest = app._build_tract_membership_digest(scored_disadvantaged)
+    with patch.object(
+        app, "build_shortlist_dataframe", wraps=ts.build_shortlist_dataframe
+    ) as mock_shortlist:
+        app.get_cached_shortlist_dataframe(
+            scored_disadvantaged,
+            screener_cache_key=same_screener_key,
+            data_vintage_sig=same_vintage_sig,
+            tract_membership_digest=sub_digest,
+        )
+        assert mock_shortlist.call_count == 0  # Cache hit
+
+        app.get_cached_shortlist_dataframe(
+            scored_disadvantaged,
+            screener_cache_key="updated-weights-key",
+            data_vintage_sig=same_vintage_sig,
+            tract_membership_digest=sub_digest,
+        )
+        assert mock_shortlist.call_count == 1  # Invalidated by screener_cache_key
+
+        app.get_cached_shortlist_dataframe(
+            scored_disadvantaged,
+            screener_cache_key="updated-weights-key",
+            data_vintage_sig="refreshed-vintage-sig",
+            tract_membership_digest=sub_digest,
+        )
+        assert mock_shortlist.call_count == 2  # Invalidated by data_vintage_sig
+
+
+def test_deferred_exports_and_tab5_reflect_filtered_subset_after_baseline_cache_warm():
+    import io
+    import zipfile
+
+    import openpyxl
+
+    import tract_screener as ts
+
+    app.get_cached_shortlist_dataframe.clear()
+    app.get_cached_county_summary_dataframe.clear()
+
+    base_df = pd.DataFrame(
+        [
+            {
+                "GEOID": "42003010100",
+                "COUNTYFP": "003",
+                "county_name": "Allegheny County",
+                "tract_display_name": "Census Tract 101, Allegheny County",
+                "job_growth": 180.0,
+                "high_wage_growth": 110.0,
+                "baseline_jobs": 700.0,
+                "median_home_value": 220000.0,
+                "home_value_display": "$220,000",
+                "Investment_Rating": "High Opportunity Hub",
+                "is_qct": False,
+                "is_oz": False,
+                "is_high_opp": True,
+                "is_high_risk": False,
+            },
+            {
+                "GEOID": "42101020100",
+                "COUNTYFP": "101",
+                "county_name": "Philadelphia County",
+                "tract_display_name": "Census Tract 201, Philadelphia County",
+                "job_growth": -35.0,
+                "high_wage_growth": -15.0,
+                "baseline_jobs": 160.0,
+                "median_home_value": 130000.0,
+                "home_value_display": "$130,000",
+                "Investment_Rating": "High-Risk / Caution",
+                "is_qct": True,
+                "is_oz": True,
+                "is_high_opp": False,
+                "is_high_risk": True,
+            },
+            {
+                "GEOID": "42045040100",
+                "COUNTYFP": "045",
+                "county_name": "Delaware County",
+                "tract_display_name": "Census Tract 401, Delaware County",
+                "job_growth": 45.0,
+                "high_wage_growth": 25.0,
+                "baseline_jobs": 350.0,
+                "median_home_value": 260000.0,
+                "home_value_display": "$260,000",
+                "Investment_Rating": "Standard / Stable",
+                "is_qct": False,
+                "is_oz": False,
+                "is_high_opp": False,
+                "is_high_risk": False,
+            },
+        ]
+    )
+    baseline_tracts = ts.score_and_rank_tracts(base_df).sort_values("suitability_rank")
+    filtered_tracts = baseline_tracts[baseline_tracts["is_qct"]].copy()
+
+    data_config = app.build_data_config()
+    load_timestamps = {"census": "2027-01-01 00:00 UTC"}
+    vintage_sig = app._build_export_data_vintage_signature(data_config, load_timestamps)
+    vintages = {"lodes8": "2018-2023"}
+    same_screener_key = "unchanged-screener-key"
+
+    # 1. Warm rollup caches with Baseline View (3 tracts)
+    baseline_county = app.get_cached_county_summary_dataframe(
+        baseline_tracts,
+        screener_cache_key=same_screener_key,
+        data_vintage_sig=vintage_sig,
+        tract_membership_digest=app._build_tract_membership_digest(baseline_tracts),
+        table_search="",
+        sort_col="suitability_score",
+        sort_ascending=False,
+    )
+    assert int(baseline_county["shortlisted_tracts"].sum()) == 3
+
+    # 2. Switch map objective to Severely Disadvantaged (1 tract) under the same screener_cache_key
+    filter_summary = "Region: Statewide | Objective: Severely Disadvantaged | 1 tracts"
+    xlsx_loader = app._make_decision_pack_xlsx_loader(
+        filtered_tracts,
+        screener_cache_key=same_screener_key,
+        data_vintage_sig=vintage_sig,
+        table_search="",
+        sort_col="suitability_score",
+        sort_ascending=False,
+        active_filters_summary=filter_summary,
+        data_vintages=vintages,
+    )
+    zip_loader = app._make_decision_pack_zip_loader(
+        filtered_tracts,
+        screener_cache_key=same_screener_key,
+        data_vintage_sig=vintage_sig,
+        table_search="",
+        sort_col="suitability_score",
+        sort_ascending=False,
+        active_filters_summary=filter_summary,
+        data_vintages=vintages,
+    )
+    csv_loader = app._make_shortlist_csv_loader(
+        filtered_tracts,
+        screener_cache_key=same_screener_key,
+        data_vintage_sig=vintage_sig,
+        table_search="",
+        sort_col="suitability_score",
+        sort_ascending=False,
+    )
+    county_csv_loader = app._make_county_summary_csv_loader(
+        filtered_tracts,
+        screener_cache_key=same_screener_key,
+        data_vintage_sig=vintage_sig,
+        table_search="",
+        sort_col="suitability_score",
+        sort_ascending=False,
+    )
+
+    xlsx_bytes = xlsx_loader()
+    zip_bytes = zip_loader()
+    csv_bytes = csv_loader()
+    county_csv_bytes = county_csv_loader()
+
+    # Verify Decision Pack .xlsx Executive_Overview A2 matches Screened_Tracts row count
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=False)
+    overview_a2 = str(wb["Executive_Overview"]["A2"].value)
+    assert "1 tracts" in overview_a2
+    ws_tracts = wb["Screened_Tracts"]
+    tract_data_rows = ws_tracts.max_row - 1  # Exclude header row
+    assert tract_data_rows == len(filtered_tracts) == 1
+    ws_county = wb["County_Action_Summary"]
+    # Header row + 1 county row + TOTAL row = 3 rows
+    assert ws_county.max_row == 3
+
+    # Verify Clean Tract CSV, County Summary CSV, and ZIP contents match filtered subset
+    shortlist_csv_df = pd.read_csv(io.BytesIO(csv_bytes), dtype={"GEOID": str})
+    county_csv_df = pd.read_csv(io.BytesIO(county_csv_bytes))
+    assert list(shortlist_csv_df["GEOID"]) == ["42101020100"]
+    assert list(county_csv_df["county_name"]) == ["Philadelphia County"]
+    assert int(county_csv_df["shortlisted_tracts"].sum()) == 1
+
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        assert zf.read("pa_screened_tract_shortlist_clean.csv") == csv_bytes
+        assert zf.read("pa_county_action_summary.csv") == county_csv_bytes
+
+    # 3. Verify render_data_and_score_guide_tab updates county summary when filtered_tracts changes
+    acs_result = {"status": "live", "vintage": "2023", "source": "Census ACS"}
+    cols_mock = [MagicMock() for _ in range(4)]
+    rendered_dfs: list[pd.DataFrame] = []
+
+    with (
+        patch.object(app, "render_heading"),
+        patch.object(app.st, "markdown"),
+        patch.object(app.st, "columns", return_value=cols_mock),
+        patch.object(app.st, "info"),
+        patch.object(app.st, "caption"),
+        patch.object(
+            app.st, "dataframe", side_effect=lambda df, **kwargs: rendered_dfs.append(df.copy())
+        ),
+    ):
+        app.render_data_and_score_guide_tab(
+            filtered_tracts=baseline_tracts,
+            gdf_mapped=baseline_tracts,
+            data_config=data_config,
+            load_timestamps=load_timestamps,
+            acs_result=acs_result,
+            layer_statuses={},
+            screener_weights=ts.DEFAULT_WEIGHTS,
+            screener_directions=ts.DEFAULT_DIRECTIONS,
+            screener_cache_key=same_screener_key,
+        )
+        baseline_county_tables = [df for df in rendered_dfs if "shortlisted_tracts" in df.columns]
+        assert len(baseline_county_tables) == 1
+        assert int(baseline_county_tables[0]["shortlisted_tracts"].sum()) == len(baseline_tracts)
+
+        rendered_dfs.clear()
+        app.render_data_and_score_guide_tab(
+            filtered_tracts=filtered_tracts,
+            gdf_mapped=baseline_tracts,
+            data_config=data_config,
+            load_timestamps=load_timestamps,
+            acs_result=acs_result,
+            layer_statuses={},
+            screener_weights=ts.DEFAULT_WEIGHTS,
+            screener_directions=ts.DEFAULT_DIRECTIONS,
+            screener_cache_key=same_screener_key,
+        )
+        filtered_county_tables = [df for df in rendered_dfs if "shortlisted_tracts" in df.columns]
+        assert len(filtered_county_tables) == 1
+        assert int(filtered_county_tables[0]["shortlisted_tracts"].sum()) == len(filtered_tracts)
+        assert list(filtered_county_tables[0]["county_name"]) == ["Philadelphia County"]

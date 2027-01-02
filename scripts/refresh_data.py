@@ -1071,9 +1071,14 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
 
     acs_valid_count = int(gdf_tracts["median_home_value"].notna().sum())
     acs_suppressed_count = int(gdf_tracts["median_home_value"].isna().sum())
+    income_valid_count = int(gdf_tracts["median_household_income"].notna().sum())
+    income_suppressed_count = int(gdf_tracts["median_household_income"].isna().sum())
+    population_valid_count = int(gdf_tracts["total_population"].notna().sum())
+    population_suppressed_count = int(gdf_tracts["total_population"].isna().sum())
 
     manifest: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "has_expanded_profile": True,
         "snapshot_id": snapshot_id,
         "refreshed_at_utc": refreshed_at_utc,
         "geometry_simplify_tolerance": SIMPLIFY_TOLERANCE,
@@ -1086,6 +1091,8 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
                 "source_agency": "U.S. Census Bureau (LEHD)",
                 "upstream_endpoint": lodes_endpoint,
                 "record_count": len(df_jobs),
+                "has_expanded_profile_columns": True,
+                "expanded_profile_column_count": len(EXPANDED_PROFILE_COLUMNS),
                 "refreshed_at_utc": refreshed_at_utc,
                 "file": tracts_filename,
             },
@@ -1107,6 +1114,10 @@ def build_and_write_snapshots(output_dir: Path, api_key: str | None = None) -> d
                 "record_count": len(df_acs),
                 "valid_value_count": acs_valid_count,
                 "suppressed_count": acs_suppressed_count,
+                "income_valid_value_count": income_valid_count,
+                "income_suppressed_count": income_suppressed_count,
+                "population_valid_value_count": population_valid_count,
+                "population_suppressed_count": population_suppressed_count,
                 "refreshed_at_utc": refreshed_at_utc,
                 "file": tracts_filename,
             },
