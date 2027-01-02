@@ -6243,7 +6243,7 @@ def main() -> None:
                     )
 
                 # Regional Halo Economic Indicators & 4-Tier Fiscal Impact
-                halo_econ_ind_df = build_economic_indicator_summary_df(projection, scope="halo")
+                halo_econ_ind_df = build_economic_indicator_summary_df(projection)
                 halo_fiscal_df = build_fiscal_impact_summary_df(projection)
                 halo_fiscal_chart_df = halo_fiscal_df.loc[
                     ["Federal", "State", "County", "Municipal"],
