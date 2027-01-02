@@ -513,6 +513,34 @@ def test_render_tract_industry_workforce_profile_renders_tables_and_empty_states
         mock_table_empty.assert_not_called()
         assert mock_info_empty.call_count == 3
 
+    catchment_profile = app.build_catchment_industry_workforce_profile(
+        pd.DataFrame([valid_row, zero_row]),
+        lodes_start_year="2019",
+        lodes_end_year="2024",
+        acs_year="2024",
+        scope_label="3-Mile Ring",
+        radius_miles=3,
+    )
+    with (
+        patch.object(app, "render_heading") as mock_c_heading,
+        patch.object(app, "render_semantic_list") as mock_c_list,
+        patch.object(app, "render_accessible_table") as mock_c_table,
+        patch.object(app.st, "caption") as mock_c_caption,
+        patch.object(app.st, "info") as mock_c_info,
+    ):
+        rendered_catchment = app.render_tract_industry_workforce_profile(
+            valid_row, config, "42003010300", profile=catchment_profile
+        )
+        assert rendered_catchment["is_catchment"] is True
+        assert rendered_catchment["tract_count"] == 2
+        assert "3-Mile Ring" in mock_c_heading.call_args_list[0].args[0]
+        assert "2 intersecting tracts" in mock_c_caption.call_args.args[0]
+        bullets = mock_c_list.call_args.args[0]
+        assert any("1 of 2 tracts verified, 1 excluded" in item for item in bullets)
+        assert mock_c_table.call_count == 3
+        assert "3-Mile Ring" in mock_c_table.call_args_list[0].kwargs["region_label"]
+        mock_c_info.assert_not_called()
+
 
 def test_main_download_buttons_defer_exports_via_callables():
     """Ensure main() never eagerly calls Excel/CSV export serializers on rerun."""

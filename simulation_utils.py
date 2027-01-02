@@ -809,6 +809,122 @@ def build_permit_heatmap_points(
     return [[lat, lng, cost] for lat, lng, cost in zip(lats, lngs, costs, strict=False)]
 
 
+TRADE_AREA_SCOPE_OPTIONS: tuple[str, ...] = (
+    "Selected Tract",
+    "1-Mile Ring",
+    "3-Mile Ring",
+    "5-Mile Ring",
+)
+TRADE_AREA_RING_RADIUS_METERS: dict[str, float] = {
+    "1-Mile Ring": 1609.34,
+    "3-Mile Ring": 4828.03,
+    "5-Mile Ring": 8046.72,
+}
+TRADE_AREA_RING_RADIUS_MILES: dict[str, int] = {
+    "1-Mile Ring": 1,
+    "3-Mile Ring": 3,
+    "5-Mile Ring": 5,
+}
+
+
+def compute_trade_area_catchment(
+    gdf_mapped: gpd.GeoDataFrame | None,
+    primary_geoid: str,
+    scope_label: str = "Selected Tract",
+    spatial_lookup: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute baseline trade-area ring geometry and intersecting tract GEOIDs via STRtree.
+
+    Independent of anchor deployment and spillover halos so planners can inspect 1-, 3-,
+    and 5-mile catchments around any candidate tract before deploying an anchor.
+    """
+    primary_geoid_str = str(primary_geoid)
+    normalized_scope = scope_label if scope_label in TRADE_AREA_SCOPE_OPTIONS else "Selected Tract"
+    radius_m = float(TRADE_AREA_RING_RADIUS_METERS.get(normalized_scope, 0.0))
+    radius_miles = int(TRADE_AREA_RING_RADIUS_MILES.get(normalized_scope, 0))
+    is_ring = radius_m > 0.0
+
+    result: dict[str, Any] = {
+        "scope_label": normalized_scope,
+        "is_ring": is_ring,
+        "radius_miles": radius_miles,
+        "radius_m": radius_m,
+        "ring_geometry": None,
+        "intersecting_geoids": [],
+        "neighbor_geoids": [],
+        "tract_count": 0,
+        "error": None,
+    }
+    if gdf_mapped is None or gdf_mapped.empty:
+        return result
+
+    lookup = (
+        spatial_lookup if spatial_lookup is not None else build_spillover_spatial_lookup(gdf_mapped)
+    )
+    geoid_to_pos: dict[str, int] = lookup["geoid_to_pos"]
+    geoid_values: list[str] = lookup["geoid_values"]
+    sindex = lookup["sindex"]
+
+    primary_pos = geoid_to_pos.get(primary_geoid_str)
+    if primary_pos is None:
+        return result
+
+    if not is_ring:
+        result.update(
+            {
+                "intersecting_geoids": [primary_geoid_str],
+                "neighbor_geoids": [],
+                "tract_count": 1,
+            }
+        )
+        return result
+
+    active_tract_geom = gdf_mapped.iloc[[primary_pos]]
+    try:
+        if active_tract_geom.crs is None:
+            active_tract_geom = active_tract_geom.set_crs(epsg=4326)
+        target_geom_3857 = active_tract_geom.to_crs(epsg=3857).geometry.iloc[0]
+        ring_geom_4326 = (
+            gpd.GeoSeries([target_geom_3857], crs="EPSG:3857")
+            .buffer(radius_m)
+            .to_crs(epsg=4326)
+            .iloc[0]
+        )
+        if sindex is None:
+            intersecting_geoids = [primary_geoid_str]
+        else:
+            matched_positions = sindex.query(ring_geom_4326, predicate="intersects")
+            ordered = [geoid_values[pos] for pos in sorted(int(pos) for pos in matched_positions)]
+            if primary_geoid_str not in ordered:
+                ordered.insert(0, primary_geoid_str)
+            intersecting_geoids = list(dict.fromkeys(ordered))
+
+        neighbor_geoids = [g for g in intersecting_geoids if g != primary_geoid_str]
+        result.update(
+            {
+                "ring_geometry": ring_geom_4326,
+                "intersecting_geoids": intersecting_geoids,
+                "neighbor_geoids": neighbor_geoids,
+                "tract_count": len(intersecting_geoids),
+                "error": None,
+            }
+        )
+    except (GEOSException, ValueError, RuntimeError, AttributeError, TypeError) as exc:
+        result.update(
+            {
+                "ring_geometry": None,
+                "intersecting_geoids": [primary_geoid_str],
+                "neighbor_geoids": [],
+                "tract_count": 1,
+                "error": (
+                    "Unable to compute the trade-area catchment ring for the selected tract geometry "
+                    f"({exc.__class__.__name__}). Showing selected tract only."
+                ),
+            }
+        )
+    return result
+
+
 def compute_spillover_halo(
     gdf_mapped: gpd.GeoDataFrame,
     primary_geoid: str,

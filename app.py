@@ -50,6 +50,7 @@ from lodes_aggregation import (
     EXPANDED_PROFILE_COLUMNS,
     EXPANDED_WAC_COLUMNS,
     aggregate_wac_chunks,
+    build_catchment_industry_workforce_profile,
     build_tract_industry_workforce_profile,
     build_xwalk_map,
 )
@@ -70,6 +71,7 @@ from simulation_utils import (
     FEATURE_OPTIONS,
     IO_MATRIX,
     OSM_TAGS,
+    TRADE_AREA_SCOPE_OPTIONS,
     URL_STATE_PARAM_KEYS,
     apply_recommended_anchor,
     build_economic_indicator_summary_df,
@@ -86,6 +88,7 @@ from simulation_utils import (
     compute_preset_baseline_totals,
     compute_sensitivity_band,
     compute_tract_io_projection,
+    compute_trade_area_catchment,
     decode_scenario_url_state,
     encode_scenario_url_state,
     filter_counterfactual_tracts,
@@ -1368,23 +1371,41 @@ def _query_osmnx_with_mirrors(
     ) from last_exc
 
 
+def _select_osm_infra_subset(
+    tract_infra: gpd.GeoDataFrame | None,
+    active_geom: Any,
+    primary_geoid: str | None = None,
+    catchment_geom: Any = None,
+) -> gpd.GeoDataFrame | None:
+    """Return the OSM infrastructure subset for either a trade-area ring or a single tract."""
+    if tract_infra is None or tract_infra.empty:
+        return None
+    if catchment_geom is not None and not getattr(catchment_geom, "is_empty", False):
+        return _spatial_intersect_subset(tract_infra, catchment_geom)
+    if active_geom is None:
+        return None
+    if primary_geoid and "GEOID" in tract_infra.columns:
+        geoid_matches = tract_infra[tract_infra["GEOID"].astype(str) == str(primary_geoid)]
+        if not geoid_matches.empty:
+            return geoid_matches
+    return _spatial_intersect_subset(tract_infra, active_geom)
+
+
 def detect_tract_osm_features(
     tract_infra: gpd.GeoDataFrame | None,
     active_geom: Any,
     primary_geoid: str | None = None,
+    catchment_geom: Any = None,
 ) -> list[str]:
-    """Return sorted human-readable OSM amenity/shop/healthcare labels intersecting a tract."""
-    if tract_infra is None or tract_infra.empty or active_geom is None:
+    """Return sorted human-readable OSM amenity/shop/healthcare labels intersecting a tract or ring."""
+    local_infra = _select_osm_infra_subset(
+        tract_infra,
+        active_geom,
+        primary_geoid=primary_geoid,
+        catchment_geom=catchment_geom,
+    )
+    if local_infra is None or local_infra.empty:
         return []
-
-    if primary_geoid and "GEOID" in tract_infra.columns:
-        geoid_matches = tract_infra[tract_infra["GEOID"].astype(str) == str(primary_geoid)]
-        if not geoid_matches.empty:
-            local_infra = geoid_matches
-        else:
-            local_infra = _spatial_intersect_subset(tract_infra, active_geom)
-    else:
-        local_infra = _spatial_intersect_subset(tract_infra, active_geom)
 
     detected: set[str] = set()
     tag_cols = [c for c in ("amenity", "healthcare", "shop") if c in local_infra.columns]
@@ -1394,6 +1415,40 @@ def detect_tract_osm_features(
             if val_str:
                 detected.add(val_str.replace("_", " ").title())
     return sorted(detected)
+
+
+def count_tract_osm_features(
+    tract_infra: gpd.GeoDataFrame | None,
+    active_geom: Any,
+    primary_geoid: str | None = None,
+    catchment_geom: Any = None,
+) -> list[tuple[str, int]]:
+    """Return (label, count) pairs for OSM amenities intersecting a tract or trade-area ring."""
+    local_infra = _select_osm_infra_subset(
+        tract_infra,
+        active_geom,
+        primary_geoid=primary_geoid,
+        catchment_geom=catchment_geom,
+    )
+    if local_infra is None or local_infra.empty:
+        return []
+
+    tag_cols = [c for c in ("amenity", "healthcare", "shop") if c in local_infra.columns]
+    if not tag_cols:
+        return []
+
+    counts: dict[str, int] = {}
+    col_lists = [local_infra[col].tolist() for col in tag_cols]
+    for row_vals in zip(*col_lists, strict=False):
+        row_labels: set[str] = set()
+        for val in row_vals:
+            if pd.notna(val):
+                val_str = str(val).strip()
+                if val_str:
+                    row_labels.add(val_str.replace("_", " ").title())
+        for label in row_labels:
+            counts[label] = counts.get(label, 0) + 1
+    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
 
 
 def _spatial_intersect_subset(
@@ -3571,41 +3626,122 @@ def _render_shareable_link_strip(
         share_live_region.announce("Shareable scenario link synced and ready to copy.")
 
 
+def _add_trade_area_ring_layer(
+    map_obj: folium.Map,
+    trade_area_catchment: Mapping[str, Any],
+) -> bool:
+    """Add the active trade-area distance ring boundary to a Folium map."""
+    ring_geom = trade_area_catchment.get("ring_geometry")
+    if not trade_area_catchment.get("is_ring") or ring_geom is None:
+        return False
+
+    scope_label = str(trade_area_catchment.get("scope_label", "Trade-Area Ring"))
+    tract_count = int(trade_area_catchment.get("tract_count", 0))
+    ring_geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {
+                    "scope": scope_label,
+                    "tract_count": tract_count,
+                },
+                "geometry": ring_geom.__geo_interface__,
+            }
+        ],
+    }
+    folium.GeoJson(
+        ring_geojson,
+        name=f"{scope_label} Trade Area ({tract_count} tracts)",
+        style_function=lambda _feat: {
+            "color": "#00685F",
+            "weight": 3.0,
+            "dashArray": "8, 5",
+            "fillColor": "#00685F",
+            "fillOpacity": 0.06,
+        },
+        interactive=False,
+    ).add_to(map_obj)
+    return True
+
+
 def render_tract_industry_workforce_profile(
     row_data: pd.Series | dict[str, Any],
     data_config: dict[str, Any],
     geoid: str,
+    profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Render accessible Industry & Workforce Profile inside the Tract Inspector."""
     lodes_start = str(data_config.get("lodes_start_year", "2019"))
     lodes_end = str(data_config.get("lodes_end_year", "2024"))
     acs_year = str(data_config.get("acs_year", "2024"))
 
-    profile = build_tract_industry_workforce_profile(
-        row_data,
-        lodes_start_year=lodes_start,
-        lodes_end_year=lodes_end,
-        acs_year=acs_year,
-    )
+    if profile is None:
+        profile = build_tract_industry_workforce_profile(
+            row_data,
+            lodes_start_year=lodes_start,
+            lodes_end_year=lodes_end,
+            acs_year=acs_year,
+        )
 
-    render_heading("Industry and Workforce Profile", level=3, emoji="🏭")
-    st.caption(f"Sources: {profile['lodes_vintage']} · {profile['acs_vintage']}")
+    is_catchment = bool(profile.get("is_catchment"))
+    if is_catchment:
+        scope_label = str(profile.get("scope_label", "Trade-Area Ring"))
+        tract_count = int(profile.get("tract_count", 0))
+        scope_slug = scope_label.lower().replace(" ", "_").replace("-", "_")
+        key_suffix = f"{geoid}_{scope_slug}"
+        region_context = f"{scope_label} ({tract_count} tracts) around census tract {geoid}"
+        verified_inc = int(profile.get("verified_income_tracts", 0))
+        excluded_inc = int(profile.get("excluded_income_tracts", 0))
+        verified_pop = int(profile.get("verified_population_tracts", 0))
+        excluded_pop = int(profile.get("excluded_population_tracts", 0))
+        inc_cov = f"{verified_inc} of {tract_count} tracts verified" + (
+            f", {excluded_inc} excluded" if excluded_inc > 0 else ""
+        )
+        pop_cov = f"{verified_pop} of {tract_count} tracts verified" + (
+            f", {excluded_pop} excluded" if excluded_pop > 0 else ""
+        )
 
-    render_semantic_list(
-        [
-            f"**Median Household Income ({profile['acs_vintage']}, B19013_001E):** "
-            f"`{profile['median_household_income_display']}`",
-            f"**Total Population ({profile['acs_vintage']}, B01003_001E):** "
-            f"`{profile['total_population_display']}`",
-        ]
-    )
+        render_heading(f"Industry and Workforce Profile ({scope_label})", level=3, emoji="🏭")
+        st.caption(
+            f"{scope_label} ({tract_count} intersecting tracts) · "
+            f"Sources: {profile['lodes_vintage']} · {profile['acs_vintage']}"
+        )
+        render_semantic_list(
+            [
+                f"**Population-Weighted Median Household Income "
+                f"({profile['acs_vintage']}, B19013_001E — {inc_cov}):** "
+                f"`{profile['median_household_income_display']}`",
+                f"**Total Population ({profile['acs_vintage']}, B01003_001E — {pop_cov}):** "
+                f"`{profile['total_population_display']}`",
+            ]
+        )
+        caption_scope = f" ({scope_label}, {tract_count} tracts)"
+        empty_subject = f"this {scope_label.lower()} trade area"
+    else:
+        key_suffix = str(geoid)
+        region_context = f"census tract {geoid}"
+        caption_scope = ""
+        empty_subject = "this census tract"
+
+        render_heading("Industry and Workforce Profile", level=3, emoji="🏭")
+        st.caption(f"Sources: {profile['lodes_vintage']} · {profile['acs_vintage']}")
+
+        render_semantic_list(
+            [
+                f"**Median Household Income ({profile['acs_vintage']}, B19013_001E):** "
+                f"`{profile['median_household_income_display']}`",
+                f"**Total Population ({profile['acs_vintage']}, B01003_001E):** "
+                f"`{profile['total_population_display']}`",
+            ]
+        )
 
     render_heading(f"Top 5 NAICS Sectors ({lodes_end})", level=3, visual_level="compact")
     if profile["top_sectors"]:
         sectors_df = pd.DataFrame(profile["top_sectors"])
         render_accessible_table(
             sectors_df,
-            caption=f"Top NAICS Sectors — {profile['lodes_vintage']}",
+            caption=f"Top NAICS Sectors{caption_scope} — {profile['lodes_vintage']}",
             columns=["sector", "jobs", "share_pct", "change_display"],
             column_labels={
                 "sector": "NAICS Sector",
@@ -3618,8 +3754,8 @@ def render_tract_industry_workforce_profile(
                 "share_pct": lambda v: f"{float(v):.1f}%",
             },
             page_size=5,
-            key_prefix=f"tract_naics_{geoid}",
-            region_label=f"Top 5 NAICS sectors for census tract {geoid}",
+            key_prefix=f"tract_naics_{key_suffix}",
+            region_label=f"Top 5 NAICS sectors for {region_context}",
         )
     elif not profile["has_naics_data"]:
         st.info(
@@ -3627,7 +3763,7 @@ def render_tract_industry_workforce_profile(
         )
     else:
         st.info(
-            f"No workplace jobs reported in this census tract for {lodes_end} ({profile['lodes_vintage']}); "
+            f"No workplace jobs reported in {empty_subject} for {lodes_end} ({profile['lodes_vintage']}); "
             "NAICS sector breakdown is unavailable."
         )
 
@@ -3636,7 +3772,7 @@ def render_tract_industry_workforce_profile(
         earnings_df = pd.DataFrame(profile["earnings_tiers"])
         render_accessible_table(
             earnings_df,
-            caption=f"Earnings Tiers — {profile['lodes_vintage']}",
+            caption=f"Earnings Tiers{caption_scope} — {profile['lodes_vintage']}",
             columns=["tier", "jobs", "share_pct"],
             column_labels={
                 "tier": "Monthly Earnings Tier",
@@ -3648,8 +3784,8 @@ def render_tract_industry_workforce_profile(
                 "share_pct": lambda v: f"{float(v):.1f}%",
             },
             page_size=5,
-            key_prefix=f"tract_earnings_{geoid}",
-            region_label=f"Earnings-tier distribution for census tract {geoid}",
+            key_prefix=f"tract_earnings_{key_suffix}",
+            region_label=f"Earnings-tier distribution for {region_context}",
         )
     elif not profile["has_earnings_data"]:
         st.info(
@@ -3657,7 +3793,7 @@ def render_tract_industry_workforce_profile(
         )
     else:
         st.info(
-            f"No workplace jobs reported in this census tract for {lodes_end} ({profile['lodes_vintage']}); "
+            f"No workplace jobs reported in {empty_subject} for {lodes_end} ({profile['lodes_vintage']}); "
             "earnings-tier distribution is unavailable."
         )
 
@@ -3668,7 +3804,7 @@ def render_tract_industry_workforce_profile(
         edu_df = pd.DataFrame(profile["education_mix"])
         render_accessible_table(
             edu_df,
-            caption=f"Worker Education Mix — {profile['lodes_vintage']}",
+            caption=f"Worker Education Mix{caption_scope} — {profile['lodes_vintage']}",
             columns=["level", "jobs", "share_pct"],
             column_labels={
                 "level": "Education Level",
@@ -3680,8 +3816,8 @@ def render_tract_industry_workforce_profile(
                 "share_pct": lambda v: f"{float(v):.1f}%",
             },
             page_size=5,
-            key_prefix=f"tract_edu_{geoid}",
-            region_label=f"Worker education mix for census tract {geoid}",
+            key_prefix=f"tract_edu_{key_suffix}",
+            region_label=f"Worker education mix for {region_context}",
         )
     elif not profile["has_education_data"]:
         st.info(
@@ -3689,7 +3825,7 @@ def render_tract_industry_workforce_profile(
         )
     else:
         st.info(
-            f"No worker education counts reported in this census tract for {lodes_end} ({profile['lodes_vintage']})."
+            f"No worker education counts reported in {empty_subject} for {lodes_end} ({profile['lodes_vintage']})."
         )
 
     return profile
@@ -3770,6 +3906,8 @@ def main() -> None:
         st.session_state.last_region = selected_region
     if "sim_status_message" not in st.session_state:
         st.session_state.sim_status_message = ""
+    if "econ_trade_area_scope" not in st.session_state:
+        st.session_state.econ_trade_area_scope = TRADE_AREA_SCOPE_OPTIONS[0]
 
     # --- INITIALIZE & LOAD DATA ---
     load_timestamps: dict[str, str] = {}
@@ -4018,6 +4156,25 @@ def main() -> None:
     spillover_geoids = active_halo["spillover_geoids"]
     zone_type = active_halo["zone_type"]
     halo_radius_miles = active_halo["halo_radius_miles"]
+
+    # --- BASELINE TRADE-AREA CATCHMENT (INDEPENDENT OF ANCHOR DEPLOYMENT) ---
+    active_trade_area_scope = str(
+        st.session_state.get("econ_trade_area_scope", TRADE_AREA_SCOPE_OPTIONS[0])
+    )
+    if active_trade_area_scope not in TRADE_AREA_SCOPE_OPTIONS:
+        active_trade_area_scope = TRADE_AREA_SCOPE_OPTIONS[0]
+    trade_area_catchment = compute_trade_area_catchment(
+        gdf_mapped=gdf_mapped,
+        primary_geoid=primary_geoid,
+        scope_label=active_trade_area_scope,
+        spatial_lookup=spatial_lookup,
+    )
+    is_ring_scope = bool(
+        trade_area_catchment["is_ring"] and trade_area_catchment["ring_geometry"] is not None
+    )
+    catchment_neighbor_geoids = (
+        set(trade_area_catchment["neighbor_geoids"]) if is_ring_scope else set()
+    )
 
     # --- SIDEBAR FILTERS & SINGLE PERSISTENT LAYER CONTROLS ---
     st.sidebar.markdown("---")
@@ -4484,6 +4641,7 @@ def main() -> None:
                     and len(st.session_state.tract_modifications[geoid]) > 0
                 )
                 is_halo = geoid in highlighted_halos
+                is_catchment_neighbor = geoid in catchment_neighbor_geoids
 
                 if has_mod:
                     return {
@@ -4506,6 +4664,13 @@ def main() -> None:
                         "color": "#111111",
                         "weight": 3.5,
                         "fillOpacity": 0.85,
+                    }
+                elif is_catchment_neighbor:
+                    return {
+                        "fillColor": "#99EFE5",
+                        "color": "#00685F",
+                        "weight": 1.8,
+                        "fillOpacity": 0.35,
                     }
                 else:
                     clamped = clamp_value(feature["properties"].get(active_map_metric), vmin, vmax)
@@ -4556,6 +4721,9 @@ def main() -> None:
                     style="background-color: white; color: #333333; font-family: arial; font-size: 0.75rem; line-height: 1.4; padding: 0.625rem;",
                 ),
             ).add_to(m)
+
+        if is_ring_scope:
+            _add_trade_area_ring_layer(m, trade_area_catchment)
 
         sim_group = folium.FeatureGroup(name="Simulated Interventions")
         for geoid, mods in st.session_state.tract_modifications.items():
@@ -4687,6 +4855,11 @@ def main() -> None:
                     """,
                     unsafe_allow_html=True,
                 )
+                if is_ring_scope:
+                    st.caption(
+                        f"Dashed teal ring (#00685F) and tinted catchment tracts (#99EFE5): "
+                        f"{active_trade_area_scope} ({trade_area_catchment['tract_count']} intersecting tracts)."
+                    )
 
         if map_output and map_output.get("last_clicked"):
             click_lat, click_lng = (
@@ -4755,12 +4928,19 @@ def main() -> None:
         tract_stats_str = "No census tracts match the active filters."
 
     overlays_str = ", ".join(active_overlays) if active_overlays else "None"
+    trade_area_summary_str = (
+        f" Active trade-area scope: {active_trade_area_scope} "
+        f"({trade_area_catchment['tract_count']} intersecting tracts)."
+        if is_ring_scope
+        else ""
+    )
     econ_summary_text = (
         f"Region: {selected_region}. Objective: {analysis_mode}. Base metric: {base_metric}. "
         f"Displaying {len(filtered_tracts):,} of {len(gdf_mapped):,} Pennsylvania census tracts. "
         f"{tract_stats_str} Active overlays: {overlays_str}. "
         f"Simulated interventions deployed on {deployed_tract_count} tract(s). "
         f"Currently selected tract: {selected_display_name} (GEOID: {primary_geoid})."
+        f"{trade_area_summary_str}"
     )
     render_viz_summary(
         "Pennsylvania Economic & Infrastructure Map Summary",
@@ -5008,6 +5188,72 @@ def main() -> None:
     render_heading(f"Interactive Tract Inspector — {selected_display_name}", level=2, emoji="📍")
     st.caption(f"Census Tract GEOID: `{primary_geoid}`")
 
+    scope_choice = st.radio(
+        "Trade-Area Scope",
+        list(TRADE_AREA_SCOPE_OPTIONS),
+        horizontal=True,
+        key="econ_trade_area_scope",
+        help=(
+            "Switch between the selected host tract and 1-, 3-, or 5-mile trade-area rings "
+            "to aggregate surrounding jobs, demographics, workforce, and OpenStreetMap amenities."
+        ),
+    )
+    if trade_area_catchment.get("error"):
+        st.warning(trade_area_catchment["error"])
+
+    catchment_profile: dict[str, Any] | None = None
+    if is_ring_scope:
+        catchment_geoid_set = set(trade_area_catchment["intersecting_geoids"])
+        catchment_rows = gdf_mapped[gdf_mapped["GEOID"].astype(str).isin(catchment_geoid_set)]
+        catchment_profile = build_catchment_industry_workforce_profile(
+            catchment_rows,
+            lodes_start_year=str(data_config["lodes_start_year"]),
+            lodes_end_year=str(data_config["lodes_end_year"]),
+            acs_year=str(data_config["acs_year"]),
+            scope_label=active_trade_area_scope,
+            radius_miles=trade_area_catchment["radius_miles"],
+        )
+        radius_mi = trade_area_catchment["radius_miles"]
+        mile_unit = "mile" if radius_mi == 1 else "miles"
+        inc_cov = (
+            f"{catchment_profile['verified_income_tracts']} of {catchment_profile['tract_count']} "
+            f"with verified ACS income"
+            + (
+                f", {catchment_profile['excluded_income_tracts']} excluded"
+                if catchment_profile["excluded_income_tracts"] > 0
+                else ""
+            )
+        )
+        hv_cov = (
+            f"{catchment_profile['verified_home_value_tracts']} of {catchment_profile['tract_count']} "
+            f"with verified ACS home value"
+            + (
+                f", {catchment_profile['excluded_home_value_tracts']} excluded"
+                if catchment_profile["excluded_home_value_tracts"] > 0
+                else ""
+            )
+        )
+        st.caption(
+            f"Aggregating **{catchment_profile['tract_count']} intersecting tracts** within "
+            f"**{radius_mi} {mile_unit}** ({inc_cov}; {hv_cov})."
+        )
+    else:
+        st.caption(f"Showing metrics for host Census Tract `{primary_geoid}` only.")
+
+    prev_trade_area_scope = st.session_state.get("_econ_last_trade_area_scope")
+    if prev_trade_area_scope is not None and prev_trade_area_scope != scope_choice:
+        if is_ring_scope and catchment_profile is not None:
+            filter_live_region.announce(
+                f"Trade-area scope changed to {scope_choice} around {selected_display_name}: "
+                f"aggregating {catchment_profile['tract_count']} intersecting tracts "
+                f"({catchment_profile['verified_income_tracts']} with verified ACS income)."
+            )
+        else:
+            filter_live_region.announce(
+                f"Trade-area scope changed to Selected Tract: showing metrics for {selected_display_name} only."
+            )
+    st.session_state["_econ_last_trade_area_scope"] = scope_choice
+
     filtered_tract_options, filtered_tract_labels, filtered_tract_center_lookup = (
         build_tract_selector_data(filtered_tracts)
     )
@@ -5062,9 +5308,24 @@ def main() -> None:
         else:
             tract_infra = gdf_infra
 
-        detected_features = detect_tract_osm_features(tract_infra, active_geom, primary_geoid)
+        host_detected_features = detect_tract_osm_features(tract_infra, active_geom, primary_geoid)
+        if is_ring_scope:
+            ring_geom = trade_area_catchment["ring_geometry"]
+            detected_features = detect_tract_osm_features(
+                tract_infra, active_geom, primary_geoid, catchment_geom=ring_geom
+            )
+            detected_feature_counts = count_tract_osm_features(
+                tract_infra, active_geom, primary_geoid, catchment_geom=ring_geom
+            )
+        else:
+            detected_features = host_detected_features
+            detected_feature_counts = []
 
-        jg = int(row_data["job_growth"])
+        jg = (
+            int(catchment_profile["job_growth"])
+            if catchment_profile is not None
+            else int(row_data["job_growth"])
+        )
         if jg <= -50:
             trend_word, trend_color = "Severe Historical Decline", "red"
         elif jg < 0:
@@ -5076,7 +5337,7 @@ def main() -> None:
         else:
             trend_word, trend_color = "Rapid Economic Expansion", "green"
 
-        likely_anchor, dream_anchor = recommend_tract_anchors(base_j, detected_features)
+        likely_anchor, dream_anchor = recommend_tract_anchors(base_j, host_detected_features)
         current_mods = list(st.session_state.tract_modifications.get(primary_geoid, []))
         active_overrides = dict(st.session_state.tract_input_overrides.get(primary_geoid, {}))
         global_cal_rev = int(st.session_state.get("_cal_global_rev", 0))
@@ -5114,34 +5375,73 @@ def main() -> None:
         job_growth_label = get_job_growth_label(
             data_config["lodes_start_year"], data_config["lodes_end_year"]
         )
-        if is_verified_home_val:
-            home_value_line = (
-                f"- **Median Home Value (ACS {data_config['acs_year']} B25077_001E):** "
-                f"`${round(base_val):,}` "
-                "*(see Data Sources and Assumptions below)*"
+        if is_ring_scope and catchment_profile is not None:
+            display_base_jobs = int(catchment_profile["baseline_jobs"])
+            c_tracts = int(catchment_profile["tract_count"])
+            c_hv_verified = int(catchment_profile["verified_home_value_tracts"])
+            c_hv_excluded = int(catchment_profile["excluded_home_value_tracts"])
+            hv_cov_note = f"{c_hv_verified}/{c_tracts} verified tracts" + (
+                f", {c_hv_excluded} excluded" if c_hv_excluded > 0 else ""
+            )
+            summary_lines = (
+                f"- **Baseline Jobs ({data_config['lodes_end_year']}, {active_trade_area_scope} — "
+                f"{c_tracts} tracts):** `{display_base_jobs:,}`\n"
+                f"- **{job_growth_label} ({active_trade_area_scope}):** "
+                f"`{jg:+d}` (:{trend_color}[{trend_word}])\n"
+                f"- **Weighted Median Home Value (ACS {data_config['acs_year']} B25077_001E — "
+                f"{hv_cov_note}):** `{catchment_profile['baseline_home_value_display']}` "
+                "*(population-weighted across verified ACS tracts only)*"
             )
         else:
-            home_value_line = (
-                f"- **Modeled Home Value Estimate (Job-Based Proxy):** `${round(base_val):,}` "
-                "*(synthetic job-based proxy — see Data Sources and Assumptions below)*"
-            )
-
-        with col_info:
-            st.markdown(
+            if is_verified_home_val:
+                home_value_line = (
+                    f"- **Median Home Value (ACS {data_config['acs_year']} B25077_001E):** "
+                    f"`${round(base_val):,}` "
+                    "*(see Data Sources and Assumptions below)*"
+                )
+            else:
+                home_value_line = (
+                    f"- **Modeled Home Value Estimate (Job-Based Proxy):** `${round(base_val):,}` "
+                    "*(synthetic job-based proxy — see Data Sources and Assumptions below)*"
+                )
+            summary_lines = (
                 f"- **Baseline Jobs ({data_config['lodes_end_year']}):** `{int(base_j):,}`\n"
                 f"- **{job_growth_label}:** `{jg:+d}` (:{trend_color}[{trend_word}])\n"
                 f"{home_value_line}"
             )
-            render_tract_industry_workforce_profile(row_data, data_config, primary_geoid)
-            render_heading(
-                "Existing Community Amenities & Anchors (OpenStreetMap)", level=3, emoji="🔍"
-            )
-            if detected_features:
-                render_semantic_list([f"✅ Detected: `{feat}`" for feat in detected_features])
+
+        with col_info:
+            st.markdown(summary_lines)
+            if is_ring_scope and catchment_profile is not None:
+                render_tract_industry_workforce_profile(
+                    row_data, data_config, primary_geoid, profile=catchment_profile
+                )
             else:
+                render_tract_industry_workforce_profile(row_data, data_config, primary_geoid)
+            osm_heading = (
+                f"Existing Community Amenities & Anchors (OpenStreetMap — {active_trade_area_scope})"
+                if is_ring_scope
+                else "Existing Community Amenities & Anchors (OpenStreetMap)"
+            )
+            render_heading(osm_heading, level=3, emoji="🔍")
+            if is_ring_scope and detected_feature_counts:
                 render_semantic_list(
                     [
-                        "*No major commercial anchors detected via OpenStreetMap in this census tract.*"
+                        f"✅ Detected: `{feat}` ({count:,})"
+                        for feat, count in detected_feature_counts
+                    ]
+                )
+            elif detected_features:
+                render_semantic_list([f"✅ Detected: `{feat}`" for feat in detected_features])
+            else:
+                empty_osm_scope = (
+                    f"this {active_trade_area_scope.lower()} trade area"
+                    if is_ring_scope
+                    else "this census tract"
+                )
+                render_semantic_list(
+                    [
+                        f"*No major commercial anchors detected via OpenStreetMap in {empty_osm_scope}.*"
                     ]
                 )
 
