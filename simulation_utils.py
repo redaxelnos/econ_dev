@@ -752,44 +752,6 @@ def find_clicked_tract_geoid(
     return None
 
 
-def extract_tract_osm_amenities(
-    tract_infra: gpd.GeoDataFrame | None,
-    active_geom: Any,
-) -> list[str]:
-    """Return sorted unique formatted OSM amenity labels intersecting active_geom via STRtree."""
-    if (
-        tract_infra is None
-        or tract_infra.empty
-        or active_geom is None
-        or getattr(active_geom, "is_empty", False)
-    ):
-        return []
-
-    sindex = tract_infra.sindex
-    if sindex is None:
-        return []
-
-    matched_positions = sindex.query(active_geom, predicate="intersects")
-    if len(matched_positions) == 0:
-        return []
-
-    cols = [col for col in ("amenity", "healthcare", "shop") if col in tract_infra.columns]
-    if not cols:
-        return []
-
-    local_infra = tract_infra.iloc[matched_positions]
-    col_lists = [local_infra[col].tolist() for col in cols]
-    detected: set[str] = set()
-    for values in zip(*col_lists, strict=False):
-        for val in values:
-            if pd.notna(val):
-                text = str(val)
-                if text:
-                    detected.add(text.replace("_", " ").title())
-                    break
-    return sorted(detected)
-
-
 def build_permit_heatmap_points(
     gdf_permits: gpd.GeoDataFrame | None,
 ) -> list[list[Any]]:

@@ -56,7 +56,6 @@ from simulation_utils import (
     export_scenario_csv,
     export_scenario_html_brief,
     export_scenario_json,
-    extract_tract_osm_amenities,
     filter_counterfactual_tracts,
     find_clicked_tract_geoid,
     get_memoized_scenario_exports,
@@ -1971,50 +1970,6 @@ class TestSpatialIndexAndVectorizedRerunHelpers:
         )
         # Click inside overlap of poly_a (pos 2) and poly_b (pos 3) returns first sorted position
         assert find_clicked_tract_geoid(gdf, 40.44, -80.00) == "42003000002"
-
-    def test_extract_tract_osm_amenities_uses_sindex_and_tag_priority(self):
-        tract_poly = Polygon([(-80.02, 40.42), (-79.97, 40.42), (-79.97, 40.46), (-80.02, 40.46)])
-        infra = gpd.GeoDataFrame(
-            {
-                "amenity": ["hospital", None, "", np.nan, "bank"],
-                "healthcare": ["clinic", "urgent_care", None, None, None],
-                "shop": [None, None, "supermarket", "mall", None],
-            },
-            geometry=[
-                Point(-80.00, 40.44),  # inside -> amenity wins ("Hospital")
-                Point(-79.99, 40.44),  # inside -> healthcare fallback ("Urgent Care")
-                Point(-79.98, 40.43),  # inside -> shop fallback ("Supermarket")
-                Point(-79.98, 40.45),  # inside -> shop fallback over NaN ("Mall")
-                Point(-75.15, 39.95),  # outside -> ignored ("Bank")
-            ],
-            crs="EPSG:4326",
-        )
-        assert extract_tract_osm_amenities(infra, tract_poly) == [
-            "Hospital",
-            "Mall",
-            "Supermarket",
-            "Urgent Care",
-        ]
-
-    def test_extract_tract_osm_amenities_handles_missing_columns_and_empty_inputs(self):
-        tract_poly = Polygon([(-80.02, 40.42), (-79.97, 40.42), (-79.97, 40.46), (-80.02, 40.46)])
-        shop_only = gpd.GeoDataFrame(
-            {"shop": ["supermarket", "supermarket"]},
-            geometry=[Point(-80.00, 40.44), Point(-79.99, 40.43)],
-            crs="EPSG:4326",
-        )
-        assert extract_tract_osm_amenities(shop_only, tract_poly) == ["Supermarket"]
-
-        no_tag_cols = gpd.GeoDataFrame(
-            {"name": ["Unknown"]},
-            geometry=[Point(-80.00, 40.44)],
-            crs="EPSG:4326",
-        )
-        assert extract_tract_osm_amenities(no_tag_cols, tract_poly) == []
-        assert extract_tract_osm_amenities(None, tract_poly) == []
-        assert extract_tract_osm_amenities(gpd.GeoDataFrame(), tract_poly) == []
-        assert extract_tract_osm_amenities(shop_only, None) == []
-        assert extract_tract_osm_amenities(shop_only, Polygon()) == []
 
     def test_build_permit_heatmap_points_matches_legacy_structure_and_filters_invalid_geoms(self):
         permits = gpd.GeoDataFrame(
