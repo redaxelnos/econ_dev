@@ -69,7 +69,7 @@ EDUCATION_LABELS: dict[str, str] = {
     "CD04": "Bachelor's degree or advanced degree",
 }
 
-ACS_ESTIMATE_UNAVAILABLE_LABEL = "Unavailable (ACS estimate suppressed or not loaded)"
+ACS_ESTIMATE_UNAVAILABLE_LABEL = "Unavailable (not reported in Census ACS)"
 
 
 def build_xwalk_map(xwalk: pd.DataFrame) -> pd.Series:

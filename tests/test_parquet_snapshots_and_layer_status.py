@@ -72,6 +72,21 @@ def _assert_manifest_and_snapshot_schema_parity(
         snapshot_file = data_dir / str(meta["file"])
         assert snapshot_file.exists(), f"Snapshot file missing for '{key}': {snapshot_file.name}"
 
+    assert manifest.get("schema_version", 0) >= 2, (
+        f"Manifest {manifest_path.name} must use schema_version >= 2 for expanded profile coverage"
+    )
+    assert manifest.get("has_expanded_profile") is True, (
+        f"Manifest {manifest_path.name} must record has_expanded_profile=True"
+    )
+
+    lodes_meta = datasets["lodes8"]
+    assert lodes_meta.get("has_expanded_profile_columns") is True, (
+        "Manifest lodes8 metadata must record has_expanded_profile_columns=True"
+    )
+    assert lodes_meta.get("expanded_profile_column_count") == len(EXPANDED_PROFILE_COLUMNS), (
+        f"Manifest lodes8 expanded_profile_column_count must equal {len(EXPANDED_PROFILE_COLUMNS)}"
+    )
+
     tracts_path = data_dir / str(datasets["tiger_tracts"]["file"])
     tracts_gdf = gpd.read_parquet(tracts_path)
     required_profile_cols = [
@@ -87,11 +102,28 @@ def _assert_manifest_and_snapshot_schema_parity(
     )
     refresh_data.validate_tracts_snapshot(tracts_gdf)
     assert len(tracts_gdf) == datasets["tiger_tracts"]["record_count"]
-    assert tracts_gdf["median_household_income"].notna().sum() > 0, (
+    income_valid_count = int(tracts_gdf["median_household_income"].notna().sum())
+    income_suppressed_count = int(tracts_gdf["median_household_income"].isna().sum())
+    pop_valid_count = int(tracts_gdf["total_population"].notna().sum())
+    pop_suppressed_count = int(tracts_gdf["total_population"].isna().sum())
+    assert income_valid_count > 0, (
         "Tracts snapshot must contain valid non-empty median_household_income estimates"
     )
-    assert tracts_gdf["total_population"].notna().sum() > 0, (
+    assert pop_valid_count > 0, (
         "Tracts snapshot must contain valid non-empty total_population estimates"
+    )
+    acs_meta = datasets["acs_b25077"]
+    assert acs_meta.get("income_valid_value_count") == income_valid_count, (
+        "Manifest acs_b25077.income_valid_value_count must match tracts snapshot"
+    )
+    assert acs_meta.get("income_suppressed_count") == income_suppressed_count, (
+        "Manifest acs_b25077.income_suppressed_count must match tracts snapshot"
+    )
+    assert acs_meta.get("population_valid_value_count") == pop_valid_count, (
+        "Manifest acs_b25077.population_valid_value_count must match tracts snapshot"
+    )
+    assert acs_meta.get("population_suppressed_count") == pop_suppressed_count, (
+        "Manifest acs_b25077.population_suppressed_count must match tracts snapshot"
     )
     for col in EXPANDED_PROFILE_COLUMNS:
         assert int((pd.to_numeric(tracts_gdf[col], errors="coerce") > 0).sum()) > 0, (
@@ -240,11 +272,18 @@ def _write_minimal_valid_snapshot_bundle(tmp_path: Path) -> tuple[Path, dict]:
 
     ts = "2027-01-02T00:00:00Z"
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "has_expanded_profile": True,
         "snapshot_id": "20270102T000000Z",
         "refreshed_at_utc": ts,
         "datasets": {
-            "lodes8": {"record_count": 1, "refreshed_at_utc": ts, "file": "pa_tracts.parquet"},
+            "lodes8": {
+                "record_count": 1,
+                "has_expanded_profile_columns": True,
+                "expanded_profile_column_count": len(EXPANDED_PROFILE_COLUMNS),
+                "refreshed_at_utc": ts,
+                "file": "pa_tracts.parquet",
+            },
             "tiger_tracts": {
                 "record_count": 1,
                 "refreshed_at_utc": ts,
@@ -252,6 +291,12 @@ def _write_minimal_valid_snapshot_bundle(tmp_path: Path) -> tuple[Path, dict]:
             },
             "acs_b25077": {
                 "record_count": 1,
+                "valid_value_count": 1,
+                "suppressed_count": 0,
+                "income_valid_value_count": 1,
+                "income_suppressed_count": 0,
+                "population_valid_value_count": 1,
+                "population_suppressed_count": 0,
                 "refreshed_at_utc": ts,
                 "file": "pa_tracts.parquet",
             },
@@ -276,6 +321,124 @@ def _write_minimal_valid_snapshot_bundle(tmp_path: Path) -> tuple[Path, dict]:
     manifest_path = tmp_path / "data_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest_path, manifest
+
+
+def test_build_and_write_snapshots_records_profile_coverage_metadata(tmp_path: Path):
+    jobs_data: dict[str, list] = {
+        "GEOID": ["42003010301", "42003010302"],
+        "baseline_jobs": [120, 40],
+        "start_jobs": [100, 35],
+        "baseline_high_wage_jobs": [50, 15],
+        "start_high_wage_jobs": [40, 10],
+        "job_growth": [20, 5],
+        "high_wage_growth": [10, 5],
+    }
+    for col in EXPANDED_PROFILE_COLUMNS:
+        jobs_data[col] = [10, 4]
+        jobs_data[f"{col}_change"] = [2, 1]
+
+    tiger_gdf = gpd.GeoDataFrame(
+        {
+            "GEOID": ["42003010301", "42003010302"],
+            "NAME": ["103.01", "103.02"],
+            "NAMELSAD": ["Census Tract 103.01", "Census Tract 103.02"],
+            "geometry": [_sample_poly(), _sample_poly()],
+        },
+        crs="EPSG:4326",
+    )
+    acs_df = pd.DataFrame(
+        {
+            "GEOID": ["42003010301", "42003010302"],
+            "median_home_value": [240000.0, float("nan")],
+            "median_household_income": [72000.0, float("nan")],
+            "total_population": [3100.0, 950.0],
+        }
+    )
+    qct_gdf = gpd.GeoDataFrame(
+        {
+            "GEOID": ["42003010301"],
+            "TRACT": ["010301"],
+            "NAME": ["103.01"],
+            "Designation": ["QCT"],
+            "geometry": [_sample_poly()],
+        },
+        crs="EPSG:4326",
+    )
+    oz_gdf = gpd.GeoDataFrame(
+        {
+            "GEOID": ["42003010301"],
+            "TRACT": ["010301"],
+            "STATE_NAME": ["Pennsylvania"],
+            "Designation": ["OZ"],
+            "geometry": [_sample_poly()],
+        },
+        crs="EPSG:4326",
+    )
+    permits_gdf = gpd.GeoDataFrame(
+        {
+            "cost": [500000.0],
+            "latitude": [40.44],
+            "longitude": [-79.99],
+            "geometry": [Point(-79.99, 40.44)],
+        },
+        crs="EPSG:4326",
+    )
+    osm_gdf = gpd.GeoDataFrame(
+        {
+            "GEOID": ["42003010301"],
+            "amenity": ["hospital"],
+            "shop": [None],
+            "healthcare": ["hospital"],
+            "geometry": [Point(-79.99, 40.44)],
+        },
+        crs="EPSG:4326",
+    )
+
+    with (
+        mock.patch.object(refresh_data, "discover_latest_lodes_years", return_value=(2019, 2024)),
+        mock.patch.object(refresh_data, "discover_latest_tiger_year", return_value=2026),
+        mock.patch.object(
+            refresh_data, "discover_latest_acs_year", return_value=(2024, "summary_file")
+        ),
+        mock.patch.object(
+            refresh_data, "fetch_lodes8", return_value=(pd.DataFrame(jobs_data), "lodes-url")
+        ),
+        mock.patch.object(
+            refresh_data, "fetch_tiger_tracts", return_value=(tiger_gdf, "tiger-url")
+        ),
+        mock.patch.object(refresh_data, "fetch_acs_b25077", return_value=(acs_df, "acs-url")),
+        mock.patch.object(
+            refresh_data,
+            "fetch_arcgis_pa_layer",
+            side_effect=[(qct_gdf, "qct-url", "2025"), (oz_gdf, "oz-url", "2018")],
+        ),
+        mock.patch.object(
+            refresh_data,
+            "fetch_wprdc_commercial_permits",
+            return_value=(permits_gdf, "permits-url", "PLI", "res-1"),
+        ),
+        mock.patch.object(
+            refresh_data,
+            "fetch_pa_osm_amenities",
+            return_value=(osm_gdf, "osm-url", "OSM 2027-01-02"),
+        ),
+    ):
+        manifest = refresh_data.build_and_write_snapshots(tmp_path)
+
+    assert manifest["schema_version"] == 2
+    assert manifest["has_expanded_profile"] is True
+    assert manifest["datasets"]["lodes8"]["has_expanded_profile_columns"] is True
+    assert manifest["datasets"]["lodes8"]["expanded_profile_column_count"] == len(
+        EXPANDED_PROFILE_COLUMNS
+    )
+    acs_meta = manifest["datasets"]["acs_b25077"]
+    assert acs_meta["valid_value_count"] == 1
+    assert acs_meta["suppressed_count"] == 1
+    assert acs_meta["income_valid_value_count"] == 1
+    assert acs_meta["income_suppressed_count"] == 1
+    assert acs_meta["population_valid_value_count"] == 2
+    assert acs_meta["population_suppressed_count"] == 0
+    _assert_manifest_and_snapshot_schema_parity(tmp_path / "data_manifest.json", tmp_path)
 
 
 def test_schema_parity_fails_when_expanded_profile_column_missing(tmp_path: Path):

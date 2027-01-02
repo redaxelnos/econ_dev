@@ -490,6 +490,10 @@ def test_render_tract_industry_workforce_profile_renders_tables_and_empty_states
         assert mock_heading.call_count == 4
         assert mock_table.call_count == 3
         mock_list.assert_called_once()
+        single_bullets = mock_list.call_args.args[0]
+        assert all(
+            "B19013_001E" not in item and "B01003_001E" not in item for item in single_bullets
+        )
         mock_caption.assert_called_once()
         mock_info.assert_not_called()
 
@@ -537,9 +541,50 @@ def test_render_tract_industry_workforce_profile_renders_tables_and_empty_states
         assert "2 intersecting tracts" in mock_c_caption.call_args.args[0]
         bullets = mock_c_list.call_args.args[0]
         assert any("1 of 2 tracts verified, 1 excluded" in item for item in bullets)
+        assert all("B19013_001E" not in item and "B01003_001E" not in item for item in bullets)
         assert mock_c_table.call_count == 3
         assert "3-Mile Ring" in mock_c_table.call_args_list[0].kwargs["region_label"]
         mock_c_info.assert_not_called()
+
+
+def test_render_tract_industry_workforce_profile_legacy_snapshot_compact_fallback():
+    config = {"lodes_start_year": "2019", "lodes_end_year": "2024", "acs_year": "2024"}
+    legacy_11_col_row = {
+        "GEOID": "42003010300",
+        "NAME": "103",
+        "NAMELSAD": "Census Tract 103",
+        "baseline_jobs": 420,
+        "baseline_high_wage_jobs": 180,
+        "start_jobs": 390,
+        "start_high_wage_jobs": 150,
+        "job_growth": 30,
+        "high_wage_growth": 30,
+        "median_home_value": 245000.0,
+    }
+    with (
+        patch.object(app, "render_heading") as mock_heading,
+        patch.object(app, "render_semantic_list") as mock_list,
+        patch.object(app, "render_accessible_table") as mock_table,
+        patch.object(app.st, "caption") as mock_caption,
+        patch.object(app.st, "info") as mock_info,
+    ):
+        profile = app.render_tract_industry_workforce_profile(
+            legacy_11_col_row, config, "42003010300"
+        )
+
+    assert profile["has_naics_data"] is False
+    assert profile["has_earnings_data"] is False
+    assert profile["has_education_data"] is False
+    assert mock_heading.call_count == 1
+    mock_caption.assert_called_once()
+    mock_table.assert_not_called()
+    mock_list.assert_called_once()
+    bullets = mock_list.call_args.args[0]
+    assert all("B19013_001E" not in item and "B01003_001E" not in item for item in bullets)
+    assert all("not loaded" not in item.lower() for item in bullets)
+    assert mock_info.call_count == 1
+    banner_msg = mock_info.call_args.args[0]
+    assert "scripts/refresh_data.py" in banner_msg
 
 
 def test_main_download_buttons_defer_exports_via_callables():
