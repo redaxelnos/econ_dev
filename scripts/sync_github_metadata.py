@@ -136,6 +136,48 @@ def _sync_via_api(repo: str, metadata: dict[str, Any]) -> None:
     )
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent automatic redirect following so 3xx responses can be inspected directly."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        return None
+
+
+def check_homepage_reachability(url: str, timeout: float = 15.0) -> int:
+    """Verify that a live homepage_url responds with HTTP 2xx or 3xx."""
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    headers = {"User-Agent": "portfolio-metadata-sync/1.0"}
+
+    for method in ("HEAD", "GET"):
+        req = urllib.request.Request(url, method=method, headers=headers)
+        try:
+            with opener.open(req, timeout=timeout) as response:
+                status = int(response.status)
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            exc.close()
+            if method == "HEAD" and status in {405, 501}:
+                continue
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RuntimeError(f"Homepage URL '{url}' is unreachable: {exc}") from exc
+
+        if 200 <= status < 400:
+            return status
+        raise RuntimeError(
+            f"Homepage URL '{url}' returned HTTP {status} (expected HTTP 2xx or 3xx)."
+        )
+
+    raise RuntimeError(f"Homepage URL '{url}' did not accept HEAD or GET requests.")
+
+
 def resolve_sync_method(requested: str) -> str:
     """Resolve 'auto' sync method to 'gh' if installed, otherwise 'api'."""
     if requested != "auto":
@@ -170,6 +212,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Sync transport: 'gh' CLI, GitHub REST 'api', or 'auto' (default).",
     )
     parser.add_argument(
+        "--check-homepage",
+        action="store_true",
+        help="Verify homepage_url returns HTTP 2xx or 3xx when live_demo_status is 'live'.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate and print the metadata payload without modifying GitHub.",
@@ -184,6 +231,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         metadata = load_validated_metadata(metadata_path, repo_root)
+        if args.check_homepage and metadata.get("live_demo_status") == "live":
+            check_homepage_reachability(metadata["homepage_url"])
         repo = args.repo or detect_github_repo(repo_root)
         method = resolve_sync_method(args.method)
     except (RuntimeError, ValueError) as exc:
