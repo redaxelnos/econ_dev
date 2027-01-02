@@ -2531,6 +2531,7 @@ def render_data_and_score_guide_tab(
                 filtered_tracts,
                 screener_cache_key=screener_cache_key,
                 data_vintage_sig=_build_export_data_vintage_signature(data_config, load_timestamps),
+                tract_membership_digest=_build_tract_membership_digest(filtered_tracts),
             )
         else:
             county_summary_df = build_county_summary_dataframe(filtered_tracts)
@@ -3346,17 +3347,41 @@ def _build_export_data_vintage_signature(
     return hashlib.sha256(encoded).hexdigest()[:16]
 
 
+def _build_tract_membership_digest(df: pd.DataFrame | None) -> str:
+    """Build a short deterministic digest of row count and ordered GEOID membership."""
+    if df is None or df.empty:
+        return hashlib.sha256(b"0:").hexdigest()[:16]
+    if "GEOID" in df.columns:
+        members = df["GEOID"].astype(str).tolist()
+        source = "geoid"
+    else:
+        members = [str(idx) for idx in df.index]
+        source = "index"
+    hasher = hashlib.sha256()
+    hasher.update(f"{len(df)}:{source}:".encode())
+    hasher.update("\x00".join(members).encode())
+    return hasher.hexdigest()[:16]
+
+
 @st.cache_data(ttl=86400, max_entries=32, show_spinner=False)
 def get_cached_shortlist_dataframe(
     _df: pd.DataFrame | None,
     screener_cache_key: str,
     data_vintage_sig: str,
+    tract_membership_digest: str,
     table_search: str = "",
     sort_col: str = "",
     sort_ascending: bool = False,
 ) -> pd.DataFrame:
-    """Cache the export-ready shortlist DataFrame keyed by screener, vintage, and table view."""
-    _ = (screener_cache_key, data_vintage_sig, table_search, sort_col, sort_ascending)
+    """Cache the export-ready shortlist DataFrame keyed by screener, vintage, membership, and table view."""
+    _ = (
+        screener_cache_key,
+        data_vintage_sig,
+        tract_membership_digest,
+        table_search,
+        sort_col,
+        sort_ascending,
+    )
     if _df is None or _df.empty:
         return build_shortlist_dataframe(pd.DataFrame(), ascii_clean=True)
     return build_shortlist_dataframe(_df, ascii_clean=True)
@@ -3367,6 +3392,7 @@ def get_cached_county_summary_dataframe(
     _df: pd.DataFrame | None,
     screener_cache_key: str,
     data_vintage_sig: str,
+    tract_membership_digest: str,
     table_search: str = "",
     sort_col: str = "",
     sort_ascending: bool = False,
@@ -3378,6 +3404,7 @@ def get_cached_county_summary_dataframe(
         _df,
         screener_cache_key=screener_cache_key,
         data_vintage_sig=data_vintage_sig,
+        tract_membership_digest=tract_membership_digest,
         table_search=table_search,
         sort_col=sort_col,
         sort_ascending=sort_ascending,
@@ -3407,10 +3434,12 @@ def _make_decision_pack_xlsx_loader(
     sort_asc_snapshot = bool(sort_ascending)
 
     def _build() -> bytes:
+        membership_digest = _build_tract_membership_digest(df_snapshot)
         shortlist_df = get_cached_shortlist_dataframe(
             df_snapshot,
             screener_cache_key=key_snapshot,
             data_vintage_sig=vintage_snapshot,
+            tract_membership_digest=membership_digest,
             table_search=search_snapshot,
             sort_col=sort_col_snapshot,
             sort_ascending=sort_asc_snapshot,
@@ -3419,6 +3448,7 @@ def _make_decision_pack_xlsx_loader(
             df_snapshot,
             screener_cache_key=key_snapshot,
             data_vintage_sig=vintage_snapshot,
+            tract_membership_digest=membership_digest,
             table_search=search_snapshot,
             sort_col=sort_col_snapshot,
             sort_ascending=sort_asc_snapshot,
@@ -3458,10 +3488,12 @@ def _make_decision_pack_zip_loader(
     sort_asc_snapshot = bool(sort_ascending)
 
     def _build() -> bytes:
+        membership_digest = _build_tract_membership_digest(df_snapshot)
         shortlist_df = get_cached_shortlist_dataframe(
             df_snapshot,
             screener_cache_key=key_snapshot,
             data_vintage_sig=vintage_snapshot,
+            tract_membership_digest=membership_digest,
             table_search=search_snapshot,
             sort_col=sort_col_snapshot,
             sort_ascending=sort_asc_snapshot,
@@ -3470,6 +3502,7 @@ def _make_decision_pack_zip_loader(
             df_snapshot,
             screener_cache_key=key_snapshot,
             data_vintage_sig=vintage_snapshot,
+            tract_membership_digest=membership_digest,
             table_search=search_snapshot,
             sort_col=sort_col_snapshot,
             sort_ascending=sort_asc_snapshot,
@@ -3503,10 +3536,12 @@ def _make_shortlist_csv_loader(
     sort_asc_snapshot = bool(sort_ascending)
 
     def _build() -> bytes:
+        membership_digest = _build_tract_membership_digest(df_snapshot)
         shortlist_df = get_cached_shortlist_dataframe(
             df_snapshot,
             screener_cache_key=key_snapshot,
             data_vintage_sig=vintage_snapshot,
+            tract_membership_digest=membership_digest,
             table_search=search_snapshot,
             sort_col=sort_col_snapshot,
             sort_ascending=sort_asc_snapshot,
@@ -3534,10 +3569,12 @@ def _make_county_summary_csv_loader(
     sort_asc_snapshot = bool(sort_ascending)
 
     def _build() -> bytes:
+        membership_digest = _build_tract_membership_digest(df_snapshot)
         county_df = get_cached_county_summary_dataframe(
             df_snapshot,
             screener_cache_key=key_snapshot,
             data_vintage_sig=vintage_snapshot,
+            tract_membership_digest=membership_digest,
             table_search=search_snapshot,
             sort_col=sort_col_snapshot,
             sort_ascending=sort_asc_snapshot,
@@ -6334,6 +6371,7 @@ def main() -> None:
                     table_source,
                     screener_cache_key=screener_cache_key,
                     data_vintage_sig=export_data_vintage_sig,
+                    tract_membership_digest=_build_tract_membership_digest(table_source),
                     table_search="",
                     sort_col=resolved_sort_col,
                     sort_ascending=sort_ascending,
@@ -6343,6 +6381,7 @@ def main() -> None:
                     filtered_tracts,
                     screener_cache_key=screener_cache_key,
                     data_vintage_sig=export_data_vintage_sig,
+                    tract_membership_digest=_build_tract_membership_digest(filtered_tracts),
                 )
             )
             render_data_and_score_guide_tab(
