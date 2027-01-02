@@ -24,6 +24,8 @@ concurrency:
 jobs:
   sync-metadata:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Check out repository
@@ -40,42 +42,55 @@ jobs:
       - name: Check credential configuration
         id: check-credentials
         env:
-          APP_ID: ${{ vars.DATA_REFRESH_APP_ID }}
-          APP_PRIVATE_KEY: ${{ secrets.DATA_REFRESH_APP_PRIVATE_KEY }}
+          METADATA_APP_ID: ${{ vars.METADATA_SYNC_APP_ID }}
+          METADATA_APP_PRIVATE_KEY: ${{ secrets.METADATA_SYNC_APP_PRIVATE_KEY }}
+          DATA_REFRESH_APP_ID: ${{ vars.DATA_REFRESH_APP_ID }}
+          DATA_REFRESH_APP_PRIVATE_KEY: ${{ secrets.DATA_REFRESH_APP_PRIVATE_KEY }}
           FALLBACK_TOKEN: ${{ secrets.METADATA_SYNC_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ -n "${APP_ID}" ] && [ -n "${APP_PRIVATE_KEY}" ]; then
-            echo "use_app_token=true" >> "${GITHUB_OUTPUT}"
+          if [ -n "${METADATA_APP_ID}" ] && [ -n "${METADATA_APP_PRIVATE_KEY}" ]; then
+            echo "credential_source=dedicated_app" >> "${GITHUB_OUTPUT}"
+          elif [ -n "${DATA_REFRESH_APP_ID}" ] && [ -n "${DATA_REFRESH_APP_PRIVATE_KEY}" ]; then
+            echo "credential_source=shared_app" >> "${GITHUB_OUTPUT}"
           elif [ -n "${FALLBACK_TOKEN}" ]; then
-            echo "use_app_token=false" >> "${GITHUB_OUTPUT}"
+            echo "credential_source=fallback_token" >> "${GITHUB_OUTPUT}"
+          elif [ "${EVENT_NAME}" = "push" ]; then
+            echo "credential_source=dry_run" >> "${GITHUB_OUTPUT}"
           else
-            echo "::error title=Metadata sync credentials missing::Configure GitHub App credentials (vars.DATA_REFRESH_APP_ID and secrets.DATA_REFRESH_APP_PRIVATE_KEY with Administration: write permission) or fallback repository secret METADATA_SYNC_TOKEN." >&2
-            echo "Error: Neither GitHub App credentials (vars.DATA_REFRESH_APP_ID and secrets.DATA_REFRESH_APP_PRIVATE_KEY) nor METADATA_SYNC_TOKEN repository secret are configured. Configure a GitHub App with Administration: write permission or set METADATA_SYNC_TOKEN as a fallback." >&2
+            echo "::error title=Metadata sync credentials missing::Configure GitHub App credentials (vars.METADATA_SYNC_APP_ID and secrets.METADATA_SYNC_APP_PRIVATE_KEY, or vars.DATA_REFRESH_APP_ID and secrets.DATA_REFRESH_APP_PRIVATE_KEY, with Administration: write permission) or fallback repository secret METADATA_SYNC_TOKEN." >&2
+            echo "Error: Metadata sync credentials are not configured. Set vars.METADATA_SYNC_APP_ID and secrets.METADATA_SYNC_APP_PRIVATE_KEY (or vars.DATA_REFRESH_APP_ID and secrets.DATA_REFRESH_APP_PRIVATE_KEY) with Administration: write permission, or configure fallback secret METADATA_SYNC_TOKEN." >&2
             exit 1
           fi
 
       - name: Generate GitHub App token
         id: app-token
-        if: ${{ steps.check-credentials.outputs.use_app_token == 'true' }}
+        if: ${{ steps.check-credentials.outputs.credential_source == 'dedicated_app' || steps.check-credentials.outputs.credential_source == 'shared_app' }}
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          client-id: ${{ vars.DATA_REFRESH_APP_ID }}
-          private-key: ${{ secrets.DATA_REFRESH_APP_PRIVATE_KEY }}
+          client-id: ${{ steps.check-credentials.outputs.credential_source == 'dedicated_app' && vars.METADATA_SYNC_APP_ID || vars.DATA_REFRESH_APP_ID }}
+          private-key: ${{ steps.check-credentials.outputs.credential_source == 'dedicated_app' && secrets.METADATA_SYNC_APP_PRIVATE_KEY || secrets.DATA_REFRESH_APP_PRIVATE_KEY }}
           permission-administration: write
 
       - name: Emit actionable error annotation on GitHub App token failure
         if: ${{ failure() && steps.app-token.outcome == 'failure' }}
         run: |
-          echo "::error title=GitHub App token minting failed::Verify that the GitHub App configured via vars.DATA_REFRESH_APP_ID and secrets.DATA_REFRESH_APP_PRIVATE_KEY is installed on this repository with Administration: write permission."
+          echo "::error title=GitHub App token minting failed::Verify that the GitHub App configured via vars.METADATA_SYNC_APP_ID / secrets.METADATA_SYNC_APP_PRIVATE_KEY (or vars.DATA_REFRESH_APP_ID / secrets.DATA_REFRESH_APP_PRIVATE_KEY) is installed on this repository with Administration: write permission."
 
       - name: Sync repository metadata to GitHub
         env:
+          CREDENTIAL_SOURCE: ${{ steps.check-credentials.outputs.credential_source }}
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token || secrets.METADATA_SYNC_TOKEN }}
           TARGET_REPO: ${{ github.repository }}
           CHECK_HOMEPAGE: ${{ inputs.check_homepage }}
         run: |
+          if [ "${CREDENTIAL_SOURCE}" = "dry_run" ]; then
+            echo "::warning title=Metadata sync running in dry-run mode::GitHub App credentials (vars.METADATA_SYNC_APP_ID / secrets.METADATA_SYNC_APP_PRIVATE_KEY or vars.DATA_REFRESH_APP_ID / secrets.DATA_REFRESH_APP_PRIVATE_KEY with Administration: write permission) are not configured. Running metadata sync in --dry-run mode without mutating GitHub repository settings."
+            python scripts/sync_github_metadata.py --dry-run --repo "${TARGET_REPO}"
+            exit 0
+          fi
           if [ -z "${GITHUB_TOKEN}" ]; then
-            echo "Error: Failed to resolve a metadata sync token. Configure GitHub App credentials (vars.DATA_REFRESH_APP_ID and secrets.DATA_REFRESH_APP_PRIVATE_KEY with Administration: write permission) or fallback repository secret METADATA_SYNC_TOKEN." >&2
+            echo "::error title=Metadata sync token missing::Failed to resolve a metadata sync token. Configure GitHub App credentials (vars.METADATA_SYNC_APP_ID / secrets.METADATA_SYNC_APP_PRIVATE_KEY or vars.DATA_REFRESH_APP_ID / secrets.DATA_REFRESH_APP_PRIVATE_KEY with Administration: write permission) or fallback repository secret METADATA_SYNC_TOKEN." >&2
             exit 1
           fi
           SYNC_ARGS=(--method api --repo "${TARGET_REPO}")
