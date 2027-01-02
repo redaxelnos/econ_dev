@@ -631,7 +631,9 @@ def test_end_to_end_app_renders_on_provider_timeouts_and_region_switch():
         assert len(at.exception) == 0
         assert len(at.error) == 0
         assert any("Interactive Tract Inspector" in m.value for m in at.markdown)
-        assert len(osm_tract_calls) == 1
+        assert not any("not present in this snapshot" in info.value for info in at.info)
+        # Committed osm_amenities Parquet snapshot serves tract amenities with zero live Overpass calls
+        assert len(osm_tract_calls) == 0
         assert len(census_hits) == 0
 
         # Switch region to Pittsburgh: cached snapshots should be reused with zero HTTP calls
@@ -639,4 +641,6 @@ def test_end_to_end_app_renders_on_provider_timeouts_and_region_switch():
         assert len(at.exception) == 0
         assert len(at.error) == 0
         assert any("Interactive Tract Inspector" in m.value for m in at.markdown)
+        assert not any("not present in this snapshot" in info.value for info in at.info)
+        assert len(osm_tract_calls) == 0
         assert len(census_hits) == 0

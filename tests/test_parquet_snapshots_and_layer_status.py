@@ -21,6 +21,10 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 import refresh_data  # noqa: E402
 
 import app  # noqa: E402
+from lodes_aggregation import (  # noqa: E402
+    EXPANDED_PROFILE_COLUMNS,
+    build_tract_industry_workforce_profile,
+)
 
 DATA_DIR = REPO_ROOT / "data"
 MANIFEST_PATH = DATA_DIR / "data_manifest.json"
@@ -28,9 +32,81 @@ LEGACY_ROOT_MANIFEST = REPO_ROOT / "data_manifest.json"
 LEGACY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "refresh_data.yml"
 CONSOLIDATED_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "data-refresh.yml"
 
+REQUIRED_MANIFEST_DATASETS = frozenset(
+    {
+        "lodes8",
+        "tiger_tracts",
+        "acs_b25077",
+        "hud_qct",
+        "opportunity_zones",
+        "wprdc_permits",
+        "osm_amenities",
+    }
+)
+
 
 def _sample_poly() -> Polygon:
     return Polygon([(-80.0, 40.4), (-79.99, 40.4), (-79.99, 40.41), (-80.0, 40.41)])
+
+
+def _assert_manifest_and_snapshot_schema_parity(
+    manifest_path: Path, data_dir: Path
+) -> tuple[dict, gpd.GeoDataFrame, gpd.GeoDataFrame]:
+    """Validate that manifest datasets and committed Parquet snapshots satisfy UI schema parity."""
+    assert manifest_path.exists(), f"Manifest file missing: {manifest_path}"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    datasets = manifest.get("datasets", {})
+    missing_datasets = sorted(REQUIRED_MANIFEST_DATASETS - set(datasets.keys()))
+    assert not missing_datasets, (
+        f"Manifest {manifest_path.name} is missing required dataset entries: {missing_datasets}"
+    )
+
+    for key in sorted(REQUIRED_MANIFEST_DATASETS):
+        meta = datasets[key]
+        assert meta.get("record_count", 0) > 0, (
+            f"Manifest dataset '{key}' must have positive record_count"
+        )
+        assert str(meta.get("refreshed_at_utc", "")).endswith("Z"), (
+            f"Manifest dataset '{key}' must have UTC refreshed_at_utc ending in 'Z'"
+        )
+        snapshot_file = data_dir / str(meta["file"])
+        assert snapshot_file.exists(), f"Snapshot file missing for '{key}': {snapshot_file.name}"
+
+    tracts_path = data_dir / str(datasets["tiger_tracts"]["file"])
+    tracts_gdf = gpd.read_parquet(tracts_path)
+    required_profile_cols = [
+        *EXPANDED_PROFILE_COLUMNS,
+        *(f"{col}_change" for col in EXPANDED_PROFILE_COLUMNS),
+        "median_household_income",
+        "total_population",
+    ]
+    missing_profile_cols = [col for col in required_profile_cols if col not in tracts_gdf.columns]
+    assert not missing_profile_cols, (
+        f"Tracts snapshot {tracts_path.name} is missing required profile columns: "
+        f"{missing_profile_cols}"
+    )
+    refresh_data.validate_tracts_snapshot(tracts_gdf)
+    assert len(tracts_gdf) == datasets["tiger_tracts"]["record_count"]
+    assert tracts_gdf["median_household_income"].notna().sum() > 0, (
+        "Tracts snapshot must contain valid non-empty median_household_income estimates"
+    )
+    assert tracts_gdf["total_population"].notna().sum() > 0, (
+        "Tracts snapshot must contain valid non-empty total_population estimates"
+    )
+    for col in EXPANDED_PROFILE_COLUMNS:
+        assert int((pd.to_numeric(tracts_gdf[col], errors="coerce") > 0).sum()) > 0, (
+            f"Tracts snapshot LODES8 profile column '{col}' must have non-empty positive counts"
+        )
+
+    permits_gdf = gpd.read_parquet(data_dir / str(datasets["wprdc_permits"]["file"]))
+    refresh_data.validate_permits_snapshot(permits_gdf)
+    assert len(permits_gdf) == datasets["wprdc_permits"]["record_count"]
+
+    osm_gdf = gpd.read_parquet(data_dir / str(datasets["osm_amenities"]["file"]))
+    refresh_data.validate_osm_snapshot(osm_gdf)
+    assert len(osm_gdf) == datasets["osm_amenities"]["record_count"]
+
+    return manifest, tracts_gdf, osm_gdf
 
 
 def test_single_authoritative_manifest_and_consolidated_workflow():
@@ -52,27 +128,182 @@ def test_single_authoritative_manifest_and_consolidated_workflow():
 
 
 def test_manifest_includes_validated_qct_oz_and_permits_snapshots():
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    datasets = manifest["datasets"]
-    required_keys = {
-        "lodes8",
-        "tiger_tracts",
-        "acs_b25077",
-        "hud_qct",
-        "opportunity_zones",
-        "wprdc_permits",
+    manifest, tracts_gdf, osm_gdf = _assert_manifest_and_snapshot_schema_parity(
+        MANIFEST_PATH, DATA_DIR
+    )
+    assert len(tracts_gdf) == 3446
+    assert len(osm_gdf) > 0
+    assert manifest["datasets"]["osm_amenities"]["record_count"] == len(osm_gdf)
+
+    app.load_osm_snapshot.clear()
+    with mock.patch("app.requests.get", side_effect=AssertionError("Live HTTP must not be called")):
+        osm_res = app.load_osm_snapshot()
+    assert osm_res["status"] == "ok"
+    assert osm_res["error"] is None
+    assert osm_res["record_count"] == len(osm_gdf)
+    assert not osm_res["data"].empty
+
+    acs_meta = manifest["datasets"]["acs_b25077"]
+    acs_result = app._build_snapshot_acs_result(
+        tracts_gdf,
+        acs_meta,
+        str(acs_meta["file"]),
+        {"acs_year": str(acs_meta["year"])},
+    )
+    assert acs_result is not None
+    merged_tracts = app.merge_acs_home_values(tracts_gdf, acs_result, str(acs_meta["year"]))
+    assert merged_tracts["median_household_income"].notna().sum() > 3000
+    assert merged_tracts["total_population"].notna().sum() > 3000
+
+    populated_tract = merged_tracts[
+        (merged_tracts["baseline_jobs"] > 0)
+        & merged_tracts["median_household_income"].notna()
+        & merged_tracts["total_population"].notna()
+    ].iloc[0]
+    profile = build_tract_industry_workforce_profile(
+        populated_tract,
+        lodes_start_year=str(manifest["datasets"]["lodes8"]["start_year"]),
+        lodes_end_year=str(manifest["datasets"]["lodes8"]["end_year"]),
+        acs_year=str(manifest["datasets"]["acs_b25077"]["year"]),
+    )
+    assert profile["has_naics_data"] is True
+    assert profile["has_earnings_data"] is True
+    assert profile["has_education_data"] is True
+    assert profile["top_sectors"]
+    assert profile["earnings_tiers"]
+    assert profile["education_mix"]
+    assert profile["median_household_income"] is not None
+    assert profile["total_population"] is not None
+
+
+def _write_minimal_valid_snapshot_bundle(tmp_path: Path) -> tuple[Path, dict]:
+    """Write a minimal valid manifest and Parquet snapshot bundle into tmp_path."""
+    tracts_data: dict[str, list] = {
+        "GEOID": ["42003010301"],
+        "baseline_jobs": [120],
+        "start_jobs": [100],
+        "baseline_high_wage_jobs": [50],
+        "start_high_wage_jobs": [40],
+        "job_growth": [20],
+        "high_wage_growth": [10],
+        "median_home_value": [240000.0],
+        "median_household_income": [72000.0],
+        "total_population": [3100.0],
+        "geometry": [_sample_poly()],
     }
-    assert required_keys.issubset(set(datasets.keys()))
+    for col in EXPANDED_PROFILE_COLUMNS:
+        tracts_data[col] = [10]
+        tracts_data[f"{col}_change"] = [2]
 
-    for key in required_keys:
-        meta = datasets[key]
-        assert meta["record_count"] > 0
-        assert meta["refreshed_at_utc"].endswith("Z")
-        assert (DATA_DIR / meta["file"]).exists(), f"Snapshot file missing for {key}"
+    gpd.GeoDataFrame(tracts_data, crs="EPSG:4326").to_parquet(
+        tmp_path / "pa_tracts.parquet", index=False
+    )
+    gpd.GeoDataFrame(
+        {
+            "GEOID": ["42003010301"],
+            "TRACT": ["010301"],
+            "NAME": ["103.01"],
+            "Designation": ["QCT"],
+            "geometry": [_sample_poly()],
+        },
+        crs="EPSG:4326",
+    ).to_parquet(tmp_path / "pa_qct.parquet", index=False)
+    gpd.GeoDataFrame(
+        {
+            "GEOID": ["42003010301"],
+            "TRACT": ["010301"],
+            "STATE_NAME": ["Pennsylvania"],
+            "Designation": ["OZ"],
+            "geometry": [_sample_poly()],
+        },
+        crs="EPSG:4326",
+    ).to_parquet(tmp_path / "pa_oz.parquet", index=False)
+    gpd.GeoDataFrame(
+        {
+            "cost": [500000.0],
+            "latitude": [40.44],
+            "longitude": [-79.99],
+            "geometry": [Point(-79.99, 40.44)],
+        },
+        crs="EPSG:4326",
+    ).to_parquet(tmp_path / "pa_permits.parquet", index=False)
+    gpd.GeoDataFrame(
+        {
+            "GEOID": ["42003010301"],
+            "amenity": ["hospital"],
+            "shop": [None],
+            "healthcare": ["hospital"],
+            "geometry": [Point(-79.99, 40.44)],
+        },
+        crs="EPSG:4326",
+    ).to_parquet(tmp_path / "pa_osm.parquet", index=False)
 
-    permits_gdf = gpd.read_parquet(DATA_DIR / datasets["wprdc_permits"]["file"])
-    refresh_data.validate_permits_snapshot(permits_gdf)
-    assert len(permits_gdf) == datasets["wprdc_permits"]["record_count"]
+    ts = "2027-01-02T00:00:00Z"
+    manifest = {
+        "schema_version": 1,
+        "snapshot_id": "20270102T000000Z",
+        "refreshed_at_utc": ts,
+        "datasets": {
+            "lodes8": {"record_count": 1, "refreshed_at_utc": ts, "file": "pa_tracts.parquet"},
+            "tiger_tracts": {
+                "record_count": 1,
+                "refreshed_at_utc": ts,
+                "file": "pa_tracts.parquet",
+            },
+            "acs_b25077": {
+                "record_count": 1,
+                "refreshed_at_utc": ts,
+                "file": "pa_tracts.parquet",
+            },
+            "hud_qct": {"record_count": 1, "refreshed_at_utc": ts, "file": "pa_qct.parquet"},
+            "opportunity_zones": {
+                "record_count": 1,
+                "refreshed_at_utc": ts,
+                "file": "pa_oz.parquet",
+            },
+            "wprdc_permits": {
+                "record_count": 1,
+                "refreshed_at_utc": ts,
+                "file": "pa_permits.parquet",
+            },
+            "osm_amenities": {
+                "record_count": 1,
+                "refreshed_at_utc": ts,
+                "file": "pa_osm.parquet",
+            },
+        },
+    }
+    manifest_path = tmp_path / "data_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest_path, manifest
+
+
+def test_schema_parity_fails_when_expanded_profile_column_missing(tmp_path: Path):
+    manifest_path, _ = _write_minimal_valid_snapshot_bundle(tmp_path)
+    _assert_manifest_and_snapshot_schema_parity(manifest_path, tmp_path)
+
+    tracts_path = tmp_path / "pa_tracts.parquet"
+    original_tracts = gpd.read_parquet(tracts_path)
+
+    for dropped_col in (
+        EXPANDED_PROFILE_COLUMNS[0],
+        "CNS16",
+        "CNS16_change",
+        "median_household_income",
+        "total_population",
+    ):
+        original_tracts.drop(columns=[dropped_col]).to_parquet(tracts_path, index=False)
+        with pytest.raises(AssertionError, match=dropped_col):
+            _assert_manifest_and_snapshot_schema_parity(manifest_path, tmp_path)
+
+
+def test_schema_parity_fails_when_osm_amenities_missing_from_manifest(tmp_path: Path):
+    manifest_path, manifest = _write_minimal_valid_snapshot_bundle(tmp_path)
+    manifest["datasets"].pop("osm_amenities")
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(AssertionError, match="osm_amenities"):
+        _assert_manifest_and_snapshot_schema_parity(manifest_path, tmp_path)
 
 
 def test_app_loads_qct_oz_and_permits_from_snapshots_without_live_http():
