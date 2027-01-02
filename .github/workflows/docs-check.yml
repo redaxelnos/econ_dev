@@ -17,6 +17,7 @@ concurrency:
 jobs:
   validate-docs-and-metadata:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Check out repository

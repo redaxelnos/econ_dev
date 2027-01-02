@@ -192,9 +192,10 @@ print('All econ_dev dependencies imported successfully')
 "
 ```
 
-### 8. Unit Test Suite
+### 8. Workflow Timeout & Unit Test Suite
 
 ```bash
+python -m pytest -v tests/test_workflow_timeouts.py
 python -m pytest -v
 ```
 
