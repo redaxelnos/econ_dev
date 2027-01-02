@@ -1009,6 +1009,8 @@ def test_impact_tabs_use_halo_scope_and_omit_duplicate_dataframes():
                 )
 
     assert found_prefixes == target_prefixes
+
+
 def test_build_tract_membership_digest_determinism_order_and_fallbacks():
     df_a = pd.DataFrame({"GEOID": ["42003010100", "42101020100"]})
     df_a_copy = pd.DataFrame({"GEOID": ["42003010100", "42101020100"]})
