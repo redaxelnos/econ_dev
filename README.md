@@ -21,7 +21,7 @@ An interactive **Streamlit + Folium + GeoPandas + OSMnx** spatial analytics and 
 
 ## Live Demo
 
-> **Status:** `pending_deployment` (see [`portfolio-metadata.json`](portfolio-metadata.json)). A verified public deployment URL has not yet been linked. Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) using `app.py` as the entrypoint (with `packages.txt` for native GIS libraries) or launch in GitHub Codespaces using `.devcontainer/devcontainer.json`. Once a public deployment URL is confirmed live, update `homepage_url` and `live_demo_status` in `portfolio-metadata.json`, link it here, and merge to `main` (which automatically runs [`.github/workflows/sync-metadata.yml`](.github/workflows/sync-metadata.yml) using a short-lived GitHub App token via `vars.METADATA_SYNC_APP_ID` / `secrets.METADATA_SYNC_APP_PRIVATE_KEY` or `vars.DATA_REFRESH_APP_ID` / `secrets.DATA_REFRESH_APP_PRIVATE_KEY` with `Administration: write`, optional fallback `secrets.METADATA_SYNC_TOKEN`, or `--dry-run` with a warning annotation on `push` if credentials are not configured); you can also trigger a live sync manually via `workflow_dispatch` or verify locally with `python scripts/sync_github_metadata.py --dry-run` (or `--check-homepage`).
+> **Status:** `pending_deployment` (see [`portfolio-metadata.json`](portfolio-metadata.json)). A verified public deployment URL has not yet been linked. Deploy directly via [Streamlit Community Cloud](https://streamlit.io/cloud) using `app.py` as the entrypoint (with `packages.txt` for native GIS libraries) or launch in GitHub Codespaces using `.devcontainer/devcontainer.json`. Once a public deployment URL is confirmed live, update `homepage_url` and `live_demo_status` in `portfolio-metadata.json`, link it here, and merge to `main` (which automatically runs [`.github/workflows/sync-metadata.yml`](.github/workflows/sync-metadata.yml) using a short-lived GitHub App token via `vars.METADATA_SYNC_APP_ID` / `secrets.METADATA_SYNC_APP_PRIVATE_KEY` or `vars.DATA_REFRESH_APP_ID` / `secrets.DATA_REFRESH_APP_PRIVATE_KEY` with `Administration: write`, optional fallback `secrets.METADATA_SYNC_TOKEN`, or `--dry-run` with a warning annotation on `push` if credentials are not configured); you can also trigger a live sync manually via `workflow_dispatch` or verify locally with `sync-github-metadata --dry-run` (or `--check-homepage`).
 
 ## Repository Contents
 
@@ -35,8 +35,7 @@ An interactive **Streamlit + Folium + GeoPandas + OSMnx** spatial analytics and 
 | [`a11y_helpers.py`](a11y_helpers.py) | Accessible summary cards, companion HTML tables, and WCAG-aligned helper styles. |
 | [`data/data_manifest.json`](data/data_manifest.json) | Machine-readable snapshot provenance, upstream vintages, timestamps, and verified record counts. |
 | [`portfolio-metadata.json`](portfolio-metadata.json) | Standardized GitHub repository metadata manifest (`description`, `topics`, `homepage_url`, `entrypoint`, `live_demo_status`). |
-| [`scripts/validate_readme_and_metadata.py`](scripts/validate_readme_and_metadata.py) | Zero-dependency CI validator checking README structure and `portfolio-metadata.json`. |
-| [`scripts/sync_github_metadata.py`](scripts/sync_github_metadata.py) | Script syncing `portfolio-metadata.json` to GitHub repository settings (automated via `sync-metadata.yml` or invoked manually). |
+| [`packages/portfolio-docs-tooling/`](packages/portfolio-docs-tooling/) | Shared zero-dependency Python CLI package (`validate-readme-and-metadata`, `sync-github-metadata`) and canonical unit tests consumed across portfolio repositories. |
 | [`.github/workflows/sync-metadata.yml`](.github/workflows/sync-metadata.yml) | Automated GitHub Actions workflow syncing `portfolio-metadata.json` on pushes to `main` touching metadata or sync files (falling back to `--dry-run` with a warning if App credentials are absent) and manual `workflow_dispatch` using a short-lived GitHub App token (`Administration: write`). |
 | [`requirements.txt`](requirements.txt) | Exact-pinned Python 3.11 package dependencies compiled from `pyproject.toml`. |
 | [`packages.txt`](packages.txt) | Native Linux GIS system libraries (`libspatialindex-dev`, `gdal-bin`, `libgdal-dev`) for GeoPandas and spatial indexing. |
@@ -84,7 +83,9 @@ Open the repository in GitHub Codespaces. `.devcontainer/devcontainer.json` auto
 
 ```bash
 pytest
-python3 scripts/validate_readme_and_metadata.py
+pip install --no-deps "portfolio-docs-tooling @ git+https://github.com/redaxelnos/econ_dev.git@5ffd4ba7db71780454aa37b6edfe82a3ff31f03e#subdirectory=packages/portfolio-docs-tooling"
+validate-readme-and-metadata
+sync-github-metadata --dry-run
 ```
 
 ## Configuration & Optional Secrets

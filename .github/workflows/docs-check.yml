@@ -28,5 +28,8 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Install portfolio-docs-tooling CLI
+        run: pip install --no-deps "portfolio-docs-tooling @ git+https://github.com/redaxelnos/econ_dev.git@5ffd4ba7db71780454aa37b6edfe82a3ff31f03e#subdirectory=packages/portfolio-docs-tooling"
+
       - name: Validate README.md and portfolio-metadata.json
-        run: python scripts/validate_readme_and_metadata.py
+        run: validate-readme-and-metadata

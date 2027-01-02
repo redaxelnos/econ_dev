@@ -6,7 +6,6 @@ on:
     paths:
       - "portfolio-metadata.json"
       - ".github/workflows/sync-metadata.yml"
-      - "scripts/sync_github_metadata.py"
   workflow_dispatch:
     inputs:
       check_homepage:
@@ -37,8 +36,11 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Install portfolio-docs-tooling CLI
+        run: pip install --no-deps "portfolio-docs-tooling @ git+https://github.com/redaxelnos/econ_dev.git@5ffd4ba7db71780454aa37b6edfe82a3ff31f03e#subdirectory=packages/portfolio-docs-tooling"
+
       - name: Validate README.md and portfolio-metadata.json
-        run: python scripts/validate_readme_and_metadata.py
+        run: validate-readme-and-metadata
 
       - name: Check credential configuration
         id: check-credentials
@@ -87,7 +89,7 @@ jobs:
         run: |
           if [ "${CREDENTIAL_SOURCE}" = "dry_run" ]; then
             echo "::warning title=Metadata sync running in dry-run mode::GitHub App credentials (vars.METADATA_SYNC_APP_ID / secrets.METADATA_SYNC_APP_PRIVATE_KEY or vars.DATA_REFRESH_APP_ID / secrets.DATA_REFRESH_APP_PRIVATE_KEY with Administration: write permission) are not configured. Running metadata sync in --dry-run mode without mutating GitHub repository settings."
-            python scripts/sync_github_metadata.py --dry-run --repo "${TARGET_REPO}"
+            sync-github-metadata --dry-run --repo "${TARGET_REPO}"
             exit 0
           fi
           if [ -z "${GITHUB_TOKEN}" ]; then
@@ -98,4 +100,4 @@ jobs:
           if [ "${CHECK_HOMEPAGE}" = "true" ]; then
             SYNC_ARGS+=(--check-homepage)
           fi
-          python scripts/sync_github_metadata.py "${SYNC_ARGS[@]}"
+          sync-github-metadata "${SYNC_ARGS[@]}"
