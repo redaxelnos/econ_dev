@@ -23,6 +23,11 @@ def test_app_has_single_sim_form_and_calibration_controls():
     assert '"Direct Jobs"' in main_src
     assert '"Multiplier Scale"' in main_src
     assert '"Local Capture Share (%)"' in main_src
+    assert '"Municipal Tax Abatement (%)"' in main_src
+    assert '"Abatement Term (Years)"' in main_src
+    assert '"Upfront Job Creation Grant ($)"' in main_src
+    assert '"Paid-For Infrastructure Outlay ($)"' in main_src
+    assert '"Public Incentive & Net Fiscal ROI"' in main_src
     assert '"Show Low / Base / High Sensitivity Band"' in main_src
     assert '"Reset to Preset Defaults"' in main_src
     assert "st.session_state.tract_input_overrides = {}" in main_src
@@ -53,6 +58,10 @@ def test_app_preserves_overrides_across_snapshot_load_and_url_sync():
         "cal_direct_",
         "cal_mult_",
         "cal_local_cap_",
+        "cal_abatement_pct_",
+        "cal_abatement_years_",
+        "cal_job_grant_",
+        "cal_infra_outlay_",
         "cal_sens_toggle_",
         "sim_anchors_",
     ):

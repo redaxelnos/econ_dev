@@ -930,3 +930,122 @@ class TestPortfolioIndicatorsAndFourTierFiscal:
         assert totals0["total_multi_tier_tax_lift"] == pytest.approx(
             base_port["total_multi_tier_tax_lift"]
         )
+
+
+class TestPortfolioIncentivePackageROI:
+    def test_multi_tract_portfolio_aggregates_incentive_outlays_and_weighted_roi(self):
+        gdf = _make_sample_gdf()
+        mods = {
+            "42003010301": ["Small / Community-Scale Hospital / Medical Center"],
+            "42003010400": ["Small / Community-Scale Fulfillment / Logistics Hub"],
+        }
+        overrides = {
+            "42003010301": {
+                "abatement_pct": 50.0,
+                "abatement_years": 5,
+                "job_grant_total": 250_000.0,
+                "infrastructure_outlay": 500_000.0,
+            },
+            "42003010400": {
+                "abatement_pct": 25.0,
+                "abatement_years": 4,
+                "job_grant_total": 100_000.0,
+                "infrastructure_outlay": 0.0,
+            },
+        }
+        portfolio = compute_scenario_portfolio(gdf, mods, tract_input_overrides=overrides)
+
+        # Tract 1: host municipal tax = $450,000 -> abated = 450,000 * 0.50 * 5 = $1,125,000
+        # Tract 2: host municipal tax = $400,000 -> abated = 400,000 * 0.25 * 4 = $400,000
+        expected_abated = 1_125_000.0 + 400_000.0
+        expected_grants = 250_000.0 + 100_000.0
+        expected_infra = 500_000.0
+        expected_outlay = expected_abated + expected_grants + expected_infra
+        expected_annual_muni = 450_000.0 + 400_000.0
+        expected_gross_10yr = expected_annual_muni * 10.0
+        expected_net_10yr = expected_gross_10yr - expected_outlay
+
+        assert portfolio["abated_municipal_tax_total"] == pytest.approx(expected_abated)
+        assert portfolio["job_grant_total"] == pytest.approx(expected_grants)
+        assert portfolio["infrastructure_outlay"] == pytest.approx(expected_infra)
+        assert portfolio["total_public_outlay"] == pytest.approx(expected_outlay)
+        assert portfolio["gross_fiscal_impact_10yr"] == pytest.approx(expected_gross_10yr)
+        assert portfolio["net_fiscal_impact_10yr"] == pytest.approx(expected_net_10yr)
+        assert portfolio["benefit_cost_ratio"] == pytest.approx(
+            round(expected_gross_10yr / expected_outlay, 2)
+        )
+        assert portfolio["public_roi_pct"] == pytest.approx(
+            round((expected_net_10yr / expected_outlay) * 100.0, 2)
+        )
+        assert portfolio["simple_payback_years"] == pytest.approx(
+            round(expected_outlay / expected_annual_muni, 2)
+        )
+        assert len(portfolio["tract_breakdowns"]) == 2
+        assert portfolio["tract_breakdowns"][0]["total_public_outlay"] == pytest.approx(1_875_000.0)
+        assert portfolio["tract_breakdowns"][1]["total_public_outlay"] == pytest.approx(500_000.0)
+
+    def test_legacy_snapshot_without_incentive_keys_defaults_to_zero_outlay_and_none_ratios(self):
+        gdf = _make_sample_gdf()
+        legacy_bundle = json.dumps(
+            {
+                "schema_version": SCENARIO_SCHEMA_VERSION,
+                "scenarios": [
+                    {
+                        "name": "Legacy Deal",
+                        "tract_modifications": {
+                            "42003010301": ["Small / Community-Scale Hospital / Medical Center"]
+                        },
+                        "tract_input_overrides": {"42003010301": {"capex": 20.0}},
+                    }
+                ],
+            }
+        )
+        snapshots, imported_names, warnings = import_scenarios_json(legacy_bundle, {})
+        assert imported_names == ["Legacy Deal"]
+        assert warnings == []
+
+        loaded_mods, loaded_overrides = load_scenario_snapshot(
+            snapshots, "Legacy Deal", include_overrides=True
+        )
+        portfolio = compute_scenario_portfolio(
+            gdf, loaded_mods, tract_input_overrides=loaded_overrides
+        )
+        assert portfolio["total_public_outlay"] == 0.0
+        assert portfolio["abated_municipal_tax_total"] == 0.0
+        assert portfolio["job_grant_total"] == 0.0
+        assert portfolio["infrastructure_outlay"] == 0.0
+        assert portfolio["gross_fiscal_impact_10yr"] == pytest.approx(4_500_000.0)
+        assert portfolio["net_fiscal_impact_10yr"] == pytest.approx(4_500_000.0)
+        assert portfolio["benefit_cost_ratio"] is None
+        assert portfolio["public_roi_pct"] is None
+        assert portfolio["simple_payback_years"] is None
+
+    def test_save_export_and_reimport_preserves_incentive_overrides(self):
+        gdf = _make_sample_gdf()
+        snapshots: dict = {}
+        overrides = {
+            "42003010301": {
+                "abatement_pct": 50.0,
+                "abatement_years": 5,
+                "job_grant_total": 250_000.0,
+                "infrastructure_outlay": 500_000.0,
+            }
+        }
+        save_scenario_snapshot(
+            snapshots,
+            "Incentivized Anchor",
+            {"42003010301": ["Small / Community-Scale Hospital / Medical Center"]},
+            tract_input_overrides=overrides,
+        )
+        exported_json = export_scenarios_json(gdf, snapshots)
+        reimported, names, warnings = import_scenarios_json(exported_json, {})
+        assert names == ["Incentivized Anchor"]
+        assert warnings == []
+
+        mods, loaded_ovr = load_scenario_snapshot(
+            reimported, "Incentivized Anchor", include_overrides=True
+        )
+        assert loaded_ovr == overrides
+        portfolio = compute_scenario_portfolio(gdf, mods, tract_input_overrides=loaded_ovr)
+        assert portfolio["total_public_outlay"] == pytest.approx(1_875_000.0)
+        assert portfolio["net_fiscal_impact_10yr"] == pytest.approx(2_625_000.0)

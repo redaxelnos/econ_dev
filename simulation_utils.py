@@ -1136,6 +1136,16 @@ SENSITIVITY_LOW_FACTOR = 0.8
 SENSITIVITY_BASE_FACTOR = 1.0
 SENSITIVITY_HIGH_FACTOR = 1.2
 
+DEFAULT_ABATEMENT_PCT = 0.0
+MIN_ABATEMENT_PCT = 0.0
+MAX_ABATEMENT_PCT = 100.0
+DEFAULT_ABATEMENT_YEARS = 0
+MIN_ABATEMENT_YEARS = 0
+MAX_ABATEMENT_YEARS = 20
+DEFAULT_JOB_GRANT_TOTAL = 0.0
+DEFAULT_INFRASTRUCTURE_OUTLAY = 0.0
+FISCAL_ROI_HORIZON_YEARS = 10
+
 # Stylized BEA / RIMS-II Pennsylvania regional per-job coefficients for secondary channels.
 # Guarantees 0 < Labor Income <= Value Added (GDP) <= Economic Output across all channels.
 INDIRECT_LABOR_INCOME_PER_JOB = 68_000.0
@@ -1190,7 +1200,61 @@ def sanitize_tract_overrides(overrides: dict[str, Any] | None) -> dict[str, floa
     if halo_tax_val is not None:
         cleaned["halo_tax_ratio"] = round(min(1.0, max(0.0, halo_tax_val)), 4)
 
+    abatement_pct_val = _parse_finite_float(overrides.get("abatement_pct"))
+    if abatement_pct_val is not None:
+        cleaned["abatement_pct"] = round(
+            min(MAX_ABATEMENT_PCT, max(MIN_ABATEMENT_PCT, abatement_pct_val)), 2
+        )
+
+    abatement_years_val = _parse_finite_float(overrides.get("abatement_years"))
+    if abatement_years_val is not None:
+        cleaned["abatement_years"] = round(
+            min(MAX_ABATEMENT_YEARS, max(MIN_ABATEMENT_YEARS, abatement_years_val))
+        )
+
+    job_grant_val = _parse_finite_float(overrides.get("job_grant_total"))
+    if job_grant_val is not None:
+        cleaned["job_grant_total"] = round(max(0.0, job_grant_val), 2)
+
+    infra_outlay_val = _parse_finite_float(overrides.get("infrastructure_outlay"))
+    if infra_outlay_val is not None:
+        cleaned["infrastructure_outlay"] = round(max(0.0, infra_outlay_val), 2)
+
     return cleaned
+
+
+def summarize_incentive_fiscal_roi(
+    annual_municipal_tax: float,
+    total_public_outlay: float,
+    horizon_years: int = FISCAL_ROI_HORIZON_YEARS,
+) -> dict[str, float | None]:
+    """Compute 10-year gross/net fiscal impact, BCR, public ROI %, and simple payback year.
+
+    Guards against division by zero when total public outlay or annual municipal tax lift is zero.
+    """
+    annual_tax = max(0.0, float(annual_municipal_tax))
+    outlay = max(0.0, float(total_public_outlay))
+    gross_10yr = round(annual_tax * float(horizon_years), 2)
+    net_10yr = round(gross_10yr - outlay, 2)
+
+    if outlay > 0.0:
+        benefit_cost_ratio: float | None = round(gross_10yr / outlay, 2)
+        public_roi_pct: float | None = round((net_10yr / outlay) * 100.0, 2)
+        simple_payback_years: float | None = (
+            round(outlay / annual_tax, 2) if annual_tax > 0.0 else None
+        )
+    else:
+        benefit_cost_ratio = None
+        public_roi_pct = None
+        simple_payback_years = None
+
+    return {
+        "gross_fiscal_impact_10yr": gross_10yr,
+        "net_fiscal_impact_10yr": net_10yr,
+        "benefit_cost_ratio": benefit_cost_ratio,
+        "public_roi_pct": public_roi_pct,
+        "simple_payback_years": simple_payback_years,
+    }
 
 
 def compute_preset_baseline_totals(anchors: Iterable[str]) -> dict[str, float]:
@@ -1585,6 +1649,24 @@ def compute_tract_io_projection(
     total_tax_municipal = round(host_tax_municipal + halo_tax_municipal, 2)
     total_multi_tier_tax = round(host_tax_total + halo_tax_total, 2)
 
+    # Public Incentive Package & 10-Year Net Fiscal ROI (netted against host municipal tax)
+    abatement_pct = float(sanitized_overrides.get("abatement_pct", DEFAULT_ABATEMENT_PCT))
+    abatement_years = int(sanitized_overrides.get("abatement_years", DEFAULT_ABATEMENT_YEARS))
+    job_grant_total = float(sanitized_overrides.get("job_grant_total", DEFAULT_JOB_GRANT_TOTAL))
+    infrastructure_outlay = float(
+        sanitized_overrides.get("infrastructure_outlay", DEFAULT_INFRASTRUCTURE_OUTLAY)
+    )
+    abated_municipal_tax_total = round(
+        float(host_tax_municipal) * (abatement_pct / 100.0) * abatement_years, 2
+    )
+    total_public_outlay = round(
+        abated_municipal_tax_total + job_grant_total + infrastructure_outlay, 2
+    )
+    incentive_roi = summarize_incentive_fiscal_roi(
+        annual_municipal_tax=float(host_tax_municipal),
+        total_public_outlay=total_public_outlay,
+    )
+
     halo_data = halo_info or {
         "zone_type": "Unknown",
         "halo_radius_miles": 0.0,
@@ -1614,6 +1696,10 @@ def compute_tract_io_projection(
             "local_capture": DEFAULT_LOCAL_CAPTURE,
             "halo_capture": DEFAULT_HALO_CAPTURE,
             "halo_tax_ratio": DEFAULT_HALO_TAX_RATIO,
+            "abatement_pct": DEFAULT_ABATEMENT_PCT,
+            "abatement_years": DEFAULT_ABATEMENT_YEARS,
+            "job_grant_total": DEFAULT_JOB_GRANT_TOTAL,
+            "infrastructure_outlay": DEFAULT_INFRASTRUCTURE_OUTLAY,
         },
         "overrides_applied": dict(sanitized_overrides),
         "max_build_years": max_build_years,
@@ -1671,6 +1757,17 @@ def compute_tract_io_projection(
         "total_tax_county": total_tax_county,
         "total_tax_municipal": total_tax_municipal,
         "total_multi_tier_tax": total_multi_tier_tax,
+        "abatement_pct": abatement_pct,
+        "abatement_years": abatement_years,
+        "job_grant_total": job_grant_total,
+        "infrastructure_outlay": infrastructure_outlay,
+        "abated_municipal_tax_total": abated_municipal_tax_total,
+        "total_public_outlay": total_public_outlay,
+        "gross_fiscal_impact_10yr": incentive_roi["gross_fiscal_impact_10yr"],
+        "net_fiscal_impact_10yr": incentive_roi["net_fiscal_impact_10yr"],
+        "benefit_cost_ratio": incentive_roi["benefit_cost_ratio"],
+        "public_roi_pct": incentive_roi["public_roi_pct"],
+        "simple_payback_years": incentive_roi["simple_payback_years"],
         "zone_type": halo_data.get("zone_type", "Unknown"),
         "halo_radius_miles": halo_data.get("halo_radius_miles", 0.0),
         "spillover_geoids": list(halo_data.get("spillover_geoids", [])),
@@ -1817,6 +1914,26 @@ def build_fiscal_impact_summary_df(projection: dict[str, Any]) -> pd.DataFrame:
         },
     ]
     return pd.DataFrame(rows).set_index("Tax Tier")
+
+
+def build_incentive_roi_comparison_df(projection: dict[str, Any]) -> pd.DataFrame:
+    """Build 10-Year Gross Fiscal Gain vs. Total Public Outlay DataFrame for accessible charting."""
+    gross_10yr = round(
+        float(
+            projection.get(
+                "gross_fiscal_impact_10yr",
+                float(projection.get("host_tax_municipal", projection.get("tot_tax", 0.0)))
+                * FISCAL_ROI_HORIZON_YEARS,
+            )
+        ),
+        2,
+    )
+    total_outlay = round(float(projection.get("total_public_outlay", 0.0)), 2)
+    rows = [
+        {"Component": "10-Year Gross Fiscal Gain", "Amount ($)": gross_10yr},
+        {"Component": "Total Public Outlay", "Amount ($)": total_outlay},
+    ]
+    return pd.DataFrame(rows).set_index("Component")
 
 
 def build_phase_timeline_df(projection: dict[str, Any]) -> pd.DataFrame:
@@ -2059,6 +2176,41 @@ def build_scenario_export_records(
                 "total_multi_tier_tax_yield": round(
                     float(proj.get("total_multi_tier_tax", proj["tot_tax"] + proj["halo_tax"])), 2
                 ),
+                "abatement_pct": round(float(proj.get("abatement_pct", DEFAULT_ABATEMENT_PCT)), 2),
+                "abatement_years": int(proj.get("abatement_years", DEFAULT_ABATEMENT_YEARS)),
+                "job_grant_total": round(
+                    float(proj.get("job_grant_total", DEFAULT_JOB_GRANT_TOTAL)), 2
+                ),
+                "infrastructure_outlay": round(
+                    float(proj.get("infrastructure_outlay", DEFAULT_INFRASTRUCTURE_OUTLAY)), 2
+                ),
+                "abated_municipal_tax_total": round(
+                    float(proj.get("abated_municipal_tax_total", 0.0)), 2
+                ),
+                "total_public_outlay": round(float(proj.get("total_public_outlay", 0.0)), 2),
+                "gross_fiscal_impact_10yr": round(
+                    float(
+                        proj.get(
+                            "gross_fiscal_impact_10yr",
+                            float(proj.get("host_tax_municipal", proj["tot_tax"]))
+                            * FISCAL_ROI_HORIZON_YEARS,
+                        )
+                    ),
+                    2,
+                ),
+                "net_fiscal_impact_10yr": round(
+                    float(
+                        proj.get(
+                            "net_fiscal_impact_10yr",
+                            float(proj.get("host_tax_municipal", proj["tot_tax"]))
+                            * FISCAL_ROI_HORIZON_YEARS,
+                        )
+                    ),
+                    2,
+                ),
+                "benefit_cost_ratio": proj.get("benefit_cost_ratio"),
+                "public_roi_pct": proj.get("public_roi_pct"),
+                "simple_payback_years": proj.get("simple_payback_years"),
                 "sensitivity_local_jobs_low": band["local_jobs_created"]["low"],
                 "sensitivity_local_jobs_base": band["local_jobs_created"]["base"],
                 "sensitivity_local_jobs_high": band["local_jobs_created"]["high"],
@@ -2457,6 +2609,10 @@ _OVERRIDE_URL_SHORT_KEYS: dict[str, str] = {
     "multiplier_scale": "m",
     "local_capture": "l",
     "halo_tax_ratio": "h",
+    "abatement_pct": "ap",
+    "abatement_years": "ay",
+    "job_grant_total": "jg",
+    "infrastructure_outlay": "io",
 }
 _URL_SHORT_TO_OVERRIDE_KEY: dict[str, str] = {v: k for k, v in _OVERRIDE_URL_SHORT_KEYS.items()}
 
@@ -3079,6 +3235,103 @@ def export_scenario_html_brief(
     total_tax_county = host_tax_county + halo_tax_county
     total_tax_municipal = host_tax_municipal + halo_tax_municipal
     total_multi_tier_tax = host_tax_all_tiers + halo_tax_all_tiers
+
+    total_abated_tax = round(
+        sum(float(r.get("abated_municipal_tax_total", 0.0)) for r in records), 2
+    )
+    total_job_grant = round(sum(float(r.get("job_grant_total", 0.0)) for r in records), 2)
+    total_infra_outlay = round(sum(float(r.get("infrastructure_outlay", 0.0)) for r in records), 2)
+    total_public_outlay = round(
+        sum(
+            float(
+                r.get(
+                    "total_public_outlay",
+                    float(r.get("abated_municipal_tax_total", 0.0))
+                    + float(r.get("job_grant_total", 0.0))
+                    + float(r.get("infrastructure_outlay", 0.0)),
+                )
+            )
+            for r in records
+        ),
+        2,
+    )
+    brief_incentive_roi = summarize_incentive_fiscal_roi(
+        annual_municipal_tax=host_tax_municipal,
+        total_public_outlay=total_public_outlay,
+    )
+    gross_fiscal_10yr = float(brief_incentive_roi["gross_fiscal_impact_10yr"] or 0.0)
+    net_fiscal_10yr = float(brief_incentive_roi["net_fiscal_impact_10yr"] or 0.0)
+    brief_bcr = brief_incentive_roi["benefit_cost_ratio"]
+    brief_roi_pct = brief_incentive_roi["public_roi_pct"]
+    brief_payback_yr = brief_incentive_roi["simple_payback_years"]
+    brief_bcr_display = f"{brief_bcr:.2f}x" if brief_bcr is not None else "N/A"
+    brief_roi_display = f"{brief_roi_pct:+.1f}%" if brief_roi_pct is not None else "N/A"
+    brief_payback_display = (
+        f"Year {brief_payback_yr:.1f}" if brief_payback_yr is not None else "N/A"
+    )
+    brief_net_sign = "+" if net_fiscal_10yr > 0 else ("-" if net_fiscal_10yr < 0 else "")
+    brief_net_display = f"{brief_net_sign}{_format_currency_compact(abs(net_fiscal_10yr))}"
+    brief_incentive_note = (
+        "No incentives modeled — gross 10-year host municipal tax revenue is unencumbered."
+        if total_public_outlay <= 0.0
+        else (
+            "Public outlays (abated municipal taxes, job grants, and paid-for infrastructure) "
+            "are netted against 10-year host municipal tax lift."
+        )
+    )
+    incentive_roi_section_html = (
+        '<section class="brief-section">'
+        "<h2>Incentive Package &amp; Public ROI</h2>"
+        '<div class="table-wrap">'
+        "<table>"
+        "<caption>Public Incentive Package &amp; 10-Year Net Fiscal Return Summary</caption>"
+        "<thead><tr>"
+        '<th scope="col" style="width:65%">Incentive &amp; Fiscal Return Metric</th>'
+        '<th scope="col" class="num" style="width:35%">Projected Value</th>'
+        "</tr></thead>"
+        "<tbody>"
+        "<tr>"
+        "<td>10-Year Gross Host Municipal Tax Lift</td>"
+        f'<td class="num">{esc(_format_currency_compact(gross_fiscal_10yr))}</td>'
+        "</tr>"
+        "<tr>"
+        "<td>Abated Municipal Tax (Over Abatement Term)</td>"
+        f'<td class="num">{esc(_format_currency_compact(total_abated_tax))}</td>'
+        "</tr>"
+        "<tr>"
+        "<td>Upfront Job Creation Grants</td>"
+        f'<td class="num">{esc(_format_currency_compact(total_job_grant))}</td>'
+        "</tr>"
+        "<tr>"
+        "<td>Paid-For Infrastructure Outlay</td>"
+        f'<td class="num">{esc(_format_currency_compact(total_infra_outlay))}</td>'
+        "</tr>"
+        "<tr>"
+        '<td class="strong">Total Public Outlay</td>'
+        f'<td class="num strong">{esc(_format_currency_compact(total_public_outlay))}</td>'
+        "</tr>"
+        "<tr>"
+        '<td class="strong">Net Fiscal Impact (10-Year)</td>'
+        f'<td class="num strong">{esc(brief_net_display)}</td>'
+        "</tr>"
+        "<tr>"
+        "<td>Benefit-Cost Ratio (Gross Gain / Public Outlay)</td>"
+        f'<td class="num">{esc(brief_bcr_display)}</td>'
+        "</tr>"
+        "<tr>"
+        "<td>Public ROI (%)</td>"
+        f'<td class="num">{esc(brief_roi_display)}</td>'
+        "</tr>"
+        "<tr>"
+        "<td>Simple Payback Period</td>"
+        f'<td class="num">{esc(brief_payback_display)}</td>'
+        "</tr>"
+        "</tbody>"
+        "</table>"
+        "</div>"
+        f'<p class="footer-note">{esc(brief_incentive_note)}</p>'
+        "</section>"
+    )
 
     total_indirect_jobs_all = total_local_indirect + total_halo_indirect
     total_induced_jobs_all = (
@@ -4018,6 +4271,8 @@ def export_scenario_html_brief(
           </table>
         </div>
       </section>
+
+      {incentive_roi_section_html}
 
       <section class="brief-section">
         <h2>Deployed Anchor Portfolio</h2>
