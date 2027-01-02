@@ -3717,9 +3717,9 @@ def render_tract_industry_workforce_profile(
         render_semantic_list(
             [
                 f"**Population-Weighted Median Household Income "
-                f"({profile['acs_vintage']}, B19013_001E — {inc_cov}):** "
+                f"({profile['acs_vintage']} — {inc_cov}):** "
                 f"`{profile['median_household_income_display']}`",
-                f"**Total Population ({profile['acs_vintage']}, B01003_001E — {pop_cov}):** "
+                f"**Total Population ({profile['acs_vintage']} — {pop_cov}):** "
                 f"`{profile['total_population_display']}`",
             ]
         )
@@ -3736,12 +3736,24 @@ def render_tract_industry_workforce_profile(
 
         render_semantic_list(
             [
-                f"**Median Household Income ({profile['acs_vintage']}, B19013_001E):** "
+                f"**Median Household Income ({profile['acs_vintage']}):** "
                 f"`{profile['median_household_income_display']}`",
-                f"**Total Population ({profile['acs_vintage']}, B01003_001E):** "
+                f"**Total Population ({profile['acs_vintage']}):** "
                 f"`{profile['total_population_display']}`",
             ]
         )
+
+    if (
+        not profile["has_naics_data"]
+        and not profile["has_earnings_data"]
+        and not profile["has_education_data"]
+    ):
+        st.info(
+            f"Detailed NAICS sector, earnings-tier, and worker education breakdowns are not "
+            f"included in this local snapshot ({profile['lodes_vintage']}). "
+            "Run `python scripts/refresh_data.py --output-dir data` to refresh local data snapshots."
+        )
+        return profile
 
     render_heading(f"Top 5 NAICS Sectors ({lodes_end})", level=3, visual_level="compact")
     if profile["top_sectors"]:

@@ -1,5 +1,6 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
+  "has_expanded_profile": true,
   "snapshot_id": "20270102T021052Z",
   "refreshed_at_utc": "2027-01-02T02:10:52Z",
   "geometry_simplify_tolerance": 0.001,
@@ -12,6 +13,8 @@
       "source_agency": "U.S. Census Bureau (LEHD)",
       "upstream_endpoint": "https://lehd.ces.census.gov/data/lodes/LODES8/pa/wac/pa_wac_S000_JT00_2024.csv.gz (vs 2019)",
       "record_count": 3443,
+      "has_expanded_profile_columns": true,
+      "expanded_profile_column_count": 30,
       "refreshed_at_utc": "2027-01-02T02:10:52Z",
       "file": "pa_tracts_lodes8_acs_20270102T021052Z.parquet"
     },
@@ -33,6 +36,10 @@
       "record_count": 3446,
       "valid_value_count": 3351,
       "suppressed_count": 95,
+      "income_valid_value_count": 3377,
+      "income_suppressed_count": 69,
+      "population_valid_value_count": 3446,
+      "population_suppressed_count": 0,
       "refreshed_at_utc": "2027-01-02T02:10:52Z",
       "file": "pa_tracts_lodes8_acs_20270102T021052Z.parquet"
     },
