@@ -116,6 +116,70 @@ class TestSpatialIndexAndVectorizedMapHelpers:
         )
         assert app.detect_tract_osm_features(infra, pgh_geom) == ["Clinic", "Hospital"]
 
+    def test_detect_and_count_tract_osm_features_uses_catchment_ring_when_active(self):
+        gdf = _make_sample_tracts()
+        pgh_geom = gdf.loc[gdf["GEOID"] == "42003010300", "geometry"].iloc[0]
+        # Buffer covers nearby neighbor amenity outside pgh_geom, but excludes Philadelphia
+        ring_geom = pgh_geom.buffer(0.05)
+        infra = gpd.GeoDataFrame(
+            {
+                "GEOID": ["42003010300", "42003010400", "42003010400", "42101000100"],
+                "amenity": ["hospital", "supermarket", "hospital", "bank"],
+                "healthcare": [None, None, None, None],
+                "shop": [None, None, None, None],
+            },
+            geometry=[
+                Point(-80.00, 40.44),  # Inside host tract
+                Point(-79.95, 40.44),  # Outside host tract, inside ring
+                Point(-79.94, 40.44),  # Outside host tract, inside ring
+                Point(-75.18, 39.96),  # Far away in Philadelphia
+            ],
+            crs="EPSG:4326",
+        )
+        # Single-tract scope filters strictly to primary_geoid
+        assert app.detect_tract_osm_features(infra, pgh_geom, primary_geoid="42003010300") == [
+            "Hospital"
+        ]
+        # Ring scope bypasses primary_geoid filter and intersects ring_geom
+        assert app.detect_tract_osm_features(
+            infra, pgh_geom, primary_geoid="42003010300", catchment_geom=ring_geom
+        ) == ["Hospital", "Supermarket"]
+        assert app.count_tract_osm_features(
+            infra, pgh_geom, primary_geoid="42003010300", catchment_geom=ring_geom
+        ) == [("Hospital", 2), ("Supermarket", 1)]
+
+    def test_add_trade_area_ring_layer_adds_dashed_teal_geojson_only_for_ring_scope(self):
+        import folium
+
+        gdf = _make_sample_tracts()
+        pgh_geom = gdf.loc[gdf["GEOID"] == "42003010300", "geometry"].iloc[0]
+        ring_geom = pgh_geom.buffer(0.05)
+
+        m_single = folium.Map(location=[40.44, -79.99], zoom_start=12)
+        assert (
+            app._add_trade_area_ring_layer(
+                m_single, {"is_ring": False, "ring_geometry": None, "scope_label": "Selected Tract"}
+            )
+            is False
+        )
+
+        m_ring = folium.Map(location=[40.44, -79.99], zoom_start=12)
+        added = app._add_trade_area_ring_layer(
+            m_ring,
+            {
+                "is_ring": True,
+                "ring_geometry": ring_geom,
+                "scope_label": "3-Mile Ring",
+                "tract_count": 12,
+            },
+        )
+        assert added is True
+        geojson_children = [
+            child for child in m_ring._children.values() if isinstance(child, folium.GeoJson)
+        ]
+        assert len(geojson_children) == 1
+        assert geojson_children[0].layer_name == "3-Mile Ring Trade Area (12 tracts)"
+
     def test_build_permit_heatmap_points_returns_lat_lng_cost_rows(self):
         permits = gpd.GeoDataFrame(
             {"cost": [100000.0, 250000.0]},

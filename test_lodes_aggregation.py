@@ -10,6 +10,7 @@ from lodes_aggregation import (
     NAICS_SECTOR_LABELS,
     WORKER_AGE_COLUMNS,
     aggregate_wac_chunks,
+    build_catchment_industry_workforce_profile,
     build_tract_industry_workforce_profile,
     build_xwalk_map,
 )
@@ -290,3 +291,159 @@ def test_build_tract_industry_workforce_profile_valid_suppressed_zero_and_legacy
     assert zero_pop_profile["has_naics_data"] is False
     assert zero_pop_profile["has_earnings_data"] is False
     assert zero_pop_profile["has_education_data"] is False
+
+
+def test_build_catchment_industry_workforce_profile_summation_and_suppressed_acs():
+    rows = pd.DataFrame(
+        [
+            {
+                "GEOID": "42003020100",
+                "baseline_jobs": 1000,
+                "job_growth": 120,
+                "total_population": 2000.0,
+                "median_household_income": 60000.0,
+                "baseline_home_value": 200000.0,
+                "home_value_is_verified": True,
+                "CNS16": 400,
+                "CNS16_change": 50,
+                "CNS12": 200,
+                "CNS12_change": 20,
+                "CE01": 200,
+                "CE02": 300,
+                "CE03": 500,
+                "CD01": 50,
+                "CD02": 150,
+                "CD03": 200,
+                "CD04": 400,
+            },
+            {
+                "GEOID": "42003020200",
+                "baseline_jobs": 500,
+                "job_growth": -20,
+                "total_population": 6000.0,
+                "median_household_income": 100000.0,
+                "baseline_home_value": 400000.0,
+                "home_value_is_verified": True,
+                "CNS16": 100,
+                "CNS16_change": -10,
+                "CNS12": 150,
+                "CNS12_change": 30,
+                "CE01": 100,
+                "CE02": 150,
+                "CE03": 250,
+                "CD01": 50,
+                "CD02": 100,
+                "CD03": 100,
+                "CD04": 250,
+            },
+            {
+                # Industrial / low-population tract with suppressed ACS income & unverified proxy HV
+                "GEOID": "42003980000",
+                "baseline_jobs": 300,
+                "job_growth": 50,
+                "total_population": np.nan,
+                "median_household_income": -666666666.0,
+                "baseline_home_value": 999999.0,
+                "home_value_is_verified": False,
+                "CNS16": 50,
+                "CNS16_change": 10,
+                "CNS12": 50,
+                "CNS12_change": 0,
+                "CE01": 50,
+                "CE02": 100,
+                "CE03": 150,
+                "CD01": 0,
+                "CD02": 50,
+                "CD03": 100,
+                "CD04": 150,
+            },
+        ]
+    )
+
+    profile = build_catchment_industry_workforce_profile(
+        rows,
+        "2019",
+        "2024",
+        "2024",
+        scope_label="3-Mile Ring",
+        radius_miles=3,
+    )
+
+    assert profile["is_catchment"] is True
+    assert profile["scope_label"] == "3-Mile Ring"
+    assert profile["radius_miles"] == 3
+    assert profile["tract_count"] == 3
+    assert profile["baseline_jobs"] == 1800
+    assert profile["job_growth"] == 150
+    assert profile["total_population"] == 8000.0
+    assert profile["total_population_display"] == "8,000"
+    assert profile["verified_population_tracts"] == 2
+    assert profile["excluded_population_tracts"] == 1
+
+    # Population-weighted income: (60000*2000 + 100000*6000) / 8000 = 90000
+    assert profile["median_household_income"] == 90000.0
+    assert profile["median_household_income_display"] == "$90,000"
+    assert profile["verified_income_tracts"] == 2
+    assert profile["excluded_income_tracts"] == 1
+
+    # Population-weighted home value excludes unverified proxy row: (200000*2000 + 400000*6000) / 8000 = 350000
+    assert profile["baseline_home_value"] == 350000.0
+    assert profile["baseline_home_value_display"] == "$350,000"
+    assert profile["verified_home_value_tracts"] == 2
+    assert profile["excluded_home_value_tracts"] == 1
+
+    # NAICS summation across all 3 tracts
+    assert profile["top_sectors"][0]["code"] == "CNS16"
+    assert profile["top_sectors"][0]["jobs"] == 550
+    assert profile["top_sectors"][0]["change_display"] == "+50"
+    assert profile["top_sectors"][1]["code"] == "CNS12"
+    assert profile["top_sectors"][1]["jobs"] == 400
+    assert profile["top_sectors"][1]["change_display"] == "+50"
+
+    # Earnings and education sums
+    assert [row["jobs"] for row in profile["earnings_tiers"]] == [350, 550, 900]
+    assert [row["jobs"] for row in profile["education_mix"]] == [100, 300, 400, 800]
+
+
+def test_build_catchment_profile_all_suppressed_acs_never_fabricates_values():
+    suppressed_rows = pd.DataFrame(
+        [
+            {
+                "baseline_jobs": 200,
+                "job_growth": 10,
+                "total_population": np.nan,
+                "median_household_income": np.nan,
+                "baseline_home_value": 180000.0,
+                "home_value_is_verified": False,
+            },
+            {
+                "baseline_jobs": 100,
+                "job_growth": -5,
+                "total_population": np.nan,
+                "median_household_income": -666666666.0,
+                "baseline_home_value": np.nan,
+                "home_value_is_verified": False,
+            },
+        ]
+    )
+    profile = build_catchment_industry_workforce_profile(
+        suppressed_rows, "2019", "2024", "2024", scope_label="5-Mile Ring", radius_miles=5
+    )
+    assert profile["baseline_jobs"] == 300
+    assert profile["job_growth"] == 5
+    assert profile["median_household_income"] is None
+    assert profile["median_household_income_display"] == ACS_ESTIMATE_UNAVAILABLE_LABEL
+    assert profile["total_population"] is None
+    assert profile["total_population_display"] == ACS_ESTIMATE_UNAVAILABLE_LABEL
+    assert profile["baseline_home_value"] is None
+    assert profile["baseline_home_value_display"] == ACS_ESTIMATE_UNAVAILABLE_LABEL
+    assert profile["verified_income_tracts"] == 0
+    assert profile["excluded_income_tracts"] == 2
+    assert profile["verified_home_value_tracts"] == 0
+    assert profile["excluded_home_value_tracts"] == 2
+
+    empty_profile = build_catchment_industry_workforce_profile(
+        pd.DataFrame(), "2019", "2024", "2024", scope_label="1-Mile Ring", radius_miles=1
+    )
+    assert empty_profile["tract_count"] == 0
+    assert empty_profile["median_household_income_display"] == ACS_ESTIMATE_UNAVAILABLE_LABEL

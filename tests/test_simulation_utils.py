@@ -24,6 +24,8 @@ from simulation_utils import (
     MAX_MODS_PARAM_LENGTH,
     MAX_URL_HYDRATION_WARNINGS,
     MAX_URL_QUERY_LENGTH,
+    TRADE_AREA_RING_RADIUS_METERS,
+    TRADE_AREA_SCOPE_OPTIONS,
     _decompress_mods_payload,
     apply_recommended_anchor,
     build_economic_indicator_summary_df,
@@ -43,6 +45,7 @@ from simulation_utils import (
     compute_sensitivity_band,
     compute_spillover_halo,
     compute_tract_io_projection,
+    compute_trade_area_catchment,
     decode_scenario_url_state,
     encode_scenario_url_state,
     export_scenario_csv,
@@ -2207,3 +2210,89 @@ class TestEconomicIndicatorsAndFourTierFiscal:
         )
         assert html_text2 != html_text
         assert records2 != records
+
+
+class TestTradeAreaCatchment:
+    def _make_concentric_tracts(self) -> gpd.GeoDataFrame:
+        """Build 4 tracts at ~1.1 km, ~3.9 km, and ~6.7 km (EPSG:3857) east of host tract."""
+        # In EPSG:3857, 1 deg lon == 111,319.5 m; host eastern edge is -79.995
+        host = Polygon([(-80.005, 40.435), (-79.995, 40.435), (-79.995, 40.445), (-80.005, 40.445)])
+        near_1mi = Polygon(
+            [(-79.985, 40.435), (-79.975, 40.435), (-79.975, 40.445), (-79.985, 40.445)]
+        )
+        mid_3mi = Polygon(
+            [(-79.960, 40.435), (-79.950, 40.435), (-79.950, 40.445), (-79.960, 40.445)]
+        )
+        far_5mi = Polygon(
+            [(-79.935, 40.435), (-79.925, 40.435), (-79.925, 40.445), (-79.935, 40.445)]
+        )
+        distant = Polygon(
+            [(-75.190, 39.930), (-75.140, 39.930), (-75.140, 39.970), (-75.190, 39.970)]
+        )
+        return gpd.GeoDataFrame(
+            {
+                "GEOID": [
+                    "42003020100",
+                    "42003020200",
+                    "42003020300",
+                    "42003020400",
+                    "42101000100",
+                ]
+            },
+            geometry=[host, near_1mi, mid_3mi, far_5mi, distant],
+            crs="EPSG:4326",
+        )
+
+    def test_selected_tract_returns_host_only_without_ring(self):
+        gdf = self._make_concentric_tracts()
+        lookup = build_spillover_spatial_lookup(gdf)
+        res = compute_trade_area_catchment(
+            gdf, "42003020100", "Selected Tract", spatial_lookup=lookup
+        )
+        assert res["is_ring"] is False
+        assert res["radius_miles"] == 0
+        assert res["radius_m"] == 0.0
+        assert res["ring_geometry"] is None
+        assert res["intersecting_geoids"] == ["42003020100"]
+        assert res["neighbor_geoids"] == []
+        assert res["tract_count"] == 1
+        assert res["error"] is None
+
+    def test_ring_radii_expand_intersecting_tracts_via_strtree_without_anchors(self):
+        gdf = self._make_concentric_tracts()
+        lookup = build_spillover_spatial_lookup(gdf)
+
+        assert TRADE_AREA_SCOPE_OPTIONS == (
+            "Selected Tract",
+            "1-Mile Ring",
+            "3-Mile Ring",
+            "5-Mile Ring",
+        )
+        assert TRADE_AREA_RING_RADIUS_METERS["1-Mile Ring"] == pytest.approx(1609.34)
+        assert TRADE_AREA_RING_RADIUS_METERS["3-Mile Ring"] == pytest.approx(4828.03)
+        assert TRADE_AREA_RING_RADIUS_METERS["5-Mile Ring"] == pytest.approx(8046.72)
+
+        r1 = compute_trade_area_catchment(gdf, "42003020100", "1-Mile Ring", spatial_lookup=lookup)
+        r3 = compute_trade_area_catchment(gdf, "42003020100", "3-Mile Ring", spatial_lookup=lookup)
+        r5 = compute_trade_area_catchment(gdf, "42003020100", "5-Mile Ring", spatial_lookup=lookup)
+
+        assert r1["is_ring"] is True and r1["ring_geometry"] is not None
+        assert set(r1["intersecting_geoids"]) == {"42003020100", "42003020200"}
+        assert r1["neighbor_geoids"] == ["42003020200"]
+        assert r1["tract_count"] == 2
+
+        assert set(r3["intersecting_geoids"]) == {"42003020100", "42003020200", "42003020300"}
+        assert r3["tract_count"] == 3
+
+        assert set(r5["intersecting_geoids"]) == {
+            "42003020100",
+            "42003020200",
+            "42003020300",
+            "42003020400",
+        }
+        assert "42101000100" not in r5["intersecting_geoids"]
+        assert r5["tract_count"] == 4
+
+        # Verify spillover halo remains independent (empty when no anchors deployed)
+        halo = compute_spillover_halo(gdf, "42003020100", [], spatial_lookup=lookup)
+        assert halo["spillover_geoids"] == []
