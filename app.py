@@ -2856,7 +2856,7 @@ def _build_snapshot_acs_result(
     snapshot_file: str,
     data_config: dict,
 ) -> dict[str, Any] | None:
-    """Extract verified ACS B25077 median home values from a loaded Census GeoParquet snapshot."""
+    """Extract verified ACS B25077, B19013, and B01003 estimates from a loaded Census GeoParquet snapshot."""
     if (
         gdf_census is None
         or gdf_census.empty
@@ -2868,12 +2868,26 @@ def _build_snapshot_acs_result(
     valid_mask = values.notna() & (values > 0)
     if not valid_mask.any():
         return None
-    acs_df = pd.DataFrame(
-        {
-            "GEOID": gdf_census.loc[valid_mask, "GEOID"].astype(str),
-            "acs_home_value": values.loc[valid_mask].astype(float),
-        }
-    ).drop_duplicates(subset=["GEOID"])
+
+    acs_payload: dict[str, pd.Series] = {
+        "GEOID": gdf_census["GEOID"].astype(str),
+        "acs_home_value": values.where(valid_mask, np.nan).astype(float),
+    }
+    row_mask = valid_mask.copy()
+    if "median_household_income" in gdf_census.columns:
+        income_vals = pd.to_numeric(gdf_census["median_household_income"], errors="coerce")
+        valid_income = income_vals.notna() & (income_vals > 0)
+        acs_payload["acs_median_household_income"] = income_vals.where(valid_income, np.nan).astype(
+            float
+        )
+        row_mask = row_mask | valid_income
+    if "total_population" in gdf_census.columns:
+        pop_vals = pd.to_numeric(gdf_census["total_population"], errors="coerce")
+        valid_pop = pop_vals.notna() & (pop_vals >= 0)
+        acs_payload["acs_total_population"] = pop_vals.where(valid_pop, np.nan).astype(float)
+        row_mask = row_mask | valid_pop
+
+    acs_df = pd.DataFrame(acs_payload).loc[row_mask].drop_duplicates(subset=["GEOID"])
     acs_year = str(acs_meta.get("year") or data_config["acs_year"])
     loaded_at = str(acs_meta.get("refreshed_at_utc") or _utc_now_str())
     return {

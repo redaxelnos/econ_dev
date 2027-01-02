@@ -66,18 +66,29 @@ def test_validate_geodataframe_rejects_empty_and_missing_columns():
         )
 
 
+def _valid_tracts_row(**overrides) -> dict[str, list]:
+    base: dict[str, list] = {
+        "GEOID": ["42003010301"],
+        "baseline_jobs": [100],
+        "start_jobs": [80],
+        "baseline_high_wage_jobs": [40],
+        "job_growth": [20],
+        "high_wage_growth": [10],
+        "median_home_value": [240000.0],
+        "median_household_income": [72000.0],
+        "total_population": [3100.0],
+        "geometry": [_sample_poly()],
+    }
+    for col in refresh_data.EXPANDED_PROFILE_COLUMNS:
+        base[col] = [10]
+        base[f"{col}_change"] = [2]
+    base.update(overrides)
+    return base
+
+
 def test_validate_tracts_snapshot_rejects_negative_acs():
     gdf = gpd.GeoDataFrame(
-        {
-            "GEOID": ["42003010301"],
-            "baseline_jobs": [100],
-            "start_jobs": [80],
-            "baseline_high_wage_jobs": [40],
-            "job_growth": [20],
-            "high_wage_growth": [10],
-            "median_home_value": [-666666666.0],
-            "geometry": [_sample_poly()],
-        },
+        _valid_tracts_row(median_home_value=[-666666666.0]),
         crs="EPSG:4326",
     )
     with pytest.raises(refresh_data.ValidationError, match="non-positive"):
@@ -109,7 +120,15 @@ def test_generated_manifest_and_parquet_snapshots_valid():
     assert manifest["snapshot_id"]
     assert manifest["refreshed_at_utc"].endswith("Z")
     datasets = manifest["datasets"]
-    expected_keys = {"lodes8", "tiger_tracts", "acs_b25077", "hud_qct", "opportunity_zones"}
+    expected_keys = {
+        "lodes8",
+        "tiger_tracts",
+        "acs_b25077",
+        "hud_qct",
+        "opportunity_zones",
+        "wprdc_permits",
+        "osm_amenities",
+    }
     assert expected_keys.issubset(set(datasets.keys()))
 
     for key in expected_keys:
@@ -141,13 +160,11 @@ def test_generated_manifest_and_parquet_snapshots_valid():
         gdf_oz, "opportunity_zones", ["GEOID", "TRACT", "STATE_NAME", "Designation", "geometry"]
     )
 
-    if "wprdc_permits" in datasets:
-        gdf_permits = gpd.read_parquet(DATA_DIR / datasets["wprdc_permits"]["file"])
-        refresh_data.validate_permits_snapshot(gdf_permits)
+    gdf_permits = gpd.read_parquet(DATA_DIR / datasets["wprdc_permits"]["file"])
+    refresh_data.validate_permits_snapshot(gdf_permits)
 
-    if "osm_amenities" in datasets:
-        gdf_osm = gpd.read_parquet(DATA_DIR / datasets["osm_amenities"]["file"])
-        refresh_data.validate_osm_snapshot(gdf_osm)
+    gdf_osm = gpd.read_parquet(DATA_DIR / datasets["osm_amenities"]["file"])
+    refresh_data.validate_osm_snapshot(gdf_osm)
 
 
 def test_app_contracts_no_synthetic_formula_and_bounded_live_caches():
@@ -543,35 +560,59 @@ def test_fetch_lodes8_aggregates_expanded_naics_and_workforce_columns():
     assert row["CNS01"] == 0
 
 
+def test_discover_latest_acs_year_requires_all_summary_tables():
+    session = mock.MagicMock(spec=requests.Session)
+
+    def _head_side_effect(url: str, **_kwargs):
+        resp = mock.MagicMock()
+        # Simulate 2025 having b25077 available (200) but b19013/b01003 unauthorized (401),
+        # while 2024 has all three tables available.
+        if "2025" in url and "b25077" not in url:
+            resp.status_code = 401
+        else:
+            resp.status_code = 200
+        return resp
+
+    session.head.side_effect = _head_side_effect
+    year, mode = refresh_data.discover_latest_acs_year(
+        session, api_key=None, max_year=2025, min_year=2024
+    )
+    assert (year, mode) == (2024, "summary_file")
+
+
 def test_validate_tracts_snapshot_checks_expanded_acs_and_lodes_columns():
-    base = {
-        "GEOID": ["42003010301"],
-        "baseline_jobs": [100],
-        "start_jobs": [80],
-        "baseline_high_wage_jobs": [40],
-        "job_growth": [20],
-        "high_wage_growth": [10],
-        "median_home_value": [240000.0],
-        "median_household_income": [72000.0],
-        "total_population": [3100.0],
-        "CNS16": [45],
-        "CE01": [20],
-        "CD04": [50],
-        "geometry": [_sample_poly()],
-    }
+    base = _valid_tracts_row(CNS16=[45], CE01=[20], CD04=[50])
     refresh_data.validate_tracts_snapshot(gpd.GeoDataFrame(base, crs="EPSG:4326"))
+
+    for required_col in ("median_household_income", "total_population", "CNS16", "CNS16_change"):
+        missing = dict(base)
+        missing.pop(required_col)
+        with pytest.raises(refresh_data.ValidationError, match="missing required columns"):
+            refresh_data.validate_tracts_snapshot(gpd.GeoDataFrame(missing, crs="EPSG:4326"))
 
     bad_income = dict(base, median_household_income=[-666666666.0])
     with pytest.raises(refresh_data.ValidationError, match="B19013_001E"):
         refresh_data.validate_tracts_snapshot(gpd.GeoDataFrame(bad_income, crs="EPSG:4326"))
 
+    all_nan_income = dict(base, median_household_income=[float("nan")])
+    with pytest.raises(refresh_data.ValidationError, match="B19013_001E"):
+        refresh_data.validate_tracts_snapshot(gpd.GeoDataFrame(all_nan_income, crs="EPSG:4326"))
+
     bad_pop = dict(base, total_population=[-666666666.0])
     with pytest.raises(refresh_data.ValidationError, match="B01003_001E"):
         refresh_data.validate_tracts_snapshot(gpd.GeoDataFrame(bad_pop, crs="EPSG:4326"))
 
+    all_nan_pop = dict(base, total_population=[float("nan")])
+    with pytest.raises(refresh_data.ValidationError, match="B01003_001E"):
+        refresh_data.validate_tracts_snapshot(gpd.GeoDataFrame(all_nan_pop, crs="EPSG:4326"))
+
     bad_lodes = dict(base, CNS16=[-5])
     with pytest.raises(refresh_data.ValidationError, match="CNS16"):
         refresh_data.validate_tracts_snapshot(gpd.GeoDataFrame(bad_lodes, crs="EPSG:4326"))
+
+    bad_change = dict(base, CNS16_change=[float("nan")])
+    with pytest.raises(refresh_data.ValidationError, match="CNS16_change"):
+        refresh_data.validate_tracts_snapshot(gpd.GeoDataFrame(bad_change, crs="EPSG:4326"))
 
 
 def test_parse_overpass_elements_dedupes_and_filters_tags_and_bounds():

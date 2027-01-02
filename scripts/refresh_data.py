@@ -198,7 +198,7 @@ def discover_latest_acs_year(
         for year in range(start_probe, min_year - 1, -1):
             base_url = f"{ACS_API_BASE_URL}/{year}/acs/acs5"
             params: list[tuple[str, str]] = [
-                ("get", "B25077_001E"),
+                ("get", "B25077_001E,B19013_001E,B01003_001E"),
                 ("for", "tract:*"),
                 ("in", f"state:{PA_STATE_FIPS}"),
                 ("in", "county:003"),
@@ -215,9 +215,15 @@ def discover_latest_acs_year(
             except (requests.RequestException, ValueError):
                 continue
 
+    required_sf_tables = ("b25077", "b19013", "b01003")
     for year in range(start_probe, min_year - 1, -1):
-        url = f"{ACS_SF_BASE_URL}/{year}/table-based-SF/data/5YRData/acsdt5y{year}-b25077.dat"
-        if _head_exists(session, url):
+        if all(
+            _head_exists(
+                session,
+                f"{ACS_SF_BASE_URL}/{year}/table-based-SF/data/5YRData/acsdt5y{year}-{table_id}.dat",
+            )
+            for table_id in required_sf_tables
+        ):
             return year, "summary_file"
 
     raise RuntimeError(
@@ -840,6 +846,7 @@ def validate_geodataframe(
 
 def validate_tracts_snapshot(gdf_tracts: gpd.GeoDataFrame) -> None:
     """Validate combined TIGER + LODES8 + ACS tracts GeoDataFrame."""
+    expanded_change_cols = [f"{col}_change" for col in EXPANDED_PROFILE_COLUMNS]
     required = [
         "GEOID",
         "baseline_jobs",
@@ -848,6 +855,10 @@ def validate_tracts_snapshot(gdf_tracts: gpd.GeoDataFrame) -> None:
         "job_growth",
         "high_wage_growth",
         "median_home_value",
+        "median_household_income",
+        "total_population",
+        *EXPANDED_PROFILE_COLUMNS,
+        *expanded_change_cols,
         "geometry",
     ]
     validate_geodataframe(gdf_tracts, "pa_tracts_lodes8_acs", required, require_pa_geoid=True)
@@ -861,29 +872,41 @@ def validate_tracts_snapshot(gdf_tracts: gpd.GeoDataFrame) -> None:
             "suppression codes must be converted to NaN."
         )
 
-    if "median_household_income" in gdf_tracts.columns:
-        valid_income = gdf_tracts["median_household_income"].dropna()
-        if (valid_income <= 0).any():
-            raise ValidationError(
-                "pa_tracts_lodes8_acs: found non-positive ACS B19013_001E median household income; "
-                "suppression codes must be converted to NaN."
-            )
+    valid_income = gdf_tracts["median_household_income"].dropna()
+    if valid_income.empty:
+        raise ValidationError(
+            "pa_tracts_lodes8_acs: no valid ACS B19013_001E median household income values found."
+        )
+    if (valid_income <= 0).any():
+        raise ValidationError(
+            "pa_tracts_lodes8_acs: found non-positive ACS B19013_001E median household income; "
+            "suppression codes must be converted to NaN."
+        )
 
-    if "total_population" in gdf_tracts.columns:
-        valid_pop = gdf_tracts["total_population"].dropna()
-        if (valid_pop < 0).any():
-            raise ValidationError(
-                "pa_tracts_lodes8_acs: found negative ACS B01003_001E total population; "
-                "suppression codes must be converted to NaN."
-            )
+    valid_pop = gdf_tracts["total_population"].dropna()
+    if valid_pop.empty:
+        raise ValidationError(
+            "pa_tracts_lodes8_acs: no valid ACS B01003_001E total population values found."
+        )
+    if (valid_pop < 0).any():
+        raise ValidationError(
+            "pa_tracts_lodes8_acs: found negative ACS B01003_001E total population; "
+            "suppression codes must be converted to NaN."
+        )
 
     for col in EXPANDED_PROFILE_COLUMNS:
-        if col in gdf_tracts.columns:
-            col_vals = pd.to_numeric(gdf_tracts[col], errors="coerce")
-            if col_vals.isna().any() or (col_vals < 0).any():
-                raise ValidationError(
-                    f"pa_tracts_lodes8_acs: LODES8 column '{col}' contains null or negative counts."
-                )
+        col_vals = pd.to_numeric(gdf_tracts[col], errors="coerce")
+        if col_vals.isna().any() or (col_vals < 0).any():
+            raise ValidationError(
+                f"pa_tracts_lodes8_acs: LODES8 column '{col}' contains null or negative counts."
+            )
+
+    for change_col in expanded_change_cols:
+        change_vals = pd.to_numeric(gdf_tracts[change_col], errors="coerce")
+        if change_vals.isna().any():
+            raise ValidationError(
+                f"pa_tracts_lodes8_acs: LODES8 change column '{change_col}' contains null or non-numeric values."
+            )
 
 
 def validate_permits_snapshot(gdf_permits: gpd.GeoDataFrame) -> None:
