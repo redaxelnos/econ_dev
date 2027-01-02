@@ -6119,7 +6119,6 @@ def main() -> None:
                         key_prefix="econ_fiscal_summary_t1",
                         expander_label="Accessible 4-Tier Fiscal Impact Table",
                     )
-                    st.dataframe(fiscal_df.reset_index(), hide_index=True, width="stretch")
                 with roi_col:
                     render_heading(
                         "Public Incentive & Net Fiscal ROI",
@@ -6169,7 +6168,6 @@ def main() -> None:
                     key_prefix="econ_indicator_summary_t1",
                     expander_label="Accessible Economic Indicator Summary Table",
                 )
-                st.dataframe(econ_ind_df.reset_index(), hide_index=True, width="stretch")
 
         with t2:
             if current_mods:
@@ -6245,7 +6243,7 @@ def main() -> None:
                     )
 
                 # Regional Halo Economic Indicators & 4-Tier Fiscal Impact
-                halo_econ_ind_df = build_economic_indicator_summary_df(projection)
+                halo_econ_ind_df = build_economic_indicator_summary_df(projection, scope="halo")
                 halo_fiscal_df = build_fiscal_impact_summary_df(projection)
                 halo_fiscal_chart_df = halo_fiscal_df.loc[
                     ["Federal", "State", "County", "Municipal"],
@@ -6286,7 +6284,6 @@ def main() -> None:
                         key_prefix="econ_indicator_summary_t2",
                         expander_label="Accessible Regional Economic Indicator Table",
                     )
-                    st.dataframe(halo_econ_ind_df.reset_index(), hide_index=True, width="stretch")
                 with halo_fisc_col:
                     render_heading(
                         "Regional 4-Tier Fiscal Impact Summary",
@@ -6302,7 +6299,6 @@ def main() -> None:
                         key_prefix="econ_fiscal_summary_t2",
                         expander_label="Accessible Regional 4-Tier Fiscal Impact Table",
                     )
-                    st.dataframe(halo_fiscal_df.reset_index(), hide_index=True, width="stretch")
 
         with t3:
             if current_mods:

@@ -17,13 +17,16 @@ from scenario_snapshots import compute_scenario_portfolio
 from simulation_utils import (
     ANALYSIS_MODE_OPTIONS,
     BASE_METRIC_OPTIONS,
+    DEFAULT_HALO_CAPTURE,
     FEATURE_OPTIONS,
     IO_MATRIX,
     MAX_DECOMPRESSED_MODS_BYTES,
+    MAX_LOCAL_CAPTURE,
     MAX_MODS_ENTRIES,
     MAX_MODS_PARAM_LENGTH,
     MAX_URL_HYDRATION_WARNINGS,
     MAX_URL_QUERY_LENGTH,
+    MIN_LOCAL_CAPTURE,
     TRADE_AREA_RING_RADIUS_METERS,
     TRADE_AREA_SCOPE_OPTIONS,
     _decompress_mods_payload,
@@ -2137,6 +2140,104 @@ class TestEconomicIndicatorsAndFourTierFiscal:
         assert fiscal_df.loc["Total", "Combined Total ($)"] == pytest.approx(
             proj["total_multi_tier_tax"]
         )
+
+    @pytest.mark.parametrize(
+        "local_capture_override,expected_halo_capture",
+        [
+            (None, DEFAULT_HALO_CAPTURE),
+            (MIN_LOCAL_CAPTURE, round(1.0 - MIN_LOCAL_CAPTURE, 4)),
+            (0.50, 0.50),
+            (MAX_LOCAL_CAPTURE, round(1.0 - MAX_LOCAL_CAPTURE, 4)),
+        ],
+    )
+    def test_economic_indicator_summary_halo_scope_and_capture_scaling(
+        self, local_capture_override, expected_halo_capture
+    ):
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010300"].iloc[0]
+        overrides = (
+            {"local_capture": local_capture_override}
+            if local_capture_override is not None
+            else None
+        )
+        proj = compute_tract_io_projection(
+            "42003010300",
+            row,
+            ["Medium / Regional-Scale Tech / R&D Campus"],
+            overrides=overrides,
+        )
+        assert proj["halo_capture"] == pytest.approx(expected_halo_capture)
+
+        halo_df = build_economic_indicator_summary_df(proj, scope="halo")
+        combined_df = build_economic_indicator_summary_df(proj, scope="combined")
+
+        # Halo scope omits Host-tract Direct row
+        assert list(halo_df.index) == ["Indirect", "Induced", "Total"]
+        assert "Direct" not in halo_df.index
+        assert list(halo_df.columns) == [
+            "Employment",
+            "Labor Income ($)",
+            "Value Added ($)",
+            "Economic Output ($)",
+        ]
+
+        # Halo employment rows match halo_indirect, halo_induced + halo_retail, and halo_total_jobs
+        assert halo_df.loc["Indirect", "Employment"] == pytest.approx(
+            round(proj["halo_indirect"], 1)
+        )
+        assert halo_df.loc["Induced", "Employment"] == pytest.approx(
+            round(proj["halo_induced"] + proj["halo_retail"], 1)
+        )
+        assert halo_df.loc["Total", "Employment"] == pytest.approx(
+            round(proj["halo_total_jobs"], 1)
+        )
+
+        # Indirect and Induced dollars scale combined values by halo_capture
+        for col, indirect_key, induced_key, total_key in (
+            (
+                "Labor Income ($)",
+                "indirect_labor_income",
+                "induced_labor_income",
+                "halo_labor_income",
+            ),
+            (
+                "Value Added ($)",
+                "indirect_value_added",
+                "induced_value_added",
+                "halo_value_added",
+            ),
+            (
+                "Economic Output ($)",
+                "indirect_economic_output",
+                "induced_economic_output",
+                "halo_economic_output",
+            ),
+        ):
+            expected_indirect = round(proj[indirect_key] * expected_halo_capture, 2)
+            expected_induced = round(proj[induced_key] * expected_halo_capture, 2)
+            assert halo_df.loc["Indirect", col] == pytest.approx(expected_indirect)
+            assert halo_df.loc["Induced", col] == pytest.approx(expected_induced)
+            assert halo_df.loc["Total", col] == pytest.approx(proj[total_key])
+            assert halo_df.loc["Indirect", col] + halo_df.loc["Induced", col] == pytest.approx(
+                halo_df.loc["Total", col], abs=0.01
+            )
+            # Confirm halo dollars are strictly scaled vs combined Indirect/Induced
+            assert halo_df.loc["Indirect", col] == pytest.approx(
+                round(combined_df.loc["Indirect", col] * expected_halo_capture, 2)
+            )
+            assert halo_df.loc["Induced", col] == pytest.approx(
+                round(combined_df.loc["Induced", col] * expected_halo_capture, 2)
+            )
+
+    def test_economic_indicator_summary_invalid_scope_raises(self):
+        gdf = _make_sample_gdf()
+        row = gdf[gdf["GEOID"] == "42003010300"].iloc[0]
+        proj = compute_tract_io_projection(
+            "42003010300", row, ["Medium / Regional-Scale Tech / R&D Campus"]
+        )
+        for bad_scope in ("local", "regional", "", "HALO"):
+            with pytest.raises(ValueError, match="Unsupported scope"):
+                build_economic_indicator_summary_df(proj, scope=bad_scope)
 
     def test_exports_and_memoization_include_indicators_and_4tier_taxes(self):
         gdf = _make_sample_gdf()
