@@ -35,6 +35,7 @@ CRITERION_SPECS: tuple[dict[str, Any], ...] = (
     {
         "key": "job_growth",
         "label": "Total Job Growth",
+        "data_source_label": "LODES 5-Year Net Job Change (All Wages)",
         "default_weight": 30.0,
         "default_direction": "higher",
         "step": 10,
@@ -43,6 +44,7 @@ CRITERION_SPECS: tuple[dict[str, Any], ...] = (
     {
         "key": "high_wage_growth",
         "label": "High-Wage Job Growth",
+        "data_source_label": "LODES 5-Year High-Wage Job Change (>$40k/yr)",
         "default_weight": 35.0,
         "default_direction": "higher",
         "step": 10,
@@ -51,6 +53,7 @@ CRITERION_SPECS: tuple[dict[str, Any], ...] = (
     {
         "key": "baseline_jobs",
         "label": "Baseline Jobs",
+        "data_source_label": "LODES Baseline Workplace Employment",
         "default_weight": 20.0,
         "default_direction": "higher",
         "step": 25,
@@ -59,6 +62,7 @@ CRITERION_SPECS: tuple[dict[str, Any], ...] = (
     {
         "key": "median_home_value",
         "label": "Median Home Value ($)",
+        "data_source_label": "Census ACS 5-Year Median Home Value",
         "default_weight": 15.0,
         "default_direction": "lower",
         "step": 5000,
@@ -84,6 +88,86 @@ OVERLAY_FLAG_BY_KEY: dict[str, str] = {
 }
 
 OVERLAY_FLAG_COLUMNS: tuple[str, ...] = tuple(OVERLAY_FLAG_BY_KEY.values())
+
+OVERLAY_DISPLAY_LABELS: dict[str, str] = {
+    "qct": "HUD QCT",
+    "oz": "Opportunity Zones",
+    "high_opp": "High-Opportunity",
+    "high_risk": "High-Risk",
+}
+
+CRITERION_SPEC_BY_KEY: dict[str, dict[str, Any]] = {spec["key"]: spec for spec in CRITERION_SPECS}
+
+
+def _format_criterion_bound(value: float, fmt: str) -> str:
+    if fmt == "currency":
+        return f"${round(value):,}"
+    if fmt == "signed_int":
+        return f"{round(value):+,}"
+    return f"{round(value):,}"
+
+
+def build_active_filter_summary(
+    *,
+    screener_enabled: bool,
+    numeric_ranges: Mapping[str, tuple[float | None, float | None]] | None = None,
+    county_fps: Iterable[str] | None = None,
+    county_name_map: Mapping[str, str] | None = None,
+    filter_by_overlays: bool = False,
+    active_overlays: Iterable[str] | None = None,
+    overlay_logic: str = "AND",
+    include_missing_home_value: bool = True,
+) -> list[str]:
+    """Return plain-language descriptions of active overlay and screener filters."""
+    parts: list[str] = []
+
+    if filter_by_overlays and active_overlays:
+        overlay_labels = [
+            OVERLAY_DISPLAY_LABELS.get(str(o).strip(), str(o).strip())
+            for o in active_overlays
+            if str(o).strip()
+        ]
+        if overlay_labels:
+            logic_label = (
+                "ANY" if str(overlay_logic or "AND").strip().upper() in {"ANY", "OR"} else "ALL"
+            )
+            parts.append(f"Overlays ({logic_label}): {', '.join(overlay_labels)}")
+
+    if screener_enabled:
+        counties = [str(c).strip().zfill(3) for c in (county_fps or ()) if str(c).strip()]
+        if counties:
+            cmap = county_name_map or {}
+            names = [cmap.get(c, f"County {c}") for c in counties]
+            if len(names) <= 3:
+                parts.append(f"Counties: {', '.join(names)}")
+            else:
+                parts.append(f"Counties: {', '.join(names[:2])} +{len(names) - 2} more")
+
+        if numeric_ranges:
+            for key in CRITERION_KEYS:
+                bounds = numeric_ranges.get(key)
+                if not bounds:
+                    continue
+                lo, hi = bounds
+                if lo is None and hi is None:
+                    continue
+                spec = CRITERION_SPEC_BY_KEY[key]
+                fmt = str(spec["format"])
+                label = str(spec["label"])
+                if lo is not None and hi is not None:
+                    range_text = (
+                        f"{_format_criterion_bound(lo, fmt)} to {_format_criterion_bound(hi, fmt)}"
+                    )
+                elif lo is not None:
+                    range_text = f">= {_format_criterion_bound(lo, fmt)}"
+                else:
+                    range_text = f"<= {_format_criterion_bound(hi, fmt)}"
+                if key == "median_home_value" and not include_missing_home_value:
+                    range_text += " (excluding missing ACS)"
+                parts.append(f"{label}: {range_text}")
+
+    return parts
+
 
 SHORTLIST_EXPORT_COLUMNS: tuple[str, ...] = (
     "suitability_rank",

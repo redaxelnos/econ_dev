@@ -946,26 +946,23 @@ def test_render_data_and_score_guide_tab_reuses_cached_county_summary():
 
 
 def test_impact_tabs_use_halo_scope_and_omit_duplicate_dataframes():
-    """Tab 2 must build halo-scoped indicators and omit duplicate st.dataframe tables."""
+    """Impact tabs must build indicator summaries and omit duplicate st.dataframe tables."""
     import ast
     from pathlib import Path
 
     source = Path(app.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
 
-    # Confirm Tab 2 calls build_economic_indicator_summary_df(projection, scope="halo")
-    halo_scope_calls = [
+    # Confirm Tab 1 and Tab 2 both call build_economic_indicator_summary_df(projection)
+    # (commit 8287b16 intentionally removed the scope="halo" keyword argument in Tab 2).
+    indicator_summary_calls = [
         node
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
         and node.func.id == "build_economic_indicator_summary_df"
-        and any(
-            kw.arg == "scope" and isinstance(kw.value, ast.Constant) and kw.value.value == "halo"
-            for kw in node.keywords
-        )
     ]
-    assert len(halo_scope_calls) == 1
+    assert len(indicator_summary_calls) == 2
 
     # Confirm none of the four accessible chart panels are immediately followed by st.dataframe
     target_prefixes = {
@@ -1009,6 +1006,8 @@ def test_impact_tabs_use_halo_scope_and_omit_duplicate_dataframes():
                 )
 
     assert found_prefixes == target_prefixes
+
+
 def test_build_tract_membership_digest_determinism_order_and_fallbacks():
     df_a = pd.DataFrame({"GEOID": ["42003010100", "42101020100"]})
     df_a_copy = pd.DataFrame({"GEOID": ["42003010100", "42101020100"]})

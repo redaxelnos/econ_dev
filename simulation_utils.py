@@ -2666,7 +2666,46 @@ URL_STATE_PARAM_KEYS: tuple[str, ...] = (
     "mods",
     "ovr",
     "sens",
+    "scr",
+    "sc",
+    "sr",
+    "sw",
+    "sd",
+    "smh",
+    "sfo",
+    "sol",
 )
+
+_SCREENER_URL_PARAM_KEYS: tuple[str, ...] = ("sr", "sc", "sw", "sd", "smh", "sfo", "sol", "scr")
+
+_SCREENER_CRITERION_SHORT_KEYS: dict[str, str] = {
+    "job_growth": "jg",
+    "high_wage_growth": "hw",
+    "baseline_jobs": "bj",
+    "median_home_value": "hv",
+}
+_URL_SHORT_TO_SCREENER_KEY: dict[str, str] = {
+    v: k for k, v in _SCREENER_CRITERION_SHORT_KEYS.items()
+}
+
+_SCREENER_DEFAULT_WEIGHTS: dict[str, float] = {
+    "job_growth": 30.0,
+    "high_wage_growth": 35.0,
+    "baseline_jobs": 20.0,
+    "median_home_value": 15.0,
+}
+
+_SCREENER_DEFAULT_DIRECTIONS: dict[str, str] = {
+    "job_growth": "higher",
+    "high_wage_growth": "higher",
+    "baseline_jobs": "higher",
+    "median_home_value": "lower",
+}
+
+_SCREENER_OVERLAY_LOGIC_LABELS: dict[str, str] = {
+    "AND": "Match ALL active overlays (AND)",
+    "ANY": "Match ANY active overlay (ANY)",
+}
 
 _OVERRIDE_URL_SHORT_KEYS: dict[str, str] = {
     "capex": "c",
@@ -2780,16 +2819,26 @@ def encode_scenario_url_state(
     max_length: int = MAX_URL_QUERY_LENGTH,
     tract_input_overrides: dict[str, dict[str, Any]] | None = None,
     show_sensitivity_band: bool = False,
+    screener_enabled: bool = False,
+    screener_counties: Iterable[str] | None = None,
+    screener_numeric_ranges: Mapping[str, tuple[float | None, float | None]] | None = None,
+    screener_weights: Mapping[str, float] | None = None,
+    screener_directions: Mapping[str, str] | None = None,
+    screener_include_missing_home_value: bool = True,
+    screener_filter_by_overlays: bool = False,
+    screener_overlay_logic: str = "AND",
 ) -> dict[str, Any]:
-    """Encode active scenario state into compact URL query parameters.
+    """Encode active scenario and tract screener state into compact URL query parameters.
 
     Single-tract modifications on ``selected_geoid`` use ``anchors=1,26``;
     multi-tract portfolios use URL-safe compressed ``mods=z:...``.
     Sanitized per-tract calibration overrides are encoded in ``ovr`` and
     ``show_sensitivity_band=True`` is encoded as ``sens=1``.
+    Non-default screener settings are encoded compactly in ``scr``, ``sc``,
+    ``sr``, ``sw``, ``sd``, ``smh``, ``sfo``, and ``sol``.
     If the encoded query string exceeds ``max_length`` (default 1,800 chars),
-    overrides (and if still over the limit, modifications) are omitted from the
-    URL and a warning advising JSON export is returned.
+    overrides, then non-default screener parameters, and finally portfolio
+    modifications are omitted with an explicit truncation warning.
     """
     params: dict[str, str] = {}
     region_str = str(selected_region).strip()
@@ -2859,8 +2908,77 @@ def encode_scenario_url_state(
     if show_sensitivity_band:
         params["sens"] = "1"
 
+    # Screener state (only non-default values are emitted)
+    if screener_enabled:
+        params["scr"] = "1"
+
+    if screener_counties:
+        norm_counties = sorted(
+            {
+                str(c).strip().zfill(3)
+                for c in screener_counties
+                if str(c).strip().isdigit() and 1 <= len(str(c).strip()) <= 3
+            }
+        )
+        if norm_counties:
+            params["sc"] = ",".join(norm_counties)
+
+    if screener_numeric_ranges:
+        range_parts: list[str] = []
+        for crit_key, short_key in _SCREENER_CRITERION_SHORT_KEYS.items():
+            bounds = screener_numeric_ranges.get(crit_key)
+            if not bounds or len(bounds) != 2:
+                continue
+            lo_raw, hi_raw = bounds
+            lo_val = _parse_finite_float(lo_raw) if lo_raw is not None else None
+            hi_val = _parse_finite_float(hi_raw) if hi_raw is not None else None
+            if lo_val is None and hi_val is None:
+                continue
+            if lo_val is not None and hi_val is not None and lo_val > hi_val:
+                lo_val, hi_val = hi_val, lo_val
+            lo_str = _format_url_float(lo_val) if lo_val is not None else ""
+            hi_str = _format_url_float(hi_val) if hi_val is not None else ""
+            range_parts.append(f"{short_key}:{lo_str}~{hi_str}")
+        if range_parts:
+            params["sr"] = ",".join(range_parts)
+
+    if screener_weights:
+        weight_parts: list[str] = []
+        for crit_key, short_key in _SCREENER_CRITERION_SHORT_KEYS.items():
+            if crit_key not in screener_weights:
+                continue
+            w_val = _parse_finite_float(screener_weights[crit_key])
+            if w_val is None:
+                continue
+            clamped_w = max(0.0, min(100.0, w_val))
+            if abs(clamped_w - _SCREENER_DEFAULT_WEIGHTS[crit_key]) > 1e-6:
+                weight_parts.append(f"{short_key}:{_format_url_float(clamped_w)}")
+        if weight_parts:
+            params["sw"] = ",".join(weight_parts)
+
+    if screener_directions:
+        dir_parts: list[str] = []
+        for crit_key, short_key in _SCREENER_CRITERION_SHORT_KEYS.items():
+            if crit_key not in screener_directions:
+                continue
+            raw_dir = str(screener_directions[crit_key]).strip().lower()
+            norm_dir = "lower" if raw_dir in ("l", "lower") else "higher"
+            if norm_dir != _SCREENER_DEFAULT_DIRECTIONS[crit_key]:
+                dir_parts.append(f"{short_key}:{'l' if norm_dir == 'lower' else 'h'}")
+        if dir_parts:
+            params["sd"] = ",".join(dir_parts)
+
+    if not screener_include_missing_home_value:
+        params["smh"] = "0"
+
+    if screener_filter_by_overlays:
+        params["sfo"] = "1"
+        logic_upper = str(screener_overlay_logic or "AND").strip().upper()
+        if logic_upper in ("ANY", "OR"):
+            params["sol"] = "any"
+
     def _build_qs(p: dict[str, str]) -> str:
-        encoded = urllib.parse.urlencode(p, safe=",:")
+        encoded = urllib.parse.urlencode(p, safe=",:~")
         return f"?{encoded}" if encoded else ""
 
     query_string = _build_qs(params)
@@ -2871,27 +2989,48 @@ def encode_scenario_url_state(
         truncated = True
         dropped_ovr = params.pop("ovr", None) is not None
         query_string = _build_qs(params)
+
+        dropped_screener = False
         if len(query_string) > max_length:
-            params.pop("mods", None)
-            params.pop("anchors", None)
+            for skey in _SCREENER_URL_PARAM_KEYS:
+                if params.pop(skey, None) is not None:
+                    dropped_screener = True
+                    query_string = _build_qs(params)
+                    if len(query_string) <= max_length:
+                        break
+
+        dropped_mods = False
+        if len(query_string) > max_length:
+            if params.pop("mods", None) is not None:
+                dropped_mods = True
+            if params.pop("anchors", None) is not None:
+                dropped_mods = True
             query_string = _build_qs(params)
-            if dropped_ovr:
-                warning = (
-                    f"The current simulation portfolio and custom calibration overrides exceed the "
-                    f"{max_length:,}-character shareable URL limit. Overrides and portfolio "
-                    "anchors were omitted from the link. Use **Download Scenario JSON** to share "
-                    "the full calibrated scenario."
-                )
+
+        omitted_labels: list[str] = []
+        if dropped_ovr:
+            omitted_labels.append("custom calibration overrides")
+        if dropped_screener:
+            omitted_labels.append("screener filters and weights")
+        if dropped_mods:
+            omitted_labels.append("portfolio anchors")
+
+        if omitted_labels:
+            if len(omitted_labels) == 1:
+                omitted_phrase = omitted_labels[0]
+            elif len(omitted_labels) == 2:
+                omitted_phrase = f"{omitted_labels[0]} and {omitted_labels[1]}"
             else:
-                warning = (
-                    f"The current multi-tract simulation portfolio exceeds the {max_length:,}-character "
-                    "shareable URL limit. Use **Download Scenario JSON** to share the full portfolio."
-                )
-        elif dropped_ovr:
+                omitted_phrase = f"{', '.join(omitted_labels[:-1])}, and {omitted_labels[-1]}"
             warning = (
-                f"Custom calibration overrides were omitted because the shareable URL exceeds the "
-                f"{max_length:,}-character limit. Use **Download Scenario JSON** to share the full "
-                "calibrated scenario."
+                f"Omitted {omitted_phrase} because the shareable URL exceeds the "
+                f"{max_length:,}-character limit. Use **Download Scenario JSON** to share the "
+                "full scenario."
+            )
+        else:
+            warning = (
+                f"The current scenario exceeds the {max_length:,}-character shareable URL limit. "
+                "Use **Download Scenario JSON** to share the full scenario."
             )
 
     return {
@@ -3120,6 +3259,167 @@ def decode_scenario_url_state(
         else:
             _add_warning(f"Ignored unrecognized sensitivity flag '{raw_sens}'.")
 
+    # 8. Weighted tract screener state (`scr`, `sc`, `sr`, `sw`, `sd`, `smh`, `sfo`, `sol`)
+    screener_enabled = False
+    raw_scr = _first_query_value(query_params, "scr")
+    if raw_scr is not None:
+        scr_lower = raw_scr.lower()
+        if scr_lower in ("1", "true", "yes", "on"):
+            screener_enabled = True
+        elif scr_lower in ("0", "false", "no", "off"):
+            screener_enabled = False
+        else:
+            _add_warning(f"Ignored unrecognized screener flag '{raw_scr}'.")
+
+    screener_counties: list[str] = []
+    raw_sc = _first_query_value(query_params, "sc")
+    if raw_sc is not None:
+        seen_counties: set[str] = set()
+        for raw_token in raw_sc.split(","):
+            token = raw_token.strip()
+            if not token:
+                continue
+            if token.isdigit() and 1 <= len(token) <= 3:
+                cfp = token.zfill(3)
+                if cfp not in seen_counties:
+                    screener_counties.append(cfp)
+                    seen_counties.add(cfp)
+            else:
+                _add_warning(f"Ignored invalid screener county code '{token}'.")
+
+    screener_numeric_ranges: dict[str, tuple[float | None, float | None]] = {}
+    raw_sr = _first_query_value(query_params, "sr")
+    if raw_sr is not None:
+        for raw_entry in raw_sr.split(","):
+            entry = raw_entry.strip()
+            if not entry:
+                continue
+            if ":" not in entry:
+                _add_warning(f"Ignored malformed screener range '{entry}'.")
+                continue
+            k_part, range_part = entry.split(":", 1)
+            k_clean = k_part.strip()
+            canonical_key = _URL_SHORT_TO_SCREENER_KEY.get(
+                k_clean,
+                k_clean if k_clean in _SCREENER_CRITERION_SHORT_KEYS else None,
+            )
+            if canonical_key is None:
+                _add_warning(f"Ignored unrecognized screener range criterion '{k_clean}'.")
+                continue
+            if "~" not in range_part:
+                _add_warning(
+                    f"Ignored malformed screener range bounds '{range_part}' for '{canonical_key}'."
+                )
+                continue
+            lo_str, hi_str = range_part.split("~", 1)
+            lo_str = lo_str.strip()
+            hi_str = hi_str.strip()
+            lo_val = _parse_finite_float(lo_str) if lo_str else None
+            hi_val = _parse_finite_float(hi_str) if hi_str else None
+            if (lo_str and lo_val is None) or (hi_str and hi_val is None):
+                _add_warning(
+                    f"Ignored non-numeric screener range '{range_part}' for '{canonical_key}'."
+                )
+                continue
+            if lo_val is None and hi_val is None:
+                _add_warning(f"Ignored empty screener range for '{canonical_key}'.")
+                continue
+            if lo_val is not None and hi_val is not None and lo_val > hi_val:
+                _add_warning(
+                    f"Ignored inverted screener range '{range_part}' for '{canonical_key}'."
+                )
+                continue
+            screener_numeric_ranges[canonical_key] = (lo_val, hi_val)
+
+    screener_weights: dict[str, float] = dict(_SCREENER_DEFAULT_WEIGHTS)
+    raw_sw = _first_query_value(query_params, "sw")
+    if raw_sw is not None:
+        for raw_entry in raw_sw.split(","):
+            entry = raw_entry.strip()
+            if not entry:
+                continue
+            if ":" not in entry:
+                _add_warning(f"Ignored malformed screener weight '{entry}'.")
+                continue
+            k_part, w_part = entry.split(":", 1)
+            k_clean = k_part.strip()
+            canonical_key = _URL_SHORT_TO_SCREENER_KEY.get(
+                k_clean,
+                k_clean if k_clean in _SCREENER_CRITERION_SHORT_KEYS else None,
+            )
+            if canonical_key is None:
+                _add_warning(f"Ignored unrecognized screener weight criterion '{k_clean}'.")
+                continue
+            w_val = _parse_finite_float(w_part.strip())
+            if w_val is None or w_val < 0.0 or w_val > 100.0:
+                _add_warning(
+                    f"Ignored invalid screener weight '{w_part.strip()}' for '{canonical_key}'."
+                )
+                continue
+            screener_weights[canonical_key] = float(w_val)
+
+    screener_directions: dict[str, str] = dict(_SCREENER_DEFAULT_DIRECTIONS)
+    raw_sd = _first_query_value(query_params, "sd")
+    if raw_sd is not None:
+        for raw_entry in raw_sd.split(","):
+            entry = raw_entry.strip()
+            if not entry:
+                continue
+            if ":" not in entry:
+                _add_warning(f"Ignored malformed screener direction '{entry}'.")
+                continue
+            k_part, d_part = entry.split(":", 1)
+            k_clean = k_part.strip()
+            canonical_key = _URL_SHORT_TO_SCREENER_KEY.get(
+                k_clean,
+                k_clean if k_clean in _SCREENER_CRITERION_SHORT_KEYS else None,
+            )
+            if canonical_key is None:
+                _add_warning(f"Ignored unrecognized screener direction criterion '{k_clean}'.")
+                continue
+            d_clean = d_part.strip().lower()
+            if d_clean in ("h", "higher"):
+                screener_directions[canonical_key] = "higher"
+            elif d_clean in ("l", "lower"):
+                screener_directions[canonical_key] = "lower"
+            else:
+                _add_warning(
+                    f"Ignored unrecognized screener direction '{d_part.strip()}' for '{canonical_key}'."
+                )
+
+    screener_include_missing_home_value = True
+    raw_smh = _first_query_value(query_params, "smh")
+    if raw_smh is not None:
+        smh_lower = raw_smh.lower()
+        if smh_lower in ("1", "true", "yes", "on"):
+            screener_include_missing_home_value = True
+        elif smh_lower in ("0", "false", "no", "off"):
+            screener_include_missing_home_value = False
+        else:
+            _add_warning(f"Ignored unrecognized missing-home-value flag '{raw_smh}'.")
+
+    screener_filter_by_overlays = False
+    raw_sfo = _first_query_value(query_params, "sfo")
+    if raw_sfo is not None:
+        sfo_lower = raw_sfo.lower()
+        if sfo_lower in ("1", "true", "yes", "on"):
+            screener_filter_by_overlays = True
+        elif sfo_lower in ("0", "false", "no", "off"):
+            screener_filter_by_overlays = False
+        else:
+            _add_warning(f"Ignored unrecognized overlay-filter flag '{raw_sfo}'.")
+
+    screener_overlay_logic = "AND"
+    raw_sol = _first_query_value(query_params, "sol")
+    if raw_sol is not None:
+        sol_lower = raw_sol.lower()
+        if sol_lower in ("and", "all"):
+            screener_overlay_logic = "AND"
+        elif sol_lower in ("any", "or"):
+            screener_overlay_logic = "ANY"
+        else:
+            _add_warning(f"Ignored unrecognized overlay intersection logic '{raw_sol}'.")
+
     if suppressed_warnings > 0:
         warnings.append(f"Additional URL parameter warnings ({suppressed_warnings}) were omitted.")
 
@@ -3132,9 +3432,56 @@ def decode_scenario_url_state(
         "tract_modifications": tract_modifications,
         "tract_input_overrides": tract_input_overrides,
         "show_sensitivity_band": show_sensitivity_band,
+        "screener_enabled": screener_enabled,
+        "screener_counties": screener_counties,
+        "screener_numeric_ranges": screener_numeric_ranges,
+        "screener_weights": screener_weights,
+        "screener_directions": screener_directions,
+        "screener_include_missing_home_value": screener_include_missing_home_value,
+        "screener_filter_by_overlays": screener_filter_by_overlays,
+        "screener_overlay_logic": screener_overlay_logic,
         "warnings": warnings,
         "geoid_from_url": geoid_from_url,
     }
+
+
+def apply_hydrated_screener_state(
+    session_state: dict[str, Any],
+    hydrated: Mapping[str, Any],
+) -> None:
+    """Populate Streamlit screener widget keys in ``session_state`` from decoded URL state."""
+    session_state["screener_enabled"] = bool(hydrated.get("screener_enabled", False))
+    session_state["screener_filter_by_overlays"] = bool(
+        hydrated.get("screener_filter_by_overlays", False)
+    )
+    logic_key = str(hydrated.get("screener_overlay_logic", "AND")).strip().upper()
+    session_state["screener_overlay_logic"] = _SCREENER_OVERLAY_LOGIC_LABELS.get(
+        logic_key, _SCREENER_OVERLAY_LOGIC_LABELS["AND"]
+    )
+    session_state["screener_include_missing_hv"] = bool(
+        hydrated.get("screener_include_missing_home_value", True)
+    )
+
+    counties = hydrated.get("screener_counties")
+    if counties:
+        session_state["screener_counties"] = list(counties)
+
+    ranges = hydrated.get("screener_numeric_ranges") or {}
+    for crit_key, bounds in ranges.items():
+        if crit_key in _SCREENER_CRITERION_SHORT_KEYS and bounds is not None:
+            session_state[f"screener_range_{crit_key}"] = bounds
+
+    weights = hydrated.get("screener_weights") or {}
+    for crit_key, default_w in _SCREENER_DEFAULT_WEIGHTS.items():
+        w_val = weights.get(crit_key, default_w)
+        session_state[f"screener_weight_{crit_key}"] = round(float(w_val))
+
+    directions = hydrated.get("screener_directions") or {}
+    for crit_key, default_d in _SCREENER_DEFAULT_DIRECTIONS.items():
+        d_val = str(directions.get(crit_key, default_d)).strip().lower()
+        session_state[f"screener_dir_{crit_key}"] = (
+            "Lower is better" if d_val == "lower" else "Higher is better"
+        )
 
 
 def validate_hydrated_geoids(
