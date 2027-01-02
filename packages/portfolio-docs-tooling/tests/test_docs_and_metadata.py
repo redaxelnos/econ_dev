@@ -1,33 +1,16 @@
-"""Tests for scripts/validate_readme_and_metadata.py and scripts/sync_github_metadata.py."""
+"""Canonical unit tests for portfolio_docs_tooling validation and metadata sync CLIs."""
 
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
-import re
 import urllib.error
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 import pytest
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS_DIR = REPO_ROOT / "scripts"
-
-
-def _load_script(name: str) -> Any:
-    path = SCRIPTS_DIR / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-validate_readme_and_metadata = _load_script("validate_readme_and_metadata")
-sync_github_metadata = _load_script("sync_github_metadata")
+from portfolio_docs_tooling import sync_github_metadata, validate_readme_and_metadata
 
 
 def _write_valid_fixture(tmp_path: Path) -> None:
@@ -56,8 +39,9 @@ def _write_valid_fixture(tmp_path: Path) -> None:
     )
 
 
-def test_repository_readme_and_metadata_pass() -> None:
-    errors = validate_readme_and_metadata.validate_repository(REPO_ROOT)
+def test_repository_readme_and_metadata_pass(tmp_path: Path) -> None:
+    _write_valid_fixture(tmp_path)
+    errors = validate_readme_and_metadata.validate_repository(tmp_path)
     assert errors == []
 
 
@@ -132,9 +116,10 @@ def test_invalid_metadata_fails(tmp_path: Path) -> None:
     assert any("entrypoint" in err for err in errors)
 
 
-def test_sync_script_dry_run_succeeds(capsys) -> None:
+def test_sync_script_dry_run_succeeds(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write_valid_fixture(tmp_path)
     exit_code = sync_github_metadata.main(
-        ["--repo-root", str(REPO_ROOT), "--repo", "redaxelnos/test-repo", "--dry-run"]
+        ["--repo-root", str(tmp_path), "--repo", "redaxelnos/test-repo", "--dry-run"]
     )
     assert exit_code == 0
     payload = json.loads(capsys.readouterr().out)
@@ -209,7 +194,9 @@ def test_check_homepage_reachability_rejects_4xx_and_network_errors() -> None:
             sync_github_metadata.check_homepage_reachability("https://example.com")
 
 
-def test_sync_script_check_homepage_skips_non_live_status(tmp_path: Path, capsys) -> None:
+def test_sync_script_check_homepage_skips_non_live_status(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     _write_valid_fixture(tmp_path)
     with mock.patch.object(sync_github_metadata, "check_homepage_reachability") as mock_check:
         exit_code = sync_github_metadata.main(
@@ -227,7 +214,9 @@ def test_sync_script_check_homepage_skips_non_live_status(tmp_path: Path, capsys
     assert json.loads(capsys.readouterr().out)["repo"] == "redaxelnos/test-repo"
 
 
-def test_sync_script_check_homepage_runs_for_live_status(tmp_path: Path, capsys) -> None:
+def test_sync_script_check_homepage_runs_for_live_status(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     _write_valid_fixture(tmp_path)
     (tmp_path / "portfolio-metadata.json").write_text(
         json.dumps(
@@ -275,38 +264,3 @@ def test_sync_script_check_homepage_runs_for_live_status(tmp_path: Path, capsys)
         )
     assert failed_code == 1
     assert "HTTP 503" in capsys.readouterr().err
-
-
-def test_sync_metadata_workflow_uses_github_app_token_and_broadened_paths() -> None:
-    wf_text = (REPO_ROOT / ".github" / "workflows" / "sync-metadata.yml").read_text(
-        encoding="utf-8"
-    )
-    assert not re.search(r"^\s*contents:\s*write\b", wf_text, re.MULTILINE)
-    assert "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e" in wf_text
-    assert "vars.DATA_REFRESH_APP_ID" in wf_text
-    assert "secrets.DATA_REFRESH_APP_PRIVATE_KEY" in wf_text
-    assert "permission-administration: write" in wf_text
-    assert "secrets.METADATA_SYNC_TOKEN" in wf_text
-    assert '"portfolio-metadata.json"' in wf_text
-    assert '".github/workflows/sync-metadata.yml"' in wf_text
-    assert '"scripts/sync_github_metadata.py"' in wf_text
-    assert "workflow_dispatch:" in wf_text
-
-
-def test_sync_metadata_workflow_supports_dedicated_app_and_push_dry_run_fallback() -> None:
-    wf_text = (REPO_ROOT / ".github" / "workflows" / "sync-metadata.yml").read_text(
-        encoding="utf-8"
-    )
-    assert "vars.METADATA_SYNC_APP_ID" in wf_text
-    assert "secrets.METADATA_SYNC_APP_PRIVATE_KEY" in wf_text
-    assert 'if [ "${CREDENTIAL_SOURCE}" = "dry_run" ]' in wf_text
-    assert "::warning title=Metadata sync running in dry-run mode::" in wf_text
-    assert 'python scripts/sync_github_metadata.py --dry-run --repo "${TARGET_REPO}"' in wf_text
-    assert "::error title=Metadata sync credentials missing::" in wf_text
-
-    agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    for doc_text in (agents_text, readme_text):
-        assert "sync-metadata.yml" in doc_text
-        assert "python scripts/sync_github_metadata.py --dry-run" in doc_text
-        assert "Administration: write" in doc_text

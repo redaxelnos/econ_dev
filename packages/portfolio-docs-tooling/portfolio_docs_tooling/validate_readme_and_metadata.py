@@ -252,7 +252,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--repo-root",
         type=Path,
-        default=Path(__file__).resolve().parents[1],
+        default=Path("."),
         help="Path to the repository root directory.",
     )
     parser.add_argument(

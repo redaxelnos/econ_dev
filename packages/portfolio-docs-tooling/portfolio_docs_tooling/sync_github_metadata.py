@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import re
@@ -16,19 +15,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from portfolio_docs_tooling.validate_readme_and_metadata import validate_metadata
+
 GITHUB_REMOTE_RE = re.compile(
     r"(?:github\.com[:/])(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?$"
 )
-
-
-def _load_validator_module() -> Any:
-    validator_path = Path(__file__).resolve().parent / "validate_readme_and_metadata.py"
-    spec = importlib.util.spec_from_file_location("validate_readme_and_metadata", validator_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Unable to load validator module at {validator_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def detect_github_repo(repo_root: Path) -> str:
@@ -54,8 +45,7 @@ def detect_github_repo(repo_root: Path) -> str:
 
 def load_validated_metadata(metadata_path: Path, repo_root: Path) -> dict[str, Any]:
     """Validate and return parsed portfolio-metadata.json data."""
-    validator = _load_validator_module()
-    errors = validator.validate_metadata(metadata_path, repo_root)
+    errors = validate_metadata(metadata_path, repo_root)
     if errors:
         joined = "\n  - ".join(errors)
         raise ValueError(f"Invalid metadata manifest:\n  - {joined}")
@@ -192,7 +182,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--repo-root",
         type=Path,
-        default=Path(__file__).resolve().parents[1],
+        default=Path("."),
         help="Path to the repository root directory.",
     )
     parser.add_argument(

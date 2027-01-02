@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "portfolio-docs-tooling"
+version = "0.1.0"
+description = "Zero-dependency README and portfolio-metadata.json validation and GitHub metadata sync CLIs."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+validate-readme-and-metadata = "portfolio_docs_tooling.validate_readme_and_metadata:main"
+sync-github-metadata = "portfolio_docs_tooling.sync_github_metadata:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["portfolio_docs_tooling*"]
