@@ -1816,12 +1816,77 @@ def build_halo_breakdown_df(projection: dict[str, Any]) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index("Spillover Channel")
 
 
-def build_economic_indicator_summary_df(projection: dict[str, Any]) -> pd.DataFrame:
+def build_economic_indicator_summary_df(
+    projection: dict[str, Any],
+    scope: str = "combined",
+) -> pd.DataFrame:
     """Build IMPLAN-style Economic Indicator Summary table by effect type.
 
-    Returns a DataFrame indexed by ``Impact Type`` (Direct, Indirect, Induced, Total)
-    with Employment, Labor Income ($), Value Added ($), and Economic Output ($).
+    Args:
+        projection: Projection dictionary returned by ``compute_tract_io_projection``.
+        scope: ``"combined"`` (default) for Host + Halo totals
+            (Direct, Indirect, Induced, Total), or ``"halo"`` for
+            ``halo_capture``-scoped spillover totals (Indirect, Induced, Total).
+
+    Returns:
+        DataFrame indexed by ``Impact Type`` with columns
+        ``Employment``, ``Labor Income ($)``, ``Value Added ($)``,
+        and ``Economic Output ($)``.
+
+    Raises:
+        ValueError: If ``scope`` is not ``"combined"`` or ``"halo"``.
     """
+    if scope not in ("combined", "halo"):
+        raise ValueError(f"Unsupported scope: {scope!r}. Expected 'combined' or 'halo'.")
+
+    if scope == "halo":
+        halo_capture = float(projection.get("halo_capture", DEFAULT_HALO_CAPTURE))
+        indirect_emp = round(float(projection.get("halo_indirect", 0.0)), 1)
+        induced_emp = round(
+            float(projection.get("halo_induced", 0.0)) + float(projection.get("halo_retail", 0.0)),
+            1,
+        )
+        total_emp = round(float(projection.get("halo_total_jobs", indirect_emp + induced_emp)), 1)
+
+        indirect_li = round(float(projection.get("indirect_labor_income", 0.0)) * halo_capture, 2)
+        indirect_va = round(float(projection.get("indirect_value_added", 0.0)) * halo_capture, 2)
+        indirect_eo = round(
+            float(projection.get("indirect_economic_output", 0.0)) * halo_capture, 2
+        )
+
+        induced_li = round(float(projection.get("induced_labor_income", 0.0)) * halo_capture, 2)
+        induced_va = round(float(projection.get("induced_value_added", 0.0)) * halo_capture, 2)
+        induced_eo = round(float(projection.get("induced_economic_output", 0.0)) * halo_capture, 2)
+
+        total_li = round(float(projection.get("halo_labor_income", indirect_li + induced_li)), 2)
+        total_va = round(float(projection.get("halo_value_added", indirect_va + induced_va)), 2)
+        total_eo = round(float(projection.get("halo_economic_output", indirect_eo + induced_eo)), 2)
+
+        rows = [
+            {
+                "Impact Type": "Indirect",
+                "Employment": indirect_emp,
+                "Labor Income ($)": indirect_li,
+                "Value Added ($)": indirect_va,
+                "Economic Output ($)": indirect_eo,
+            },
+            {
+                "Impact Type": "Induced",
+                "Employment": induced_emp,
+                "Labor Income ($)": induced_li,
+                "Value Added ($)": induced_va,
+                "Economic Output ($)": induced_eo,
+            },
+            {
+                "Impact Type": "Total",
+                "Employment": total_emp,
+                "Labor Income ($)": total_li,
+                "Value Added ($)": total_va,
+                "Economic Output ($)": total_eo,
+            },
+        ]
+        return pd.DataFrame(rows).set_index("Impact Type")
+
     direct_emp = round(float(projection.get("tot_direct", 0.0)), 1)
     indirect_emp = round(float(projection.get("tot_indirect", 0.0)), 1)
     induced_emp = round(

@@ -895,3 +895,69 @@ def test_render_data_and_score_guide_tab_reuses_cached_county_summary():
             screener_cache_key="tab5-cache-key",
         )
         assert mock_county_summary.call_count == 1
+
+
+def test_impact_tabs_use_halo_scope_and_omit_duplicate_dataframes():
+    """Tab 2 must build halo-scoped indicators and omit duplicate st.dataframe tables."""
+    import ast
+    from pathlib import Path
+
+    source = Path(app.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    # Confirm Tab 2 calls build_economic_indicator_summary_df(projection, scope="halo")
+    halo_scope_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "build_economic_indicator_summary_df"
+        and any(
+            kw.arg == "scope" and isinstance(kw.value, ast.Constant) and kw.value.value == "halo"
+            for kw in node.keywords
+        )
+    ]
+    assert len(halo_scope_calls) == 1
+
+    # Confirm none of the four accessible chart panels are immediately followed by st.dataframe
+    target_prefixes = {
+        "econ_fiscal_summary_t1",
+        "econ_indicator_summary_t1",
+        "econ_indicator_summary_t2",
+        "econ_fiscal_summary_t2",
+    }
+    found_prefixes: set[str] = set()
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if not isinstance(body, list):
+            continue
+        for idx, stmt in enumerate(body):
+            if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+                continue
+            call = stmt.value
+            if not (isinstance(call.func, ast.Name) and call.func.id == "render_accessible_chart"):
+                continue
+            prefix_kw = next(
+                (
+                    kw.value.value
+                    for kw in call.keywords
+                    if kw.arg == "key_prefix" and isinstance(kw.value, ast.Constant)
+                ),
+                None,
+            )
+            if prefix_kw not in target_prefixes:
+                continue
+            found_prefixes.add(prefix_kw)
+            if idx + 1 < len(body):
+                next_stmt = body[idx + 1]
+                is_dataframe_call = (
+                    isinstance(next_stmt, ast.Expr)
+                    and isinstance(next_stmt.value, ast.Call)
+                    and isinstance(next_stmt.value.func, ast.Attribute)
+                    and next_stmt.value.func.attr == "dataframe"
+                )
+                assert not is_dataframe_call, (
+                    f"Duplicate st.dataframe found immediately after render_accessible_chart({prefix_kw!r})"
+                )
+
+    assert found_prefixes == target_prefixes
