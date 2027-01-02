@@ -291,3 +291,22 @@ def test_sync_metadata_workflow_uses_github_app_token_and_broadened_paths() -> N
     assert '".github/workflows/sync-metadata.yml"' in wf_text
     assert '"scripts/sync_github_metadata.py"' in wf_text
     assert "workflow_dispatch:" in wf_text
+
+
+def test_sync_metadata_workflow_supports_dedicated_app_and_push_dry_run_fallback() -> None:
+    wf_text = (REPO_ROOT / ".github" / "workflows" / "sync-metadata.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "vars.METADATA_SYNC_APP_ID" in wf_text
+    assert "secrets.METADATA_SYNC_APP_PRIVATE_KEY" in wf_text
+    assert 'if [ "${CREDENTIAL_SOURCE}" = "dry_run" ]' in wf_text
+    assert "::warning title=Metadata sync running in dry-run mode::" in wf_text
+    assert 'python scripts/sync_github_metadata.py --dry-run --repo "${TARGET_REPO}"' in wf_text
+    assert "::error title=Metadata sync credentials missing::" in wf_text
+
+    agents_text = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    for doc_text in (agents_text, readme_text):
+        assert "sync-metadata.yml" in doc_text
+        assert "python scripts/sync_github_metadata.py --dry-run" in doc_text
+        assert "Administration: write" in doc_text
