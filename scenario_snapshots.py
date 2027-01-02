@@ -22,6 +22,7 @@ from simulation_utils import (
     DEFAULT_HALO_TAX_RATIO,
     DEFAULT_LOCAL_CAPTURE,
     DEFAULT_MULTIPLIER_SCALE,
+    FISCAL_ROI_HORIZON_YEARS,
     IO_MATRIX,
     SENSITIVITY_BASE_FACTOR,
     SENSITIVITY_HIGH_FACTOR,
@@ -30,6 +31,7 @@ from simulation_utils import (
     compute_tract_io_projection,
     sanitize_dataframe_for_csv,
     sanitize_tract_overrides,
+    summarize_incentive_fiscal_roi,
 )
 
 SCENARIO_SCHEMA_VERSION = "1.0"
@@ -278,6 +280,15 @@ def compute_scenario_portfolio(
         "total_tax_county": 0.0,
         "total_tax_municipal": 0.0,
         "total_multi_tier_tax_lift": 0.0,
+        "abated_municipal_tax_total": 0.0,
+        "job_grant_total": 0.0,
+        "infrastructure_outlay": 0.0,
+        "total_public_outlay": 0.0,
+        "gross_fiscal_impact_10yr": 0.0,
+        "net_fiscal_impact_10yr": 0.0,
+        "benefit_cost_ratio": None,
+        "public_roi_pct": None,
+        "simple_payback_years": None,
         "housing_lift_pct": 0.0,
         "max_build_years": 0,
         "overrides_applied": {},
@@ -373,6 +384,16 @@ def compute_scenario_portfolio(
         totals["total_multi_tier_tax_lift"] += float(
             proj.get("total_multi_tier_tax", float(proj["tot_tax"]) + float(proj["halo_tax"]))
         )
+        totals["abated_municipal_tax_total"] += float(proj.get("abated_municipal_tax_total", 0.0))
+        totals["job_grant_total"] += float(proj.get("job_grant_total", 0.0))
+        totals["infrastructure_outlay"] += float(proj.get("infrastructure_outlay", 0.0))
+        totals["total_public_outlay"] += float(proj.get("total_public_outlay", 0.0))
+        totals["gross_fiscal_impact_10yr"] += float(
+            proj.get(
+                "gross_fiscal_impact_10yr",
+                float(proj.get("host_tax_municipal", proj["tot_tax"])) * FISCAL_ROI_HORIZON_YEARS,
+            )
+        )
         totals["max_build_years"] = max(totals["max_build_years"], int(proj["max_build_years"]))
         housing_pcts.append(tract_housing_pct)
 
@@ -412,6 +433,37 @@ def compute_scenario_portfolio(
                 "total_multi_tier_tax_lift": round(
                     float(proj.get("total_multi_tier_tax", tract_total_tax)), 2
                 ),
+                "abatement_pct": round(float(proj.get("abatement_pct", 0.0)), 2),
+                "abatement_years": int(proj.get("abatement_years", 0)),
+                "job_grant_total": round(float(proj.get("job_grant_total", 0.0)), 2),
+                "infrastructure_outlay": round(float(proj.get("infrastructure_outlay", 0.0)), 2),
+                "abated_municipal_tax_total": round(
+                    float(proj.get("abated_municipal_tax_total", 0.0)), 2
+                ),
+                "total_public_outlay": round(float(proj.get("total_public_outlay", 0.0)), 2),
+                "gross_fiscal_impact_10yr": round(
+                    float(
+                        proj.get(
+                            "gross_fiscal_impact_10yr",
+                            float(proj.get("host_tax_municipal", proj["tot_tax"]))
+                            * FISCAL_ROI_HORIZON_YEARS,
+                        )
+                    ),
+                    2,
+                ),
+                "net_fiscal_impact_10yr": round(
+                    float(
+                        proj.get(
+                            "net_fiscal_impact_10yr",
+                            float(proj.get("host_tax_municipal", proj["tot_tax"]))
+                            * FISCAL_ROI_HORIZON_YEARS,
+                        )
+                    ),
+                    2,
+                ),
+                "benefit_cost_ratio": proj.get("benefit_cost_ratio"),
+                "public_roi_pct": proj.get("public_roi_pct"),
+                "simple_payback_years": proj.get("simple_payback_years"),
                 "housing_lift_pct": tract_housing_pct,
                 "sensitivity_band": proj.get("sensitivity_band", {}),
                 "max_build_years": int(proj["max_build_years"]),
@@ -445,6 +497,19 @@ def compute_scenario_portfolio(
     totals["total_tax_county"] = round(totals["total_tax_county"], 2)
     totals["total_tax_municipal"] = round(totals["total_tax_municipal"], 2)
     totals["total_multi_tier_tax_lift"] = round(totals["total_multi_tier_tax_lift"], 2)
+    totals["abated_municipal_tax_total"] = round(totals["abated_municipal_tax_total"], 2)
+    totals["job_grant_total"] = round(totals["job_grant_total"], 2)
+    totals["infrastructure_outlay"] = round(totals["infrastructure_outlay"], 2)
+    totals["total_public_outlay"] = round(totals["total_public_outlay"], 2)
+    portfolio_incentive_roi = summarize_incentive_fiscal_roi(
+        annual_municipal_tax=float(totals["host_tax_municipal"]),
+        total_public_outlay=totals["total_public_outlay"],
+    )
+    totals["gross_fiscal_impact_10yr"] = portfolio_incentive_roi["gross_fiscal_impact_10yr"]
+    totals["net_fiscal_impact_10yr"] = portfolio_incentive_roi["net_fiscal_impact_10yr"]
+    totals["benefit_cost_ratio"] = portfolio_incentive_roi["benefit_cost_ratio"]
+    totals["public_roi_pct"] = portfolio_incentive_roi["public_roi_pct"]
+    totals["simple_payback_years"] = portfolio_incentive_roi["simple_payback_years"]
     totals["housing_lift_pct"] = (
         round(sum(housing_pcts) / len(housing_pcts), 2) if housing_pcts else 0.0
     )

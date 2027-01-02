@@ -31,6 +31,7 @@ from simulation_utils import (
     build_economic_indicator_summary_df,
     build_fiscal_impact_summary_df,
     build_halo_breakdown_df,
+    build_incentive_roi_comparison_df,
     build_io_breakdown_df,
     build_permit_heatmap_points,
     build_phase_timeline_df,
@@ -1408,9 +1409,9 @@ class TestExecutiveHtmlBriefAndMemoization:
         for prev, curr in itertools.pairwise(heading_levels):
             assert curr <= prev + 1, f"Skipped heading level: h{prev} -> h{curr}"
 
-        # Verify all 7 standard tables have <caption> and every <th> has scope="col"
+        # Verify all 8 standard tables have <caption> and every <th> has scope="col"
         tables = re.findall(r"<table>(.*?)</table>", body_html, flags=re.DOTALL)
-        assert len(tables) == 7
+        assert len(tables) == 8
         for table_inner in tables:
             captions = re.findall(r"<caption>([^<]+)</caption>", table_inner)
             assert len(captions) == 1 and captions[0].strip()
@@ -1419,7 +1420,7 @@ class TestExecutiveHtmlBriefAndMemoization:
             for th in th_tags:
                 assert 'scope="col"' in th
 
-        # Also verify when calibration overrides are active (8 tables total)
+        # Also verify when calibration overrides are active (9 tables total)
         override_records = build_scenario_export_records(
             gdf,
             mods,
@@ -1440,7 +1441,7 @@ class TestExecutiveHtmlBriefAndMemoization:
         for prev, curr in itertools.pairwise(override_headings):
             assert curr <= prev + 1, f"Skipped heading level: h{prev} -> h{curr}"
         override_tables = re.findall(r"<table>(.*?)</table>", override_body, flags=re.DOTALL)
-        assert len(override_tables) == 8
+        assert len(override_tables) == 9
         for table_inner in override_tables:
             captions = re.findall(r"<caption>([^<]+)</caption>", table_inner)
             assert len(captions) == 1 and captions[0].strip()
@@ -2296,3 +2297,214 @@ class TestTradeAreaCatchment:
         # Verify spillover halo remains independent (empty when no anchors deployed)
         halo = compute_spillover_halo(gdf, "42003020100", [], spatial_lookup=lookup)
         assert halo["spillover_geoids"] == []
+
+
+class TestIncentivePackageAndFiscalROI:
+    @staticmethod
+    def _sample_row() -> pd.Series:
+        return pd.Series(
+            {
+                "GEOID": "42003010300",
+                "baseline_jobs": 1200,
+                "C000_21": 1200,
+                "median_home_value": 240000.0,
+                "job_growth": 35,
+                "high_wage_growth": 18,
+            }
+        )
+
+    def test_sanitize_tract_overrides_clamps_incentive_bounds_and_ignores_invalid(self):
+        cleaned = sanitize_tract_overrides(
+            {
+                "abatement_pct": 150.0,
+                "abatement_years": 25.6,
+                "job_grant_total": -5000.0,
+                "infrastructure_outlay": 500000.129,
+            }
+        )
+        assert cleaned["abatement_pct"] == 100.0
+        assert cleaned["abatement_years"] == 20
+        assert isinstance(cleaned["abatement_years"], int)
+        assert cleaned["job_grant_total"] == 0.0
+        assert cleaned["infrastructure_outlay"] == 500000.13
+
+        lower_cleaned = sanitize_tract_overrides(
+            {
+                "abatement_pct": -10.0,
+                "abatement_years": -3,
+                "job_grant_total": float("nan"),
+                "infrastructure_outlay": True,
+            }
+        )
+        assert lower_cleaned["abatement_pct"] == 0.0
+        assert lower_cleaned["abatement_years"] == 0
+        assert "job_grant_total" not in lower_cleaned
+        assert "infrastructure_outlay" not in lower_cleaned
+
+        fractional_years = sanitize_tract_overrides({"abatement_years": 4.6})
+        assert fractional_years["abatement_years"] == 5
+        assert isinstance(fractional_years["abatement_years"], int)
+
+    def test_projection_zero_incentives_preserves_gross_4tier_tax_and_returns_none_ratios(self):
+        row = self._sample_row()
+        anchors = ["Small / Community-Scale Hospital / Medical Center"]
+        base_proj = compute_tract_io_projection("42003010300", row, anchors)
+        zero_proj = compute_tract_io_projection(
+            "42003010300",
+            row,
+            anchors,
+            overrides={
+                "abatement_pct": 0.0,
+                "abatement_years": 0,
+                "job_grant_total": 0.0,
+                "infrastructure_outlay": 0.0,
+            },
+        )
+
+        for key in (
+            "host_tax_federal",
+            "host_tax_state",
+            "host_tax_county",
+            "host_tax_municipal",
+            "host_tax_total",
+            "halo_tax_federal",
+            "halo_tax_state",
+            "halo_tax_county",
+            "halo_tax_municipal",
+            "halo_tax_total",
+            "total_multi_tier_tax",
+        ):
+            assert zero_proj[key] == base_proj[key]
+
+        assert base_proj["abated_municipal_tax_total"] == 0.0
+        assert base_proj["total_public_outlay"] == 0.0
+        assert base_proj["gross_fiscal_impact_10yr"] == pytest.approx(4_500_000.0)
+        assert base_proj["net_fiscal_impact_10yr"] == pytest.approx(4_500_000.0)
+        assert base_proj["benefit_cost_ratio"] is None
+        assert base_proj["public_roi_pct"] is None
+        assert base_proj["simple_payback_years"] is None
+
+    def test_projection_incentive_package_computes_outlay_bcr_roi_and_payback(self):
+        row = self._sample_row()
+        anchors = ["Small / Community-Scale Hospital / Medical Center"]
+        proj = compute_tract_io_projection(
+            "42003010300",
+            row,
+            anchors,
+            overrides={
+                "abatement_pct": 50.0,
+                "abatement_years": 5,
+                "job_grant_total": 250_000.0,
+                "infrastructure_outlay": 500_000.0,
+            },
+        )
+
+        # Host municipal tax = $450,000/yr
+        # Abated tax = 450,000 * 0.50 * 5 = $1,125,000
+        # Total public outlay = 1,125,000 + 250,000 + 500,000 = $1,875,000
+        # 10-yr gross = $4,500,000; 10-yr net = $2,625,000
+        assert proj["host_tax_municipal"] == 450_000
+        assert proj["abated_municipal_tax_total"] == pytest.approx(1_125_000.0)
+        assert proj["total_public_outlay"] == pytest.approx(1_875_000.0)
+        assert proj["gross_fiscal_impact_10yr"] == pytest.approx(4_500_000.0)
+        assert proj["net_fiscal_impact_10yr"] == pytest.approx(2_625_000.0)
+        assert proj["benefit_cost_ratio"] == pytest.approx(2.4)
+        assert proj["public_roi_pct"] == pytest.approx(140.0)
+        assert proj["simple_payback_years"] == pytest.approx(4.17)
+
+        comp_df = build_incentive_roi_comparison_df(proj)
+        assert list(comp_df.index) == ["10-Year Gross Fiscal Gain", "Total Public Outlay"]
+        assert comp_df.loc["10-Year Gross Fiscal Gain", "Amount ($)"] == pytest.approx(4_500_000.0)
+        assert comp_df.loc["Total Public Outlay", "Amount ($)"] == pytest.approx(1_875_000.0)
+
+    def test_projection_guards_division_by_zero_when_annual_tax_is_zero(self):
+        row = self._sample_row()
+        proj = compute_tract_io_projection(
+            "42003010300",
+            row,
+            [],
+            overrides={"job_grant_total": 250_000.0, "infrastructure_outlay": 500_000.0},
+        )
+        assert proj["total_public_outlay"] == pytest.approx(750_000.0)
+        assert proj["gross_fiscal_impact_10yr"] == 0.0
+        assert proj["net_fiscal_impact_10yr"] == pytest.approx(-750_000.0)
+        assert proj["benefit_cost_ratio"] == 0.0
+        assert proj["public_roi_pct"] == -100.0
+        assert proj["simple_payback_years"] is None
+
+    def test_url_state_roundtrip_preserves_incentive_overrides(self):
+        overrides = {
+            "42003010300": {
+                "abatement_pct": 50.0,
+                "abatement_years": 5,
+                "job_grant_total": 250_000.0,
+                "infrastructure_outlay": 500_000.0,
+            }
+        }
+        encoded = encode_scenario_url_state(
+            selected_region="Pittsburgh / Allegheny County",
+            selected_geoid="42003010300",
+            tract_modifications={
+                "42003010300": ["Small / Community-Scale Hospital / Medical Center"]
+            },
+            tract_input_overrides=overrides,
+        )
+        decoded = decode_scenario_url_state(
+            encoded["params"],
+            valid_regions=["Pittsburgh / Allegheny County"],
+        )
+        assert decoded["tract_input_overrides"]["42003010300"] == overrides["42003010300"]
+
+    def test_export_scenario_html_brief_renders_incentive_roi_and_zero_outlay_states(self):
+        row = self._sample_row()
+        gdf = gpd.GeoDataFrame(
+            [row.to_dict()],
+            geometry=[Polygon([(-80.0, 40.4), (-79.99, 40.4), (-79.99, 40.41), (-80.0, 40.41)])],
+            crs="EPSG:4326",
+        )
+        mods = {"42003010300": ["Small / Community-Scale Hospital / Medical Center"]}
+        overrides = {
+            "42003010300": {
+                "abatement_pct": 50.0,
+                "abatement_years": 5,
+                "job_grant_total": 250_000.0,
+                "infrastructure_outlay": 500_000.0,
+            }
+        }
+        records = build_scenario_export_records(
+            gdf,
+            mods,
+            selected_geoid="42003010300",
+            selected_region="Pittsburgh <script>alert(1)</script>",
+            scope="active",
+            tract_input_overrides=overrides,
+        )
+        html_out = export_scenario_html_brief(
+            records,
+            selected_region="Pittsburgh <script>alert(1)</script>",
+            scope="active",
+        )
+        assert "Incentive Package &amp; Public ROI" in html_out
+        assert "$1.9M" in html_out  # Total public outlay $1,875,000
+        assert "+$2.6M" in html_out  # 10-year net fiscal impact $2,625,000
+        assert "2.40x" in html_out
+        assert "+140.0%" in html_out
+        assert "Year 4.2" in html_out
+        assert "<script>alert(1)</script>" not in html_out
+
+        # Zero-outlay neutral state
+        zero_records = build_scenario_export_records(
+            gdf,
+            mods,
+            selected_geoid="42003010300",
+            selected_region="Pittsburgh",
+            scope="active",
+        )
+        zero_html = export_scenario_html_brief(
+            zero_records,
+            selected_region="Pittsburgh",
+            scope="active",
+        )
+        assert "Incentive Package &amp; Public ROI" in zero_html
+        assert "No incentives modeled" in zero_html
+        assert ">N/A<" in zero_html

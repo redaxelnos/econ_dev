@@ -66,10 +66,16 @@ from scenario_snapshots import (
 from simulation_utils import (
     ANALYSIS_MODE_OPTIONS,
     BASE_METRIC_OPTIONS,
+    DEFAULT_ABATEMENT_PCT,
+    DEFAULT_ABATEMENT_YEARS,
+    DEFAULT_INFRASTRUCTURE_OUTLAY,
+    DEFAULT_JOB_GRANT_TOTAL,
     DEFAULT_LOCAL_CAPTURE,
     DEFAULT_MULTIPLIER_SCALE,
     FEATURE_OPTIONS,
     IO_MATRIX,
+    MAX_ABATEMENT_PCT,
+    MAX_ABATEMENT_YEARS,
     OSM_TAGS,
     TRADE_AREA_SCOPE_OPTIONS,
     URL_STATE_PARAM_KEYS,
@@ -77,6 +83,7 @@ from simulation_utils import (
     build_economic_indicator_summary_df,
     build_fiscal_impact_summary_df,
     build_halo_breakdown_df,
+    build_incentive_roi_comparison_df,
     build_io_breakdown_df,
     build_permit_heatmap_points,
     build_phase_timeline_df,
@@ -5350,6 +5357,10 @@ def main() -> None:
         direct_widget_key = f"cal_direct_{primary_geoid}_{widget_rev_tag}"
         mult_widget_key = f"cal_mult_{primary_geoid}_{widget_rev_tag}"
         capture_widget_key = f"cal_local_cap_{primary_geoid}_{widget_rev_tag}"
+        abatement_pct_widget_key = f"cal_abatement_pct_{primary_geoid}_{widget_rev_tag}"
+        abatement_years_widget_key = f"cal_abatement_years_{primary_geoid}_{widget_rev_tag}"
+        job_grant_widget_key = f"cal_job_grant_{primary_geoid}_{widget_rev_tag}"
+        infra_outlay_widget_key = f"cal_infra_outlay_{primary_geoid}_{widget_rev_tag}"
         sens_toggle_key = f"cal_sens_toggle_{primary_geoid}_{widget_rev_tag}"
 
         def _bump_tract_form_revision() -> None:
@@ -5521,6 +5532,14 @@ def main() -> None:
             init_local_cap_pct = round(
                 float(active_overrides.get("local_capture", DEFAULT_LOCAL_CAPTURE)) * 100
             )
+            init_abatement_pct = float(active_overrides.get("abatement_pct", DEFAULT_ABATEMENT_PCT))
+            init_abatement_years = round(
+                float(active_overrides.get("abatement_years", DEFAULT_ABATEMENT_YEARS))
+            )
+            init_job_grant = float(active_overrides.get("job_grant_total", DEFAULT_JOB_GRANT_TOTAL))
+            init_infra_outlay = float(
+                active_overrides.get("infrastructure_outlay", DEFAULT_INFRASTRUCTURE_OUTLAY)
+            )
 
             with st.form(key=form_key):
                 selected_adds = st.multiselect(
@@ -5577,6 +5596,48 @@ def main() -> None:
                     )
                     sl_col2.caption(f"Halo Capture: {100 - int(local_cap_pct)}%")
 
+                    st.divider()
+                    st.markdown("**Public Incentive Package**")
+                    inc_col1, inc_col2 = st.columns(2)
+                    abatement_pct_input = inc_col1.number_input(
+                        "Municipal Tax Abatement (%)",
+                        min_value=0.0,
+                        max_value=float(MAX_ABATEMENT_PCT),
+                        value=init_abatement_pct,
+                        step=5.0,
+                        format="%.1f",
+                        key=abatement_pct_widget_key,
+                        help="Percentage of annual host municipal tax abated during the abatement term (0% to 100%).",
+                    )
+                    abatement_years_input = inc_col2.number_input(
+                        "Abatement Term (Years)",
+                        min_value=0,
+                        max_value=int(MAX_ABATEMENT_YEARS),
+                        value=init_abatement_years,
+                        step=1,
+                        key=abatement_years_widget_key,
+                        help="Duration of the municipal tax abatement in integer years (0 to 20).",
+                    )
+                    inc_col3, inc_col4 = st.columns(2)
+                    job_grant_input = inc_col3.number_input(
+                        "Upfront Job Creation Grant ($)",
+                        min_value=0.0,
+                        value=init_job_grant,
+                        step=25000.0,
+                        format="%.0f",
+                        key=job_grant_widget_key,
+                        help="One-time upfront public grant tied to job creation ($0 or more).",
+                    )
+                    infra_outlay_input = inc_col4.number_input(
+                        "Paid-For Infrastructure Outlay ($)",
+                        min_value=0.0,
+                        value=init_infra_outlay,
+                        step=50000.0,
+                        format="%.0f",
+                        key=infra_outlay_widget_key,
+                        help="Upfront public infrastructure capital outlay ($0 or more).",
+                    )
+
                     tog_col, rst_col = st.columns([1.4, 1])
                     show_band_input = tog_col.toggle(
                         "Show Low / Base / High Sensitivity Band",
@@ -5628,6 +5689,18 @@ def main() -> None:
 
                     if int(local_cap_pct) != round(DEFAULT_LOCAL_CAPTURE * 100):
                         new_overrides["local_capture"] = float(local_cap_pct) / 100.0
+
+                    if float(abatement_pct_input) > 0.0:
+                        new_overrides["abatement_pct"] = float(abatement_pct_input)
+
+                    if int(abatement_years_input) > 0:
+                        new_overrides["abatement_years"] = int(abatement_years_input)
+
+                    if float(job_grant_input) > 0.0:
+                        new_overrides["job_grant_total"] = float(job_grant_input)
+
+                    if float(infra_outlay_input) > 0.0:
+                        new_overrides["infrastructure_outlay"] = float(infra_outlay_input)
 
                     sanitized = sanitize_tract_overrides(new_overrides)
                     if sanitized:
@@ -5920,9 +5993,10 @@ def main() -> None:
                         expander_label="Accessible Job Creation Breakdown Table",
                     )
 
-                # IMPLAN-Style Economic Indicator Summary & 4-Tier Fiscal Impact (Local Host Tab)
+                # IMPLAN-Style Economic Indicator Summary, 4-Tier Fiscal Impact & Public Incentive ROI (Local Host Tab)
                 econ_ind_df = build_economic_indicator_summary_df(projection)
                 fiscal_df = build_fiscal_impact_summary_df(projection)
+                incentive_roi_df = build_incentive_roi_comparison_df(projection)
                 ind_chart_df = econ_ind_df.loc[
                     ["Direct", "Indirect", "Induced"],
                     ["Labor Income ($)", "Value Added ($)", "Economic Output ($)"],
@@ -5946,23 +6020,41 @@ def main() -> None:
                     f"Municipal ${projection['total_tax_municipal']:,.0f} "
                     f"(Total Multi-Tier Tax Lift ${projection['total_multi_tier_tax']:,.0f})."
                 )
-                ind_col, fisc_col = st.columns(2)
-                with ind_col:
-                    render_heading(
-                        "Economic Indicator Summary (Direct, Indirect & Induced)",
-                        level=3,
-                        visual_level=4,
-                    )
-                    render_accessible_chart(
-                        lambda: st.bar_chart(ind_chart_df),
-                        econ_ind_df,
-                        title="Economic Indicator Summary",
-                        summary_text=ind_summary,
-                        table_caption="Economic Indicator Summary (Employment, Labor Income, Value Added & Output)",
-                        key_prefix="econ_indicator_summary_t1",
-                        expander_label="Accessible Economic Indicator Summary Table",
-                    )
-                    st.dataframe(econ_ind_df.reset_index(), hide_index=True, width="stretch")
+                gross_10yr_val = float(projection.get("gross_fiscal_impact_10yr", 0.0))
+                outlay_val = float(projection.get("total_public_outlay", 0.0))
+                net_10yr_val = float(projection.get("net_fiscal_impact_10yr", gross_10yr_val))
+                abated_tax_val = float(projection.get("abated_municipal_tax_total", 0.0))
+                job_grant_val = float(projection.get("job_grant_total", 0.0))
+                infra_outlay_val = float(projection.get("infrastructure_outlay", 0.0))
+                bcr_val = projection.get("benefit_cost_ratio")
+                roi_pct_val = projection.get("public_roi_pct")
+                payback_yr_val = projection.get("simple_payback_years")
+
+                bcr_display = f"{bcr_val:.2f}x" if bcr_val is not None else "N/A"
+                roi_display = f"{roi_pct_val:+.1f}%" if roi_pct_val is not None else "N/A"
+                payback_display = (
+                    f"Year {payback_yr_val:.1f}" if payback_yr_val is not None else "N/A"
+                )
+                net_display = (
+                    f"+${net_10yr_val:,.0f}"
+                    if net_10yr_val > 0
+                    else (f"-${abs(net_10yr_val):,.0f}" if net_10yr_val < 0 else "$0")
+                )
+                incentive_status_label = (
+                    "No incentives modeled"
+                    if outlay_val <= 0.0
+                    else ("Net Positive" if net_10yr_val >= 0.0 else "Net Negative")
+                )
+                incentive_roi_summary = (
+                    f"Public incentive and 10-year net fiscal ROI summary for {selected_display_name}: "
+                    f"10-Year Gross Host Municipal Fiscal Gain ${gross_10yr_val:,.0f}, "
+                    f"Total Public Outlay ${outlay_val:,.0f}, "
+                    f"10-Year Net Fiscal Impact {net_display}, "
+                    f"Benefit-Cost Ratio {bcr_display}, Public ROI {roi_display}, "
+                    f"and Simple Payback {payback_display}."
+                )
+
+                fisc_col, roi_col = st.columns([1.3, 1.0])
                 with fisc_col:
                     render_heading(
                         "4-Tier Fiscal Impact Summary (Federal, State, County & Municipal)",
@@ -5979,6 +6071,56 @@ def main() -> None:
                         expander_label="Accessible 4-Tier Fiscal Impact Table",
                     )
                     st.dataframe(fiscal_df.reset_index(), hide_index=True, width="stretch")
+                with roi_col:
+                    render_heading(
+                        "Public Incentive & Net Fiscal ROI",
+                        level=3,
+                        visual_level=4,
+                    )
+                    st.caption(
+                        f"Host Jurisdiction 10-Year Return Analysis · **{incentive_status_label}**"
+                    )
+                    render_accessible_chart(
+                        lambda: st.bar_chart(incentive_roi_df, horizontal=True),
+                        incentive_roi_df,
+                        title="10-Year Gross Fiscal Gain vs. Total Public Outlay",
+                        summary_text=incentive_roi_summary,
+                        table_caption="Public Incentive Package & 10-Year Net Fiscal Return Comparison",
+                        key_prefix="econ_incentive_roi_t1",
+                        expander_label="Accessible Public Incentive & ROI Table",
+                    )
+                    r1_col1, r1_col2 = st.columns(2)
+                    r1_col1.metric("Net Fiscal Impact (10-Yr)", net_display)
+                    r1_col2.metric("Benefit-Cost Ratio", bcr_display)
+                    r2_col1, r2_col2 = st.columns(2)
+                    r2_col1.metric("Public ROI", roi_display)
+                    r2_col2.metric("Simple Payback Year", payback_display)
+                    st.caption(
+                        f"Total Public Outlay: **${outlay_val:,.0f}** "
+                        f"(Abated Tax: ${abated_tax_val:,.0f} · "
+                        f"Job Grant: ${job_grant_val:,.0f} · "
+                        f"Infrastructure: ${infra_outlay_val:,.0f})"
+                    )
+                    st.caption(
+                        "Note: Gross 4-tier tax totals remain unchanged when incentives are zero; "
+                        "abatement and grant outlays are netted solely against municipal host returns."
+                    )
+
+                render_heading(
+                    "Economic Indicator Summary (Direct, Indirect & Induced)",
+                    level=3,
+                    visual_level=4,
+                )
+                render_accessible_chart(
+                    lambda: st.bar_chart(ind_chart_df),
+                    econ_ind_df,
+                    title="Economic Indicator Summary",
+                    summary_text=ind_summary,
+                    table_caption="Economic Indicator Summary (Employment, Labor Income, Value Added & Output)",
+                    key_prefix="econ_indicator_summary_t1",
+                    expander_label="Accessible Economic Indicator Summary Table",
+                )
+                st.dataframe(econ_ind_df.reset_index(), hide_index=True, width="stretch")
 
         with t2:
             if current_mods:
