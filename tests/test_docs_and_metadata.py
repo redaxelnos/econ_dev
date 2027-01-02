@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
+import re
+import urllib.error
 from pathlib import Path
 from typing import Any
+from unittest import mock
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -135,3 +141,153 @@ def test_sync_script_dry_run_succeeds(capsys) -> None:
     assert payload["repo"] == "redaxelnos/test-repo"
     assert isinstance(payload["description"], str) and payload["description"]
     assert len(payload["topics"]) >= 3
+
+
+class _FakeResponse:
+    def __init__(self, status: int) -> None:
+        self.status = status
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def test_check_homepage_reachability_accepts_2xx_and_3xx() -> None:
+    fake_opener = mock.MagicMock()
+    fake_opener.open.return_value = _FakeResponse(200)
+    with mock.patch.object(
+        sync_github_metadata.urllib.request, "build_opener", return_value=fake_opener
+    ):
+        assert sync_github_metadata.check_homepage_reachability("https://example.com") == 200
+
+    redirect_err = urllib.error.HTTPError("https://example.com", 302, "Found", {}, io.BytesIO(b""))
+    fake_opener.open.side_effect = redirect_err
+    with mock.patch.object(
+        sync_github_metadata.urllib.request, "build_opener", return_value=fake_opener
+    ):
+        assert sync_github_metadata.check_homepage_reachability("https://example.com") == 302
+
+
+def test_check_homepage_reachability_falls_back_to_get_on_405() -> None:
+    methods_seen: list[str] = []
+
+    def fake_open(req: Any, timeout: float = 15.0) -> _FakeResponse:
+        methods_seen.append(req.get_method())
+        if req.get_method() == "HEAD":
+            raise urllib.error.HTTPError(
+                req.full_url, 405, "Method Not Allowed", {}, io.BytesIO(b"")
+            )
+        return _FakeResponse(200)
+
+    fake_opener = mock.MagicMock()
+    fake_opener.open.side_effect = fake_open
+    with mock.patch.object(
+        sync_github_metadata.urllib.request, "build_opener", return_value=fake_opener
+    ):
+        assert sync_github_metadata.check_homepage_reachability("https://example.com") == 200
+    assert methods_seen == ["HEAD", "GET"]
+
+
+def test_check_homepage_reachability_rejects_4xx_and_network_errors() -> None:
+    fake_opener = mock.MagicMock()
+    fake_opener.open.side_effect = urllib.error.HTTPError(
+        "https://example.com", 404, "Not Found", {}, io.BytesIO(b"")
+    )
+    with mock.patch.object(
+        sync_github_metadata.urllib.request, "build_opener", return_value=fake_opener
+    ):
+        with pytest.raises(RuntimeError, match="HTTP 404"):
+            sync_github_metadata.check_homepage_reachability("https://example.com")
+
+    fake_opener.open.side_effect = urllib.error.URLError("DNS lookup failed")
+    with mock.patch.object(
+        sync_github_metadata.urllib.request, "build_opener", return_value=fake_opener
+    ):
+        with pytest.raises(RuntimeError, match="unreachable"):
+            sync_github_metadata.check_homepage_reachability("https://example.com")
+
+
+def test_sync_script_check_homepage_skips_non_live_status(tmp_path: Path, capsys) -> None:
+    _write_valid_fixture(tmp_path)
+    with mock.patch.object(sync_github_metadata, "check_homepage_reachability") as mock_check:
+        exit_code = sync_github_metadata.main(
+            [
+                "--repo-root",
+                str(tmp_path),
+                "--repo",
+                "redaxelnos/test-repo",
+                "--check-homepage",
+                "--dry-run",
+            ]
+        )
+    assert exit_code == 0
+    mock_check.assert_not_called()
+    assert json.loads(capsys.readouterr().out)["repo"] == "redaxelnos/test-repo"
+
+
+def test_sync_script_check_homepage_runs_for_live_status(tmp_path: Path, capsys) -> None:
+    _write_valid_fixture(tmp_path)
+    (tmp_path / "portfolio-metadata.json").write_text(
+        json.dumps(
+            {
+                "description": "Sample portfolio repository.",
+                "topics": ["python", "streamlit", "analytics"],
+                "homepage_url": "https://example.com/demo",
+                "entrypoint": "app.py",
+                "live_demo_status": "live",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with mock.patch.object(
+        sync_github_metadata, "check_homepage_reachability", return_value=200
+    ) as mock_check:
+        exit_code = sync_github_metadata.main(
+            [
+                "--repo-root",
+                str(tmp_path),
+                "--repo",
+                "redaxelnos/test-repo",
+                "--check-homepage",
+                "--dry-run",
+            ]
+        )
+    assert exit_code == 0
+    mock_check.assert_called_once_with("https://example.com/demo")
+    assert json.loads(capsys.readouterr().out)["homepage"] == "https://example.com/demo"
+
+    with mock.patch.object(
+        sync_github_metadata,
+        "check_homepage_reachability",
+        side_effect=RuntimeError("Homepage URL returned HTTP 503"),
+    ):
+        failed_code = sync_github_metadata.main(
+            [
+                "--repo-root",
+                str(tmp_path),
+                "--repo",
+                "redaxelnos/test-repo",
+                "--check-homepage",
+                "--dry-run",
+            ]
+        )
+    assert failed_code == 1
+    assert "HTTP 503" in capsys.readouterr().err
+
+
+def test_sync_metadata_workflow_uses_github_app_token_and_broadened_paths() -> None:
+    wf_text = (REPO_ROOT / ".github" / "workflows" / "sync-metadata.yml").read_text(
+        encoding="utf-8"
+    )
+    assert not re.search(r"^\s*contents:\s*write\b", wf_text, re.MULTILINE)
+    assert "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e" in wf_text
+    assert "vars.DATA_REFRESH_APP_ID" in wf_text
+    assert "secrets.DATA_REFRESH_APP_PRIVATE_KEY" in wf_text
+    assert "permission-administration: write" in wf_text
+    assert "secrets.METADATA_SYNC_TOKEN" in wf_text
+    assert '"portfolio-metadata.json"' in wf_text
+    assert '".github/workflows/sync-metadata.yml"' in wf_text
+    assert '"scripts/sync_github_metadata.py"' in wf_text
+    assert "workflow_dispatch:" in wf_text
