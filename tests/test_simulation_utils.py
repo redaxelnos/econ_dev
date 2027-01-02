@@ -30,6 +30,7 @@ from simulation_utils import (
     TRADE_AREA_RING_RADIUS_METERS,
     TRADE_AREA_SCOPE_OPTIONS,
     _decompress_mods_payload,
+    apply_hydrated_screener_state,
     apply_recommended_anchor,
     build_economic_indicator_summary_df,
     build_fiscal_impact_summary_df,
@@ -1343,6 +1344,203 @@ class TestScenarioUrlStateCodec:
         assert truncated_res["warning"] is not None
         assert "overrides" in truncated_res["warning"].lower()
         assert "JSON" in truncated_res["warning"]
+
+    def test_screener_url_state_round_trip_and_backward_compatibility(self):
+        # Default / omitted screener params stay backward-compatible and compact
+        legacy = encode_scenario_url_state(
+            selected_region="Pittsburgh",
+            selected_geoid="42003020100",
+        )
+        for skey in ("scr", "sc", "sr", "sw", "sd", "smh", "sfo", "sol"):
+            assert skey not in legacy["params"]
+
+        legacy_decoded = decode_scenario_url_state(
+            query_params=legacy["params"],
+            valid_regions=["Pittsburgh", "Philadelphia"],
+        )
+        assert legacy_decoded["warnings"] == []
+        assert legacy_decoded["screener_enabled"] is False
+        assert legacy_decoded["screener_counties"] == []
+        assert legacy_decoded["screener_numeric_ranges"] == {}
+        assert legacy_decoded["screener_weights"] == {
+            "job_growth": 30.0,
+            "high_wage_growth": 35.0,
+            "baseline_jobs": 20.0,
+            "median_home_value": 15.0,
+        }
+        assert legacy_decoded["screener_directions"] == {
+            "job_growth": "higher",
+            "high_wage_growth": "higher",
+            "baseline_jobs": "higher",
+            "median_home_value": "lower",
+        }
+        assert legacy_decoded["screener_include_missing_home_value"] is True
+        assert legacy_decoded["screener_filter_by_overlays"] is False
+        assert legacy_decoded["screener_overlay_logic"] == "AND"
+
+        # Full non-default screener state round-trips accurately
+        encoded = encode_scenario_url_state(
+            selected_region="Philadelphia",
+            selected_geoid="42101000100",
+            screener_enabled=True,
+            screener_counties=["101", "3"],
+            screener_numeric_ranges={
+                "job_growth": (-25.0, 250.0),
+                "high_wage_growth": (10.0, None),
+                "median_home_value": (None, 325000.0),
+            },
+            screener_weights={
+                "job_growth": 40.0,
+                "high_wage_growth": 35.0,
+                "baseline_jobs": 10.0,
+                "median_home_value": 15.0,
+            },
+            screener_directions={
+                "job_growth": "higher",
+                "high_wage_growth": "higher",
+                "baseline_jobs": "lower",
+                "median_home_value": "higher",
+            },
+            screener_include_missing_home_value=False,
+            screener_filter_by_overlays=True,
+            screener_overlay_logic="ANY",
+        )
+        assert encoded["truncated"] is False
+        assert encoded["warning"] is None
+        assert encoded["params"]["scr"] == "1"
+        assert encoded["params"]["sc"] == "003,101"
+        assert encoded["params"]["smh"] == "0"
+        assert encoded["params"]["sfo"] == "1"
+        assert encoded["params"]["sol"] == "any"
+
+        from urllib.parse import parse_qs
+
+        parsed_qs = parse_qs(encoded["query_string"].lstrip("?"))
+        decoded = decode_scenario_url_state(
+            query_params=parsed_qs,
+            valid_regions=["Pittsburgh", "Philadelphia"],
+        )
+        assert decoded["warnings"] == []
+        assert decoded["screener_enabled"] is True
+        assert decoded["screener_counties"] == ["003", "101"]
+        assert decoded["screener_numeric_ranges"] == {
+            "job_growth": (-25.0, 250.0),
+            "high_wage_growth": (10.0, None),
+            "median_home_value": (None, 325000.0),
+        }
+        assert decoded["screener_weights"] == {
+            "job_growth": 40.0,
+            "high_wage_growth": 35.0,
+            "baseline_jobs": 10.0,
+            "median_home_value": 15.0,
+        }
+        assert decoded["screener_directions"] == {
+            "job_growth": "higher",
+            "high_wage_growth": "higher",
+            "baseline_jobs": "lower",
+            "median_home_value": "higher",
+        }
+        assert decoded["screener_include_missing_home_value"] is False
+        assert decoded["screener_filter_by_overlays"] is True
+        assert decoded["screener_overlay_logic"] == "ANY"
+
+    def test_screener_url_malformed_params_warn_safely_without_crashing(self):
+        decoded = decode_scenario_url_state(
+            query_params={
+                "scr": "maybe",
+                "sc": "003,abc,9999",
+                "sr": "badentry,unknown:1~2,jg:notbound,hw:100~10,bj:abc~50,hv:~",
+                "sw": "badw,nope:20,jg:150,hw:-5,bj:nan",
+                "sd": "badd,nope:h,jg:sideways",
+                "smh": "unsure",
+                "sfo": "dunno",
+                "sol": "XOR",
+            },
+            valid_regions=["Pittsburgh"],
+        )
+        assert decoded["has_params"] is True
+        assert decoded["screener_enabled"] is False
+        assert decoded["screener_counties"] == ["003"]
+        assert decoded["screener_numeric_ranges"] == {}
+        assert decoded["screener_weights"] == {
+            "job_growth": 30.0,
+            "high_wage_growth": 35.0,
+            "baseline_jobs": 20.0,
+            "median_home_value": 15.0,
+        }
+        assert decoded["screener_directions"] == {
+            "job_growth": "higher",
+            "high_wage_growth": "higher",
+            "baseline_jobs": "higher",
+            "median_home_value": "lower",
+        }
+        assert decoded["screener_include_missing_home_value"] is True
+        assert decoded["screener_filter_by_overlays"] is False
+        assert decoded["screener_overlay_logic"] == "AND"
+        assert len(decoded["warnings"]) >= 10
+
+    def test_screener_url_truncation_fallback_drops_screener_params_with_warning(self):
+        many_counties = [f"{i:03d}" for i in range(1, 68)]
+        full = encode_scenario_url_state(
+            selected_region="Statewide View",
+            selected_geoid="42003020100",
+            screener_enabled=True,
+            screener_counties=many_counties,
+            screener_numeric_ranges={"job_growth": (10.0, 500.0)},
+            screener_weights={"job_growth": 60.0},
+            screener_directions={"median_home_value": "higher"},
+            screener_include_missing_home_value=False,
+            screener_filter_by_overlays=True,
+            screener_overlay_logic="ANY",
+        )
+        assert len(full["query_string"]) <= MAX_URL_QUERY_LENGTH
+
+        # Force truncation with a tight max_length that fits region/tract but not all 67 counties
+        tight_limit = 80
+        truncated = encode_scenario_url_state(
+            selected_region="Statewide View",
+            selected_geoid="42003020100",
+            screener_enabled=True,
+            screener_counties=many_counties,
+            screener_numeric_ranges={"job_growth": (10.0, 500.0)},
+            screener_weights={"job_growth": 60.0},
+            max_length=tight_limit,
+        )
+        assert truncated["truncated"] is True
+        assert len(truncated["query_string"]) <= tight_limit
+        assert "sc" not in truncated["params"]
+        assert truncated["warning"] is not None
+        assert "screener" in truncated["warning"].lower()
+
+    def test_apply_hydrated_screener_state_populates_widget_keys(self):
+        decoded = decode_scenario_url_state(
+            query_params={
+                "scr": "1",
+                "sc": "003,101",
+                "sr": "jg:25~200,hv:~300000",
+                "sw": "jg:45,bj:10",
+                "sd": "hv:h",
+                "smh": "0",
+                "sfo": "1",
+                "sol": "any",
+            },
+            valid_regions=["Pittsburgh"],
+        )
+        state: dict[str, object] = {}
+        apply_hydrated_screener_state(state, decoded)
+        assert state["screener_enabled"] is True
+        assert state["screener_counties"] == ["003", "101"]
+        assert state["screener_range_job_growth"] == (25.0, 200.0)
+        assert state["screener_range_median_home_value"] == (None, 300000.0)
+        assert "screener_range_baseline_jobs" not in state
+        assert state["screener_weight_job_growth"] == 45
+        assert state["screener_weight_baseline_jobs"] == 10
+        assert state["screener_weight_high_wage_growth"] == 35
+        assert state["screener_dir_median_home_value"] == "Higher is better"
+        assert state["screener_dir_job_growth"] == "Higher is better"
+        assert state["screener_include_missing_hv"] is False
+        assert state["screener_filter_by_overlays"] is True
+        assert state["screener_overlay_logic"] == "Match ANY active overlay (ANY)"
 
 
 class TestExecutiveHtmlBriefAndMemoization:

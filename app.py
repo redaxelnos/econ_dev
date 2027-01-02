@@ -79,6 +79,7 @@ from simulation_utils import (
     OSM_TAGS,
     TRADE_AREA_SCOPE_OPTIONS,
     URL_STATE_PARAM_KEYS,
+    apply_hydrated_screener_state,
     apply_recommended_anchor,
     build_economic_indicator_summary_df,
     build_fiscal_impact_summary_df,
@@ -114,6 +115,7 @@ from tract_screener import (
     DEFAULT_DIRECTIONS,
     DEFAULT_WEIGHTS,
     OPENPYXL_AVAILABLE,
+    build_active_filter_summary,
     build_county_summary_dataframe,
     build_screener_cache_key,
     build_shortlist_dataframe,
@@ -2472,7 +2474,7 @@ def render_data_and_score_guide_tab(
                 if screener_directions.get(spec["key"], spec["default_direction"]) == "higher"
                 else "Lower is better (affordability)"
             ),
-            "Primary Data Field": spec["key"],
+            "Primary Data Field": spec["data_source_label"],
         }
         for spec in CRITERION_SPECS
     ]
@@ -3912,6 +3914,10 @@ def main() -> None:
         ]:
             st.session_state.pop(reset_key, None)
 
+    if st.session_state.pop("_pending_overlay_filter_reset", False):
+        for reset_key in ("screener_filter_by_overlays", "screener_overlay_logic"):
+            st.session_state.pop(reset_key, None)
+
     # --- URL QUERY PARAMETER HYDRATION (BEFORE WIDGET INITIALIZATION) ---
     region_keys = list(REGIONS.keys())
     if "_url_state_hydrated" not in st.session_state:
@@ -3935,6 +3941,7 @@ def main() -> None:
             st.session_state["tract_input_overrides"] = hydrated["tract_input_overrides"]
             st.session_state["show_sensitivity_band"] = bool(hydrated["show_sensitivity_band"])
             st.session_state["last_region"] = hydrated["selected_region"]
+            apply_hydrated_screener_state(st.session_state, hydrated)
 
     selected_region = st.sidebar.selectbox(
         "Select Target Analysis Region",
@@ -4240,24 +4247,20 @@ def main() -> None:
         key="econ_analysis_mode",
     )
 
+    screener_active = bool(st.session_state.get("screener_enabled", False))
     base_metric = st.sidebar.radio(
         "Base Heatmap Metric",
         list(BASE_METRIC_OPTIONS),
         key="econ_base_metric",
+        disabled=screener_active,
     )
+    if screener_active:
+        st.sidebar.caption(
+            "Disabled while Weighted Suitability Map & Screener is active - "
+            "the map displays the weighted suitability score (0-100)."
+        )
     metric_col = "job_growth" if "Total" in base_metric else "high_wage_growth"
     is_counterfactual_mode = "Counterfactual Simulation" in analysis_mode
-
-    url_state = encode_scenario_url_state(
-        selected_region=selected_region,
-        selected_geoid=primary_geoid,
-        analysis_mode=analysis_mode,
-        base_metric=base_metric,
-        tract_modifications=st.session_state.tract_modifications,
-        tract_input_overrides=st.session_state.tract_input_overrides,
-        show_sensitivity_band=bool(st.session_state.show_sensitivity_band),
-    )
-    _sync_scenario_query_params(url_state["params"])
 
     if "Severely Disadvantaged" in analysis_mode:
         filtered_tracts = gdf_mapped[gdf_mapped["job_growth"] <= -30]
@@ -4325,8 +4328,16 @@ def main() -> None:
             max_value=int(gdf_mapped[metric_col].max()),
             value=int(gdf_mapped[metric_col].min()),
             step=50,
+            disabled=screener_active,
         )
-        filtered_tracts = gdf_mapped[gdf_mapped[metric_col] >= min_growth]
+        if screener_active:
+            st.sidebar.caption(
+                "Disabled while Weighted Suitability Map & Screener is active - "
+                "use **Total Job Growth Range** in the screener below instead."
+            )
+            filtered_tracts = gdf_mapped
+        else:
+            filtered_tracts = gdf_mapped[gdf_mapped[metric_col] >= min_growth]
         default_high_opp, default_high_risk, default_qct, default_oz = True, True, True, True
 
     # Persist overlay toggles across reruns; only apply mode defaults when analysis_mode changes
@@ -4499,12 +4510,18 @@ def main() -> None:
             st.rerun()
 
         available_county_fps = sorted(
-            {c for c in extract_county_fp_series(gdf_mapped).tolist() if c}
+            {c for c in extract_county_fp_series(gdf_mapped).tolist() if c},
+            key=lambda cfp: PA_COUNTY_NAMES.get(cfp, f"County {cfp}"),
         )
+        available_county_set = set(available_county_fps)
+        if "screener_counties" in st.session_state:
+            st.session_state["screener_counties"] = [
+                c for c in st.session_state["screener_counties"] if c in available_county_set
+            ]
         screener_counties = st.multiselect(
-            "Filter by County (COUNTYFP)",
+            "Filter by County",
             options=available_county_fps,
-            format_func=lambda cfp: f"{PA_COUNTY_NAMES.get(cfp, f'County {cfp}')} ({cfp})",
+            format_func=lambda cfp: PA_COUNTY_NAMES.get(cfp, f"County {cfp}"),
             key="screener_counties",
             help="Optionally restrict screened tracts to one or more Pennsylvania counties.",
         )
@@ -4531,8 +4548,10 @@ def main() -> None:
             range_key = f"screener_range_{crit_key}"
             if range_key in st.session_state:
                 cur_lo, cur_hi = st.session_state[range_key]
-                clamped_lo = max(lo_bound, min(hi_bound, int(cur_lo)))
-                clamped_hi = max(clamped_lo, min(hi_bound, int(cur_hi)))
+                raw_lo = lo_bound if cur_lo is None else round(cur_lo)
+                raw_hi = hi_bound if cur_hi is None else round(cur_hi)
+                clamped_lo = max(lo_bound, min(hi_bound, raw_lo))
+                clamped_hi = max(clamped_lo, min(hi_bound, raw_hi))
                 st.session_state[range_key] = (clamped_lo, clamped_hi)
 
             sel_lo, sel_hi = st.slider(
@@ -4566,27 +4585,24 @@ def main() -> None:
         for spec in CRITERION_SPECS:
             crit_key = spec["key"]
             crit_label = spec["label"]
-            w_col, d_col = st.columns([3, 2])
-            with w_col:
-                screener_weights[crit_key] = float(
-                    st.slider(
-                        f"{crit_label} Weight",
-                        min_value=0,
-                        max_value=100,
-                        value=int(DEFAULT_WEIGHTS[crit_key]),
-                        step=5,
-                        key=f"screener_weight_{crit_key}",
-                    )
+            screener_weights[crit_key] = float(
+                st.slider(
+                    f"{crit_label} Weight",
+                    min_value=0,
+                    max_value=100,
+                    value=int(DEFAULT_WEIGHTS[crit_key]),
+                    step=5,
+                    key=f"screener_weight_{crit_key}",
                 )
-            with d_col:
-                default_dir_idx = 0 if DEFAULT_DIRECTIONS[crit_key] == "higher" else 1
-                dir_choice = st.selectbox(
-                    f"{crit_label} Goal",
-                    options=["Higher is better", "Lower is better"],
-                    index=default_dir_idx,
-                    key=f"screener_dir_{crit_key}",
-                )
-                screener_directions[crit_key] = "lower" if "Lower" in dir_choice else "higher"
+            )
+            default_dir_idx = 0 if DEFAULT_DIRECTIONS[crit_key] == "higher" else 1
+            dir_choice = st.selectbox(
+                f"{crit_label} Goal",
+                options=["Higher is better", "Lower is better"],
+                index=default_dir_idx,
+                key=f"screener_dir_{crit_key}",
+            )
+            screener_directions[crit_key] = "lower" if "Lower" in dir_choice else "higher"
 
         norm_w = normalize_weights(screener_weights, CRITERION_KEYS)
         weight_summary = " | ".join(
@@ -4598,16 +4614,34 @@ def main() -> None:
         else:
             st.caption(f"Normalized weights: {weight_summary}")
 
-    has_custom_screener_filters = bool(
-        screener_numeric_ranges or screener_counties or (filter_by_overlays and active_overlay_keys)
+    active_screener_ranges = screener_numeric_ranges if screener_enabled else {}
+    active_screener_counties = screener_counties if screener_enabled else []
+    has_active_overlay_filter = bool(filter_by_overlays and active_overlay_keys)
+
+    url_state = encode_scenario_url_state(
+        selected_region=selected_region,
+        selected_geoid=primary_geoid,
+        analysis_mode=analysis_mode,
+        base_metric=base_metric,
+        tract_modifications=st.session_state.tract_modifications,
+        tract_input_overrides=st.session_state.tract_input_overrides,
+        show_sensitivity_band=bool(st.session_state.show_sensitivity_band),
+        screener_enabled=screener_enabled,
+        screener_counties=active_screener_counties,
+        screener_numeric_ranges=active_screener_ranges,
+        screener_weights=screener_weights if screener_enabled else None,
+        screener_directions=screener_directions if screener_enabled else None,
+        screener_include_missing_home_value=include_missing_hv if screener_enabled else True,
+        screener_filter_by_overlays=filter_by_overlays,
+        screener_overlay_logic=overlay_logic,
     )
-    if screener_enabled or has_custom_screener_filters:
+    _sync_scenario_query_params(url_state["params"])
+
+    if screener_enabled or has_active_overlay_filter:
         filtered_tracts = filter_tracts_by_criteria(
             filtered_tracts,
-            numeric_ranges=screener_numeric_ranges
-            if (screener_enabled or screener_numeric_ranges)
-            else None,
-            county_fps=screener_counties if (screener_enabled or screener_counties) else None,
+            numeric_ranges=active_screener_ranges if screener_enabled else None,
+            county_fps=active_screener_counties if screener_enabled else None,
             active_overlays=active_overlay_keys if filter_by_overlays else None,
             overlay_logic=overlay_logic,
             available_overlays={
@@ -4628,8 +4662,8 @@ def main() -> None:
     )
     screener_cache_key = build_screener_cache_key(
         screener_enabled=screener_enabled,
-        numeric_ranges=screener_numeric_ranges,
-        county_fps=screener_counties,
+        numeric_ranges=active_screener_ranges,
+        county_fps=active_screener_counties,
         filter_by_overlays=filter_by_overlays,
         active_overlays=active_overlay_keys,
         overlay_logic=overlay_logic,
@@ -4645,6 +4679,45 @@ def main() -> None:
             f"Tract screener updated: {len(filtered_tracts):,} matching tract(s) of {len(gdf_mapped):,}."
         )
     st.session_state["_econ_last_screener_sig"] = current_screener_sig
+
+    active_filter_parts = build_active_filter_summary(
+        screener_enabled=screener_enabled,
+        numeric_ranges=active_screener_ranges,
+        county_fps=active_screener_counties,
+        county_name_map=PA_COUNTY_NAMES,
+        filter_by_overlays=filter_by_overlays,
+        active_overlays=active_overlay_keys,
+        overlay_logic=overlay_logic,
+        include_missing_home_value=include_missing_hv,
+    )
+    if active_filter_parts:
+        chip_col, clear_col = st.columns([5, 1])
+        with chip_col:
+            st.info(
+                f"**Active Map Filters** ({len(filtered_tracts):,} of {len(gdf_mapped):,} tracts shown): "
+                + " | ".join(active_filter_parts)
+            )
+        with clear_col:
+            clear_label = "Clear Filters" if screener_enabled else "Clear Overlay Filter"
+            if st.button(
+                clear_label,
+                key="active_filter_chip_clear_btn",
+                width="stretch",
+                help="Remove active map filters and restore all tracts for the current map objective.",
+            ):
+                if screener_enabled:
+                    st.session_state["_pending_screener_reset"] = True
+                    queue_live_announcement(
+                        "econ_pending_filter_status",
+                        "Active tract screener and overlay filters cleared.",
+                    )
+                else:
+                    st.session_state["_pending_overlay_filter_reset"] = True
+                    queue_live_announcement(
+                        "econ_pending_filter_status",
+                        "Overlay tract filter cleared.",
+                    )
+                st.rerun()
 
     # --- MAP NAVIGATION & RENDERING ---
     map_lat, map_lon, map_zoom = render_map_navigation_controls(
@@ -6445,6 +6518,14 @@ def main() -> None:
             tract_modifications=st.session_state.tract_modifications,
             tract_input_overrides=st.session_state.tract_input_overrides,
             show_sensitivity_band=bool(st.session_state.show_sensitivity_band),
+            screener_enabled=screener_enabled,
+            screener_counties=active_screener_counties,
+            screener_numeric_ranges=active_screener_ranges,
+            screener_weights=screener_weights if screener_enabled else None,
+            screener_directions=screener_directions if screener_enabled else None,
+            screener_include_missing_home_value=include_missing_hv if screener_enabled else True,
+            screener_filter_by_overlays=filter_by_overlays,
+            screener_overlay_logic=overlay_logic,
         )
         _sync_scenario_query_params(export_url_state["params"])
         _render_shareable_link_strip(

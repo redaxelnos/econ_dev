@@ -482,3 +482,113 @@ def test_decision_pack_xlsx_structure_formulas_and_styles():
     empty_bytes = ts.export_shortlist_decision_pack_xlsx(pd.DataFrame())
     wb_empty = openpyxl.load_workbook(io.BytesIO(empty_bytes), data_only=False)
     assert wb_empty.sheetnames == wb.sheetnames
+
+
+def test_criterion_specs_have_plain_language_data_source_labels_and_match_url_defaults():
+    from simulation_utils import _SCREENER_DEFAULT_DIRECTIONS, _SCREENER_DEFAULT_WEIGHTS
+    from tract_screener import CRITERION_SPECS
+
+    raw_schema_tokens = {
+        "COUNTYFP",
+        "job_growth",
+        "high_wage_growth",
+        "baseline_jobs",
+        "median_home_value",
+    }
+    for spec in CRITERION_SPECS:
+        label = spec.get("data_source_label", "")
+        assert isinstance(label, str) and len(label.strip()) >= 10
+        for raw_token in raw_schema_tokens:
+            assert raw_token not in label
+
+    assert _SCREENER_DEFAULT_WEIGHTS == DEFAULT_WEIGHTS
+    assert _SCREENER_DEFAULT_DIRECTIONS == DEFAULT_DIRECTIONS
+
+
+def test_build_active_filter_summary_gates_screener_filters_on_screener_enabled():
+    from tract_screener import build_active_filter_summary
+
+    county_map = {"003": "Allegheny County", "101": "Philadelphia County"}
+
+    # When screener is disabled, collapsed range/county filters are omitted
+    disabled_parts = build_active_filter_summary(
+        screener_enabled=False,
+        numeric_ranges={"job_growth": (50.0, 200.0)},
+        county_fps=["003"],
+        county_name_map=county_map,
+        filter_by_overlays=False,
+        active_overlays=["qct"],
+    )
+    assert disabled_parts == []
+
+    # When screener is disabled but overlay filtering is active, only overlay rule appears
+    overlay_only_parts = build_active_filter_summary(
+        screener_enabled=False,
+        numeric_ranges={"job_growth": (50.0, 200.0)},
+        county_fps=["003"],
+        county_name_map=county_map,
+        filter_by_overlays=True,
+        active_overlays=["qct", "oz"],
+        overlay_logic="ANY",
+    )
+    assert overlay_only_parts == ["Overlays (ANY): HUD QCT, Opportunity Zones"]
+
+    # When screener is enabled, counties, numeric ranges, and overlay rules all appear cleanly
+    enabled_parts = build_active_filter_summary(
+        screener_enabled=True,
+        numeric_ranges={
+            "job_growth": (50.0, 200.0),
+            "median_home_value": (100000.0, 250000.0),
+        },
+        county_fps=["003", "101"],
+        county_name_map=county_map,
+        filter_by_overlays=True,
+        active_overlays=["qct"],
+        overlay_logic="AND",
+        include_missing_home_value=False,
+    )
+    assert any("Overlays (ALL): HUD QCT" in p for p in enabled_parts)
+    assert any("Allegheny County, Philadelphia County" in p for p in enabled_parts)
+    assert any("Total Job Growth: +50 to +200" in p for p in enabled_parts)
+    assert any(
+        "Median Home Value ($): $100,000 to $250,000 (excluding missing ACS)" in p
+        for p in enabled_parts
+    )
+    for part in enabled_parts:
+        assert "COUNTYFP" not in part
+        assert "job_growth" not in part
+        assert "median_home_value" not in part
+
+
+def test_app_sidebar_screener_controls_plain_labels_and_url_sync_wiring():
+    from pathlib import Path
+
+    app_source = (Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8")
+
+    # Plain labels: no raw COUNTYFP in county filter and no spec["key"] in Primary Data Field
+    assert "Filter by County (COUNTYFP)" not in app_source
+    assert '"Filter by County"' in app_source
+    assert '"Primary Data Field": spec["data_source_label"]' in app_source
+    assert '"Primary Data Field": spec["key"]' not in app_source
+
+    # Vertically stacked weight sliders & direction selectboxes (no cramped [3, 2] columns)
+    assert "st.columns([3, 2])" not in app_source
+
+    # Conflicting sidebar controls disabled when screener_active is True
+    assert 'key="econ_base_metric",\n        disabled=screener_active,' in app_source
+    assert "disabled=screener_active," in app_source
+    assert "Total Job Growth Range" in app_source
+
+    # Custom screener filters gated on screener_enabled
+    assert (
+        "active_screener_ranges = screener_numeric_ranges if screener_enabled else {}" in app_source
+    )
+    assert "active_screener_counties = screener_counties if screener_enabled else []" in app_source
+    assert "has_custom_screener_filters" not in app_source
+
+    # Both encode_scenario_url_state calls pass screener state and occur after screener widgets
+    assert app_source.count("screener_enabled=screener_enabled,") >= 2
+    assert app_source.count("screener_overlay_logic=overlay_logic,") >= 2
+    screener_widget_pos = app_source.index('key="screener_enabled"')
+    first_url_sync_pos = app_source.index("url_state = encode_scenario_url_state(")
+    assert first_url_sync_pos > screener_widget_pos
