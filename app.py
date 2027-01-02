@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import copy
 import hashlib
 import http.cookiejar
 import json
@@ -3326,6 +3327,375 @@ def serialize_base_tracts_geojson(
     return projected.to_json(drop_id=True)
 
 
+MAIN_MAP_COMPONENT_KEY: str = "econ_dev_main_map"
+_DEFAULT_BASE_MAP_CENTER: tuple[float, float] = (40.8969, -77.5964)
+_DEFAULT_BASE_MAP_ZOOM: int = 7
+
+_STATIC_OVERLAY_STYLES: dict[str, dict[str, Any]] = {
+    "High-Opportunity Job Hubs": {
+        "color": "#7A4F00",
+        "weight": 3.0,
+        "fillColor": "#7A4F00",
+        "fillOpacity": 0.20,
+        "dashArray": "2, 3",
+    },
+    "High-Risk Distressed Tracts": {
+        "color": "#B0003A",
+        "weight": 3.5,
+        "fillColor": "#B0003A",
+        "fillOpacity": 0.20,
+        "dashArray": "8, 4",
+    },
+    "Low-Income Qualified Tracts": {
+        "color": "#005F73",
+        "weight": 3.5,
+        "fillColor": "#005F73",
+        "fillOpacity": 0.20,
+        "dashArray": "8, 3, 2, 3",
+    },
+    "Federal Opportunity Zones": {
+        "color": "#5B21B6",
+        "weight": 3.5,
+        "fillColor": "#5B21B6",
+        "fillOpacity": 0.20,
+    },
+}
+
+
+def _clone_folium_element_tree(elem: Any, parent: Any = None) -> Any:
+    """Shallow-copy a Folium element tree so st_folium never mutates cached resources."""
+    cloned = copy.copy(elem)
+    cloned._parent = parent
+    if hasattr(elem, "_children") and isinstance(elem._children, dict):
+        cloned._children = {
+            key: _clone_folium_element_tree(child, parent=cloned)
+            for key, child in elem._children.items()
+        }
+    return cloned
+
+
+def clone_cached_map_for_render(cached_map: folium.Map) -> folium.Map:
+    """Return a shallow per-render shell of a cached pre-rendered Folium map.
+
+    ``streamlit_folium.st_folium`` mutates ``_id`` attributes and attaches
+    ``feature_group_to_add`` entries to ``map._children`` during rendering.
+    Cloning only the lightweight element-tree containers (while sharing the
+    underlying GeoJSON data) guarantees concurrent user sessions never mutate
+    the ``@st.cache_resource`` map instance and keeps the component JS hash
+    identical across viewport pan/zoom reruns.
+    """
+    root = cached_map.get_root()
+    root_clone = _clone_folium_element_tree(root, parent=None)
+    for section_name in ("header", "html", "script"):
+        section = getattr(root, section_name, None)
+        if section is not None:
+            section_clone = copy.copy(section)
+            section_clone._parent = root_clone
+            if hasattr(section, "_children") and isinstance(section._children, dict):
+                section_clone._children = dict(section._children)
+            setattr(root_clone, section_name, section_clone)
+    for child in root_clone._children.values():
+        if isinstance(child, folium.Map):
+            return child
+    return _clone_folium_element_tree(cached_map, parent=root_clone)
+
+
+def clone_cached_feature_group(feature_group: folium.FeatureGroup) -> folium.FeatureGroup:
+    """Return a shallow per-render clone of a cached static overlay FeatureGroup."""
+    return _clone_folium_element_tree(feature_group, parent=None)
+
+
+def _build_map_colormap(
+    screener_enabled: bool,
+    base_metric: str,
+    vmin: float,
+    vmax: float,
+) -> cm.LinearColormap:
+    """Construct the choropleth colormap with exact palette and caption."""
+    if screener_enabled:
+        colormap = cm.LinearColormap(
+            colors=["#F7FCF5", "#74C476", "#005A32"],
+            vmin=vmin,
+            vmax=vmax,
+        )
+        colormap.caption = "Weighted Suitability Score (0\u2013100)"
+        return colormap
+
+    colormap = cm.LinearColormap(
+        colors=["#B2182B", "#F7F7F7", "#2166AC"],
+        vmin=vmin,
+        vmax=vmax,
+    )
+    short_metric = "Total Job Growth" if "Total" in base_metric else "High-Wage Job Growth"
+    colormap.caption = f"{short_metric} (Clipped 5th\u201395th Percentile)"
+    return colormap
+
+
+@st.cache_resource(ttl=86400, show_spinner=False)
+def build_cached_base_folium_map(
+    _filtered_tracts: gpd.GeoDataFrame | None,
+    data_vintage: str,
+    active_map_metric: str,
+    screener_enabled: bool,
+    vmin: float | None,
+    vmax: float | None,
+    base_geoid_key: tuple[str, ...],
+    screener_cache_key: str,
+    home_val_alias: str,
+    census_load_timestamp: str | None = None,
+) -> folium.Map:
+    """Build and pre-render the static base Folium choropleth map once per cache key."""
+    _ = data_vintage
+    m = folium.Map(
+        location=list(_DEFAULT_BASE_MAP_CENTER),
+        zoom_start=_DEFAULT_BASE_MAP_ZOOM,
+        tiles="OpenStreetMap",
+    )
+    # Preload leaflet-heat.js on initial map mount so toggling the Commercial
+    # Building Permits HeatMap overlay dynamically via feature_group_to_add works
+    # without remounting Leaflet.
+    existing_js = set(m.default_js)
+    for js_entry in HeatMap.default_js:
+        if js_entry not in existing_js:
+            m.default_js = [*m.default_js, js_entry]
+
+    if (
+        _filtered_tracts is not None
+        and not _filtered_tracts.empty
+        and vmin is not None
+        and vmax is not None
+    ):
+        colormap = _build_map_colormap(
+            screener_enabled=screener_enabled,
+            base_metric=active_map_metric,
+            vmin=vmin,
+            vmax=vmax,
+        )
+
+        def style_job_base(feature: dict[str, Any]) -> dict[str, Any]:
+            clamped = clamp_value(feature["properties"].get(active_map_metric), vmin, vmax)
+            return {
+                "fillColor": colormap(clamped) if clamped is not None else "transparent",
+                "color": "#222222",
+                "weight": 0.8,
+                "fillOpacity": 0.80,
+            }
+
+        base_tracts_geojson = serialize_base_tracts_geojson(
+            _filtered_tracts,
+            base_geoid_key,
+            active_map_metric,
+            census_load_timestamp,
+            score_cache_key=screener_cache_key,
+        )
+        folium.GeoJson(
+            base_tracts_geojson,
+            name="Job Growth Heatmap",
+            style_function=style_job_base,
+            popup=folium.features.GeoJsonPopup(
+                fields=[
+                    "tract_tooltip_label",
+                    "suitability_rank",
+                    "suitability_score",
+                    "job_growth",
+                    "high_wage_growth",
+                    "home_value_display",
+                    "Investment_Rating",
+                ],
+                aliases=[
+                    "Census Tract:",
+                    "Suitability Rank:",
+                    "Suitability Score (0-100):",
+                    "Total Job Growth:",
+                    "High-Wage Job Growth:",
+                    home_val_alias,
+                    "Rating:",
+                ],
+                style="background-color: white; color: #333333; font-family: arial; font-size: 0.75rem; line-height: 1.4; padding: 0.625rem;",
+            ),
+        ).add_to(m)
+
+    m.get_root().render()
+    return m
+
+
+@st.cache_resource(ttl=86400, show_spinner=False)
+def build_cached_overlay_feature_group(
+    _gdf: gpd.GeoDataFrame | None,
+    layer_name: str,
+    row_count: int,
+    load_timestamp: str | None = None,
+) -> folium.FeatureGroup:
+    """Build and cache a static overlay FeatureGroup for st_folium feature_group_to_add."""
+    fg = folium.FeatureGroup(name=layer_name)
+    if _gdf is None or _gdf.empty:
+        return fg
+
+    overlay_style = dict(_STATIC_OVERLAY_STYLES[layer_name])
+    overlay_geojson = serialize_overlay_geojson(
+        _gdf,
+        layer_name,
+        row_count,
+        load_timestamp,
+    )
+    folium.GeoJson(
+        overlay_geojson,
+        name=layer_name,
+        style_function=lambda _feature, style=overlay_style: style,
+    ).add_to(fg)
+    return fg
+
+
+@st.cache_resource(ttl=86400, show_spinner=False)
+def build_cached_permits_heatmap_group(
+    _gdf_permits: gpd.GeoDataFrame | None,
+    row_count: int,
+    load_timestamp: str | None = None,
+) -> folium.FeatureGroup | None:
+    """Build and cache the Commercial Building Permits HeatMap FeatureGroup."""
+    _ = (row_count, load_timestamp)
+    if _gdf_permits is None or _gdf_permits.empty:
+        return None
+    permit_points = build_permit_heatmap_points(_gdf_permits)
+    if not permit_points:
+        return None
+    fg = folium.FeatureGroup(name="Commercial Building Permits")
+    HeatMap(
+        permit_points,
+        name="Commercial Building Permits",
+        radius=15,
+        blur=10,
+    ).add_to(fg)
+    return fg
+
+
+def _build_highlight_subset_feature_group(
+    gdf_source: gpd.GeoDataFrame,
+    geoids: set[str],
+    layer_name: str,
+    style: dict[str, Any],
+) -> folium.FeatureGroup | None:
+    """Build a lightweight non-interactive GeoJson FeatureGroup for highlighted tracts."""
+    if not geoids or gdf_source is None or gdf_source.empty or "GEOID" not in gdf_source.columns:
+        return None
+    subset = gdf_source[gdf_source["GEOID"].astype(str).isin(geoids)]
+    if subset.empty:
+        return None
+    projected = project_geojson_columns(subset, ("GEOID",))
+    fg = folium.FeatureGroup(name=layer_name)
+    folium.GeoJson(
+        projected.to_json(drop_id=True),
+        name=layer_name,
+        style_function=lambda _feature, s=dict(style): s,
+        interactive=False,
+    ).add_to(fg)
+    return fg
+
+
+def build_dynamic_session_feature_groups(
+    filtered_tracts: gpd.GeoDataFrame,
+    gdf_mapped: gpd.GeoDataFrame,
+    primary_geoid: str | None,
+    tract_modifications: Mapping[str, Sequence[Any]],
+    highlighted_halos: set[str],
+    catchment_neighbor_geoids: set[str],
+    is_ring_scope: bool,
+    trade_area_catchment: Mapping[str, Any],
+) -> list[folium.FeatureGroup]:
+    """Build lightweight per-session FeatureGroups for dynamic highlights and markers."""
+    groups: list[folium.FeatureGroup] = []
+
+    modified_geoids = {str(geoid) for geoid, mods in tract_modifications.items() if mods}
+    halo_only_geoids = {str(g) for g in highlighted_halos} - modified_geoids
+    selected_geoids = (
+        {str(primary_geoid)} - modified_geoids - halo_only_geoids if primary_geoid else set()
+    )
+    catchment_only_geoids = (
+        {str(g) for g in catchment_neighbor_geoids}
+        - modified_geoids
+        - halo_only_geoids
+        - selected_geoids
+    )
+
+    highlight_specs = (
+        (
+            catchment_only_geoids,
+            "Trade-Area Catchment Tracts",
+            {
+                "fillColor": "#99EFE5",
+                "color": "#00685F",
+                "weight": 1.8,
+                "fillOpacity": 0.35,
+            },
+        ),
+        (
+            selected_geoids,
+            "Selected Tract Highlight",
+            {
+                "fillColor": "#9400D3",
+                "color": "#111111",
+                "weight": 3.5,
+                "fillOpacity": 0.85,
+            },
+        ),
+        (
+            halo_only_geoids,
+            "Spillover Halos",
+            {
+                "fillColor": "#004C97",
+                "color": "#004C97",
+                "weight": 2.5,
+                "dashArray": "5, 5",
+                "fillOpacity": 0.35,
+            },
+        ),
+        (
+            modified_geoids,
+            "Modified Tracts",
+            {
+                "fillColor": "#005A32",
+                "color": "#111111",
+                "weight": 3.5,
+                "fillOpacity": 0.85,
+            },
+        ),
+    )
+
+    for geoid_subset, layer_name, style in highlight_specs:
+        fg = _build_highlight_subset_feature_group(filtered_tracts, geoid_subset, layer_name, style)
+        if fg is not None:
+            groups.append(fg)
+
+    if is_ring_scope:
+        ring_group = folium.FeatureGroup(name="Trade-Area Ring")
+        if _add_trade_area_ring_layer(ring_group, trade_area_catchment):
+            groups.append(ring_group)
+
+    sim_group = folium.FeatureGroup(name="Simulated Interventions")
+    has_markers = False
+    for geoid, mods in tract_modifications.items():
+        if mods:
+            tract_geom = gdf_mapped[gdf_mapped["GEOID"].astype(str) == str(geoid)]
+            if not tract_geom.empty:
+                centroid = tract_geom.geometry.centroid.iloc[0]
+                t_label = str(tract_geom.iloc[0].get("tract_tooltip_label", f"Tract {geoid}"))
+                popup_html, tooltip_html, marker_desc = build_intervention_marker_labels(
+                    t_label, mods
+                )
+                folium.Marker(
+                    location=[centroid.y, centroid.x],
+                    popup=popup_html,
+                    tooltip=tooltip_html,
+                    alt=marker_desc,
+                    icon=folium.Icon(color="green", icon="industry", prefix="fa"),
+                ).add_to(sim_group)
+                has_markers = True
+    if has_markers:
+        groups.append(sim_group)
+
+    return groups
+
+
 def _build_export_data_vintage_signature(
     data_config: Mapping[str, Any] | None,
     load_timestamps: Mapping[str, Any] | None = None,
@@ -4737,229 +5107,143 @@ def main() -> None:
     )
 
     try:
-        # m = folium.Map(location=[map_lat, map_lon], zoom_start=int(round(map_zoom)), tiles="OpenStreetMap")
-        m = folium.Map(
-            location=[map_lat, map_lon], zoom_start=round(map_zoom), tiles="OpenStreetMap"
-        )
         colormap = None
-
         active_map_metric = "suitability_score" if screener_enabled else metric_col
+        vmin: float | None = None
+        vmax: float | None = None
 
         if not filtered_tracts.empty:
             if screener_enabled:
                 vmin, vmax = 0.0, 100.0
-                colormap = cm.LinearColormap(
-                    colors=["#F7FCF5", "#74C476", "#005A32"], vmin=vmin, vmax=vmax
-                )
-                colormap.caption = "Weighted Suitability Score (0\u2013100)"
             else:
-                vmin, vmax = compute_percentile_bounds(gdf_mapped[metric_col])
-                colormap = cm.LinearColormap(
-                    colors=["#B2182B", "#F7F7F7", "#2166AC"], vmin=vmin, vmax=vmax
-                )
-                short_metric = (
-                    "Total Job Growth" if "Total" in base_metric else "High-Wage Job Growth"
-                )
-                colormap.caption = f"{short_metric} (Clipped 5th\u201395th Percentile)"
-
-            def style_job_base(feature):
-                geoid = str(feature["properties"].get("GEOID"))
-                is_selected = geoid == primary_geoid
-                has_mod = (
-                    geoid in st.session_state.tract_modifications
-                    and len(st.session_state.tract_modifications[geoid]) > 0
-                )
-                is_halo = geoid in highlighted_halos
-                is_catchment_neighbor = geoid in catchment_neighbor_geoids
-
-                if has_mod:
-                    return {
-                        "fillColor": "#005A32",
-                        "color": "#111111",
-                        "weight": 3.5,
-                        "fillOpacity": 0.85,
-                    }
-                elif is_halo:
-                    return {
-                        "fillColor": "#004C97",
-                        "color": "#004C97",
-                        "weight": 2.5,
-                        "dashArray": "5, 5",
-                        "fillOpacity": 0.35,
-                    }
-                elif is_selected:
-                    return {
-                        "fillColor": "#9400D3",
-                        "color": "#111111",
-                        "weight": 3.5,
-                        "fillOpacity": 0.85,
-                    }
-                elif is_catchment_neighbor:
-                    return {
-                        "fillColor": "#99EFE5",
-                        "color": "#00685F",
-                        "weight": 1.8,
-                        "fillOpacity": 0.35,
-                    }
-                else:
-                    clamped = clamp_value(feature["properties"].get(active_map_metric), vmin, vmax)
-                    return {
-                        "fillColor": colormap(clamped) if clamped is not None else "transparent",
-                        "color": "#222222",
-                        "weight": 0.8,
-                        "fillOpacity": 0.80,
-                    }
-
-            home_val_alias = get_home_value_tooltip_alias(acs_live, data_config["acs_year"])
-            base_geoid_key = (
-                tuple(filtered_tracts["GEOID"].astype(str).tolist())
-                if "GEOID" in filtered_tracts.columns
-                else tuple(str(idx) for idx in filtered_tracts.index)
-            )
-            base_tracts_geojson = serialize_base_tracts_geojson(
-                filtered_tracts,
-                base_geoid_key,
-                active_map_metric,
-                load_timestamps.get("census"),
-                score_cache_key=screener_cache_key,
+                raw_vmin, raw_vmax = compute_percentile_bounds(gdf_mapped[metric_col])
+                vmin, vmax = float(raw_vmin), float(raw_vmax)
+            colormap = _build_map_colormap(
+                screener_enabled=screener_enabled,
+                base_metric=base_metric,
+                vmin=vmin,
+                vmax=vmax,
             )
 
-            folium.GeoJson(
-                base_tracts_geojson,
-                name="Job Growth Heatmap",
-                style_function=style_job_base,
-                popup=folium.features.GeoJsonPopup(
-                    fields=[
-                        "tract_tooltip_label",
-                        "suitability_rank",
-                        "suitability_score",
-                        "job_growth",
-                        "high_wage_growth",
-                        "home_value_display",
-                        "Investment_Rating",
-                    ],
-                    aliases=[
-                        "Census Tract:",
-                        "Suitability Rank:",
-                        "Suitability Score (0-100):",
-                        "Total Job Growth:",
-                        "High-Wage Job Growth:",
-                        home_val_alias,
-                        "Rating:",
-                    ],
-                    style="background-color: white; color: #333333; font-family: arial; font-size: 0.75rem; line-height: 1.4; padding: 0.625rem;",
-                ),
-            ).add_to(m)
+        home_val_alias = get_home_value_tooltip_alias(acs_live, data_config["acs_year"])
+        base_geoid_key = (
+            tuple(filtered_tracts["GEOID"].astype(str).tolist())
+            if not filtered_tracts.empty and "GEOID" in filtered_tracts.columns
+            else tuple(str(idx) for idx in filtered_tracts.index)
+        )
+        map_data_vintage = _build_export_data_vintage_signature(data_config, load_timestamps)
 
-        if is_ring_scope:
-            _add_trade_area_ring_layer(m, trade_area_catchment)
+        cached_base_map = build_cached_base_folium_map(
+            filtered_tracts,
+            data_vintage=map_data_vintage,
+            active_map_metric=active_map_metric,
+            screener_enabled=screener_enabled,
+            vmin=vmin,
+            vmax=vmax,
+            base_geoid_key=base_geoid_key,
+            screener_cache_key=screener_cache_key,
+            home_val_alias=home_val_alias,
+            census_load_timestamp=load_timestamps.get("census"),
+        )
+        m = clone_cached_map_for_render(cached_base_map)
 
-        sim_group = folium.FeatureGroup(name="Simulated Interventions")
-        for geoid, mods in st.session_state.tract_modifications.items():
-            if mods:
-                tract_geom = gdf_mapped[gdf_mapped["GEOID"].astype(str) == str(geoid)]
-                if not tract_geom.empty:
-                    centroid = tract_geom.geometry.centroid.iloc[0]
-                    t_label = str(tract_geom.iloc[0].get("tract_tooltip_label", f"Tract {geoid}"))
-                    popup_html, tooltip_html, marker_desc = build_intervention_marker_labels(
-                        t_label, mods
-                    )
-                    folium.Marker(
-                        location=[centroid.y, centroid.x],
-                        popup=popup_html,
-                        tooltip=tooltip_html,
-                        alt=marker_desc,
-                        icon=folium.Icon(color="green", icon="industry", prefix="fa"),
-                    ).add_to(sim_group)
-        sim_group.add_to(m)
+        feature_groups_to_add: list[folium.FeatureGroup] = build_dynamic_session_feature_groups(
+            filtered_tracts=filtered_tracts,
+            gdf_mapped=gdf_mapped,
+            primary_geoid=primary_geoid,
+            tract_modifications=st.session_state.tract_modifications,
+            highlighted_halos=highlighted_halos,
+            catchment_neighbor_geoids=catchment_neighbor_geoids,
+            is_ring_scope=is_ring_scope,
+            trade_area_catchment=trade_area_catchment,
+        )
 
         if show_permits and not gdf_permits.empty:
-            permit_points = build_permit_heatmap_points(gdf_permits)
-            if permit_points:
-                HeatMap(
-                    permit_points,
-                    name="Commercial Building Permits",
-                    radius=15,
-                    blur=10,
-                ).add_to(m)
+            permits_group = build_cached_permits_heatmap_group(
+                gdf_permits,
+                len(gdf_permits),
+                load_timestamps.get("permits"),
+            )
+            if permits_group is not None:
+                feature_groups_to_add.append(clone_cached_feature_group(permits_group))
 
         if show_high_opp and not gdf_high_opp.empty:
-            folium.GeoJson(
-                serialize_overlay_geojson(
-                    gdf_high_opp,
-                    "High-Opportunity Job Hubs",
-                    len(gdf_high_opp),
-                    load_timestamps.get("census"),
-                ),
-                name="High-Opportunity Job Hubs",
-                style_function=lambda x: {
-                    "color": "#7A4F00",
-                    "weight": 3.0,
-                    "fillColor": "#7A4F00",
-                    "fillOpacity": 0.20,
-                    "dashArray": "2, 3",
-                },
-            ).add_to(m)
+            feature_groups_to_add.append(
+                clone_cached_feature_group(
+                    build_cached_overlay_feature_group(
+                        gdf_high_opp,
+                        "High-Opportunity Job Hubs",
+                        len(gdf_high_opp),
+                        load_timestamps.get("census"),
+                    )
+                )
+            )
         if show_high_risk and not gdf_high_risk.empty:
-            folium.GeoJson(
-                serialize_overlay_geojson(
-                    gdf_high_risk,
-                    "High-Risk Distressed Tracts",
-                    len(gdf_high_risk),
-                    load_timestamps.get("census"),
-                ),
-                name="High-Risk Distressed Tracts",
-                style_function=lambda x: {
-                    "color": "#B0003A",
-                    "weight": 3.5,
-                    "fillColor": "#B0003A",
-                    "fillOpacity": 0.20,
-                    "dashArray": "8, 4",
-                },
-            ).add_to(m)
+            feature_groups_to_add.append(
+                clone_cached_feature_group(
+                    build_cached_overlay_feature_group(
+                        gdf_high_risk,
+                        "High-Risk Distressed Tracts",
+                        len(gdf_high_risk),
+                        load_timestamps.get("census"),
+                    )
+                )
+            )
         if show_qct and not gdf_qct.empty:
-            folium.GeoJson(
-                serialize_overlay_geojson(
-                    gdf_qct,
-                    "Low-Income Qualified Tracts",
-                    len(gdf_qct),
-                    load_timestamps.get("qct"),
-                ),
-                name="Low-Income Qualified Tracts",
-                style_function=lambda x: {
-                    "color": "#005F73",
-                    "weight": 3.5,
-                    "fillColor": "#005F73",
-                    "fillOpacity": 0.20,
-                    "dashArray": "8, 3, 2, 3",
-                },
-            ).add_to(m)
+            feature_groups_to_add.append(
+                clone_cached_feature_group(
+                    build_cached_overlay_feature_group(
+                        gdf_qct,
+                        "Low-Income Qualified Tracts",
+                        len(gdf_qct),
+                        load_timestamps.get("qct"),
+                    )
+                )
+            )
         if show_oz and not gdf_oz.empty:
-            folium.GeoJson(
-                serialize_overlay_geojson(
-                    gdf_oz,
-                    "Federal Opportunity Zones",
-                    len(gdf_oz),
-                    load_timestamps.get("oz"),
-                ),
-                name="Federal Opportunity Zones",
-                style_function=lambda x: {
-                    "color": "#5B21B6",
-                    "weight": 3.5,
-                    "fillColor": "#5B21B6",
-                    "fillOpacity": 0.20,
-                },
-            ).add_to(m)
+            feature_groups_to_add.append(
+                clone_cached_feature_group(
+                    build_cached_overlay_feature_group(
+                        gdf_oz,
+                        "Federal Opportunity Zones",
+                        len(gdf_oz),
+                        load_timestamps.get("oz"),
+                    )
+                )
+            )
 
         # Single persistent overlay controls live in the sidebar; no duplicate map-canvas layer control
         # Legacy compact call marker: map_output = st_folium(m, width=None, returned_objects=["last_clicked"], height=500)
         map_output = st_folium(
             m,
+            key=MAIN_MAP_COMPONENT_KEY,
+            center=(map_lat, map_lon),
+            zoom=round(map_zoom),
+            render=False,
+            feature_group_to_add=feature_groups_to_add or None,
             width=None,
             returned_objects=["last_clicked", "center", "zoom"],
             height=500,
         )
-        sync_map_viewport_from_output(map_output, key_prefix="econ_map_view")
+        _returned_center = map_output.get("center") if isinstance(map_output, dict) else None
+        _returned_zoom = map_output.get("zoom") if isinstance(map_output, dict) else None
+        _returned_vp = (
+            (
+                round(float(_returned_center["lat"]), 6),
+                round(float(_returned_center["lng"]), 6),
+                float(_returned_zoom),
+            )
+            if isinstance(_returned_center, dict)
+            and _returned_center.get("lat") is not None
+            and _returned_center.get("lng") is not None
+            and _returned_zoom is not None
+            else None
+        )
+        _prev_returned_vp = st.session_state.get("_econ_map_last_output_viewport")
+        if _returned_vp is not None:
+            st.session_state["_econ_map_last_output_viewport"] = _returned_vp
+        if _prev_returned_vp is not None and _returned_vp != _prev_returned_vp:
+            sync_map_viewport_from_output(map_output, key_prefix="econ_map_view")
 
         if colormap:
             vmid = (colormap.vmin + colormap.vmax) / 2

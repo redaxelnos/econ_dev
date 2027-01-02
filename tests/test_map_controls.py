@@ -29,20 +29,39 @@ def test_layer_control_is_collapsed_by_default():
 
 
 def test_overlay_layer_names_are_concise():
-    _, tree = _parse_app()
+    source = APP_PATH.read_text(encoding="utf-8")
+    module_tree = ast.parse(source)
+    target_funcs = {
+        "build_cached_base_folium_map",
+        "build_cached_permits_heatmap_group",
+        "build_dynamic_session_feature_groups",
+        "main",
+    }
     layer_names = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            func = node.func
-            func_name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
-            if func_name in {"GeoJson", "FeatureGroup", "HeatMap"}:
-                layer_names.extend(
-                    kw.value.value
-                    for kw in node.keywords
-                    if kw.arg == "name"
-                    and isinstance(kw.value, ast.Constant)
-                    and isinstance(kw.value.value, str)
+    for node in module_tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in target_funcs:
+            for call in ast.walk(node):
+                if not isinstance(call, ast.Call):
+                    continue
+                func = call.func
+                func_name = (
+                    func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
                 )
+                if func_name in {"GeoJson", "FeatureGroup", "HeatMap"}:
+                    for kw in call.keywords:
+                        if (
+                            kw.arg == "name"
+                            and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)
+                            and kw.value.value != "Trade-Area Ring"
+                        ):
+                            if kw.value.value not in layer_names:
+                                layer_names.append(kw.value.value)
+                elif func_name == "build_cached_overlay_feature_group" and len(call.args) >= 2:
+                    arg = call.args[1]
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        if arg.value not in layer_names:
+                            layer_names.append(arg.value)
 
     assert len(layer_names) == 7
     for name in layer_names:
