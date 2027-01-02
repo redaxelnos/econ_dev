@@ -219,6 +219,11 @@ pre-commit run --all-files
 - Ruff configuration is defined in `pyproject.toml` (pinned to `ruff==0.17.6` in CI and `.pre-commit-config.yaml`).
 - Do not disable lint rules, add `# noqa` suppressions for fixable issues, or mask failures with `--exit-zero`.
 
+## Pull Request & Branch Protection Policy
+
+- Always submit changes to `main` via pull requests rather than direct pushes or GitHub web UI file uploads (`Add files via upload`). Direct uploads bypass local `.pre-commit-config.yaml` hooks and pull request CI checks.
+- Repository administrators should enable GitHub branch protection rules on `main` requiring the `verify` and `verify-lockfile` status checks from `.github/workflows/ci.yml` to pass before merging.
+
 ## Dependency Management
 
 - `pyproject.toml` is the source of truth for direct runtime dependencies (`requires-python = ">=3.11"`).
